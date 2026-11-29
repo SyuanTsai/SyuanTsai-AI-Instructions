@@ -558,7 +558,7 @@ Describe 'Standard validation resolver hardening' {
         . $script:ResolverPath -ValidatePolicyOnly | Out-Null
         $toolPolicy=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot 'docs/standards/validation-toolchain.json') | ConvertFrom-Json
         $registry=Get-SkillSpectorApprovedSources -Path (Join-Path $script:RepositoryRoot $toolPolicy.tools.skillspector.approvedSources)
-        $profile=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot 'docs/standards/static-parser-host-ownership.json') | ConvertFrom-Json
+        $ownershipProfile=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot 'docs/standards/static-parser-host-ownership.json') | ConvertFrom-Json
         Assert-Equal $toolPolicy.tools.skillspector.channel 'approved-source-registry' 'SkillSpector must use the approved source registry.'
         Assert-Equal $registry.active '2.13.6' 'The reviewed 2.13.6 release must be active.'
         Assert-Equal $registry.activeEntry.parserCorrection 'none' 'The active release must use the native parser without the legacy bridge.'
@@ -571,9 +571,9 @@ Describe 'Standard validation resolver hardening' {
         Assert-Equal $registry.entries.'2.13.6'.releaseCommit 'e2674da339b0bddc6e565d059c0577c6d9cd25da' 'The reviewed 2.13.6 release must bind its exact commit.'
         Assert-Equal $registry.entries.'2.13.6'.wheelSha256 'e7b46c55e726405b2a068d375d1ee8e799e15d86f3fc05f84feb5ba962198b15' 'The reviewed 2.13.6 release must bind its exact wheel.'
         Assert-Equal $registry.entries.'2.13.6'.analyzerSha256 '0065c5fec585766b53e21711c908c9dd440639e5a29e374e5269d9c5c2ee6f11' 'The reviewed 2.13.6 release must bind its exact analyzer.'
-        Assert-Equal $profile.officialScannerVersion '2.13.0' 'Parser correction must remain bound to its reviewed release.'
-        Assert-Equal $profile.officialScannerReleaseCommit '091a509b3d6ba8ff5be528966e1f43c2e68cf214' 'Parser correction must bind the reviewed release commit.'
-        Assert-Equal $profile.officialScannerReleaseAssetSha256 '41e097b4127c0aa0732ad31cc909f8aee0b907d97816c866a55b8e782a6ca6dc' 'Parser correction must bind the reviewed release wheel.'
+        Assert-Equal $ownershipProfile.officialScannerVersion '2.13.0' 'Parser correction must remain bound to its reviewed release.'
+        Assert-Equal $ownershipProfile.officialScannerReleaseCommit '091a509b3d6ba8ff5be528966e1f43c2e68cf214' 'Parser correction must bind the reviewed release commit.'
+        Assert-Equal $ownershipProfile.officialScannerReleaseAssetSha256 '41e097b4127c0aa0732ad31cc909f8aee0b907d97816c866a55b8e782a6ca6dc' 'Parser correction must bind the reviewed release wheel.'
         $resolver=Get-Content -Raw -Encoding UTF8 -LiteralPath $script:ResolverPath
         Assert-Match $resolver 'releases/tags/\{0\}' 'SkillSpector resolution must query the reviewed release tag.'
         Assert-NotMatch $resolver "NVIDIA/SkillSpector/releases/latest" 'SkillSpector resolution must not query the mutable latest release.'
@@ -1334,7 +1334,7 @@ catch {
         }
         $testProxy = New-Object System.Net.WebProxy('http://127.0.0.1:1')
         $testCertificateCallback = [System.Net.Security.RemoteCertificateValidationCallback]{
-            param($sender, $certificate, $chain, $errors)
+            param($callbackSender, $certificate, $chain, $errors)
             return $true
         }
         try {
@@ -2502,7 +2502,7 @@ Describe 'Validator platform evidence hardening' {
     # Purpose: Reject overstated capability, uncertain cleanup and raw/projected ownership disagreement.
     It 'UnitT10_rejects_false_isolation_and_unbound_process_receipts' {
         $report = New-SourceGateFixture
-        $event = $report.sourceValidation.events[0]
+        $eventRecord = $report.sourceValidation.events[0]
         $ownership = [pscustomobject]@{
             commandPath='/example/bin/tool'; resolvedCommandPath='/example/lib/tool'
             processId=123; startIdentity='fixture-start'; isolation='macos-process-group'; isolationLevel='cooperative'
@@ -2511,26 +2511,26 @@ Describe 'Validator platform evidence hardening' {
             cleanup=[pscustomobject]@{CleanedUp=$true;Isolation='macos-process-group';Limitations=@('macos-process-group-cannot-detect-setsid-escape','group-signal-external-reaper-race');Uncertainty=$null;SignalsSent=1;RemainingPids=@();UnixObservation=$null;CaptureReadersStopped=$true;CaptureResourcesClosed=$true}
             runtime=[pscustomobject]@{apiVersion='1.0';manifestSha256=('a'*64);powerShellVersion='7.6.6'}
         }
-        $event | Add-Member -NotePropertyName processOwnership -NotePropertyValue $ownership
-        $raw = Get-Content -Raw $event.outputPath | ConvertFrom-Json
+        $eventRecord | Add-Member -NotePropertyName processOwnership -NotePropertyValue $ownership
+        $raw = Get-Content -Raw $eventRecord.outputPath | ConvertFrom-Json
         $raw.process | Add-Member -NotePropertyName processOwnership -NotePropertyValue $ownership
-        Write-SourceGateFixtureJson $event.outputPath $raw
-        (Test-StandardValidationSourceEventOutputBinding -Event $event -Report $report) | Should -BeTrue
+        Write-SourceGateFixtureJson $eventRecord.outputPath $raw
+        (Test-StandardValidationSourceEventOutputBinding -SourceEvent $eventRecord -Report $report) | Should -BeTrue
         foreach ($name in @('commandPath','resolvedCommandPath')) {
             $savedPath = $ownership.$name
             $ownership.$name = ''
             { Assert-StandardValidationProcessOwnership -Ownership $ownership -Passed } | Should -Throw
-            (Test-StandardValidationSourceEventOutputBinding -Event $event -Report $report) | Should -BeFalse
+            (Test-StandardValidationSourceEventOutputBinding -SourceEvent $eventRecord -Report $report) | Should -BeFalse
             $ownership.$name = '/example/changed-tool'
-            (Test-StandardValidationSourceEventOutputBinding -Event $event -Report $report) | Should -BeFalse
+            (Test-StandardValidationSourceEventOutputBinding -SourceEvent $eventRecord -Report $report) | Should -BeFalse
             $ownership.$name = $savedPath
         }
         $ownership.isolationLevel='strong'
-        (Test-StandardValidationSourceEventOutputBinding -Event $event -Report $report) | Should -BeFalse
+        (Test-StandardValidationSourceEventOutputBinding -SourceEvent $eventRecord -Report $report) | Should -BeFalse
         $ownership.isolationLevel='cooperative'; $ownership.cleanup.CaptureResourcesClosed=$false
-        (Test-StandardValidationSourceEventOutputBinding -Event $event -Report $report) | Should -BeFalse
+        (Test-StandardValidationSourceEventOutputBinding -SourceEvent $eventRecord -Report $report) | Should -BeFalse
         $ownership.cleanup.CaptureResourcesClosed=$true; $ownership.runtime.manifestSha256='b'*64
-        (Test-StandardValidationSourceEventOutputBinding -Event $event -Report $report) | Should -BeFalse
+        (Test-StandardValidationSourceEventOutputBinding -SourceEvent $eventRecord -Report $report) | Should -BeFalse
     }
     # Scenario: The common source fixture constructs a package launcher for this host.
     # Purpose: Unix source validation must not inherit Windows shim metadata or non-executable fixtures.

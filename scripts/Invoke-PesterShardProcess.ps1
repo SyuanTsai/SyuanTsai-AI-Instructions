@@ -107,7 +107,7 @@ function Get-PesterShardCanonicalHash {
 function Import-PesterShardRuntime {
     param([string]$Root, [Collections.Generic.List[IDisposable]]$Guards)
     # Trust anchor belongs to this reviewed entry point, never to a candidate manifest.
-    $manifestSha256 = '5052eac31585ad76c77008b9935fbc9c7e2815b544ab9d6a4b4d997d7c602475'
+    $manifestSha256 = 'd45134beaf483e6967da085415511aafc73aec61756feb45f3482c771585ea47'
     $manifestPath = Join-Path $Root 'platform-runtime.psd1'
     Assert-PesterShardPathAncestorsNoReparse $manifestPath 'runtime manifest'
     if ((Get-PesterShardCanonicalHash ([IO.File]::ReadAllBytes($manifestPath))) -cne $manifestSha256) { throw 'INVALID|Untrusted platform runtime manifest.' }
@@ -1057,9 +1057,9 @@ function New-PesterShardPlan {
 
     $isolatedPaths = New-Object 'System.Collections.Generic.List[string]'
     foreach ($name in $IsolatedTestFileNames) {
-        $matches = @($orderedTestPaths | Where-Object { (Split-Path -Leaf $_) -ceq $name })
-        if ($matches.Count -ne 1) { throw "Expected exactly one isolated test file named '$name'; found $($matches.Count)." }
-        $isolatedPaths.Add([string]$matches[0])
+        $testFileMatches = @($orderedTestPaths | Where-Object { (Split-Path -Leaf $_) -ceq $name })
+        if ($testFileMatches.Count -ne 1) { throw "Expected exactly one isolated test file named '$name'; found $($testFileMatches.Count)." }
+        $isolatedPaths.Add([string]$testFileMatches[0])
     }
 
     $bulkPaths = @($orderedTestPaths | Where-Object { $isolatedPaths -notcontains [string]$_ })

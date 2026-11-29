@@ -166,8 +166,8 @@ function Assert-MultiSourceConfiguration {
     }
 
     $profileIds = @{}
-    foreach ($profile in @($Catalog.profiles)) {
-        $profileIds[[string] $profile.id] = $true
+    foreach ($catalogProfile in @($Catalog.profiles)) {
+        $profileIds[[string] $catalogProfile.id] = $true
     }
     $skillIds = @{}
     foreach ($skill in @($Catalog.skills)) {

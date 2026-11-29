@@ -29,9 +29,9 @@ function Get-AgentEnvironmentRefusalCode {
         if ($candidate.Data.Contains('Code') -and [string]$candidate.Data['Code'] -cin $script:agentEnvironmentRefusalCodes) { return [string]$candidate.Data['Code'] }
         $candidate = $candidate.InnerException
     }
-    $matches = [regex]::Matches([string]$ErrorRecordOrException,'\[ai-instructions-refusal-code=([^\]\r\n]*)\]')
-    if ($matches.Count -gt 0) {
-        $code = $matches[$matches.Count - 1].Groups[1].Value
+    $refusalMarkers = [regex]::Matches([string]$ErrorRecordOrException,'\[ai-instructions-refusal-code=([^\]\r\n]*)\]')
+    if ($refusalMarkers.Count -gt 0) {
+        $code = $refusalMarkers[$refusalMarkers.Count - 1].Groups[1].Value
         if ($code -cin $script:agentEnvironmentRefusalCodes) { return $code }
     }
     return $null

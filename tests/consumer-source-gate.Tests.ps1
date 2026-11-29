@@ -3699,45 +3699,58 @@ if($DefineFunctionsOnly){return}
         $repositoryCheck | Should Match 'identitySet\.Count'
     }
 
-    # Scenario: A synthetic verified Pester closure returns complete, partial, duplicate, skipped, not-run, and failed inventories.
-    # Purpose: Execute the repository wrapper and prove closure bytes plus complete case identity are enforced behaviorally.
-    It 'InterT56_executes_verified_pester_closure_and_complete_discovery' {
+    # Scenario: 已驗證的 Pester 測試替身回傳完整、不完整、重複、略過、未執行、空白與失敗的清冊。
+    # Purpose: 驗證包裝程式檢查 Pester 模組內容與案例身分，並為零筆探索或執行結果保留失敗清冊。
+    It 'InterT56_executes_verified_pester_closure_and_complete_discovery_<scenario>' -TestCases @(
+        @{ scenario = 'success-file' }
+        @{ scenario = 'success-runner' }
+        @{ scenario = 'tampered' }
+        @{ scenario = 'duplicatepath' }
+        @{ scenario = 'partial' }
+        @{ scenario = 'duplicate' }
+        @{ scenario = 'skipped' }
+        @{ scenario = 'notrun' }
+        @{ scenario = 'empty' }
+        @{ scenario = 'failed' }
+    ) {
+        param($scenario)
         $coreRunId = '1234567890abcdef1234567890abcdef'
-        Remove-Variable StandardValidationPlatformBinding -Scope Script -ErrorAction SilentlyContinue
-        . (Join-Path $script:RepositoryRoot 'scripts/Invoke-StandardValidation.ps1') `
-            -CandidateRoot $TestDrive -AdapterPath 'unused' -ArtifactsRoot $TestDrive `
-            -SourceRepository 'https://example.test/consumer-check.git' -SourceRevision ('a'*40) -BaseRevision ('b'*40) -DefineFunctionsOnly
-        Initialize-StandardValidationPlatformRuntime
-        foreach ($scenario in @('success-file','success-runner','tampered','duplicatepath','partial','duplicate','skipped','notrun','failed')) {
-            $workRoot = Join-Path $TestDrive "pester-wrapper-$scenario"
-            $candidate = Join-Path $workRoot "$coreRunId/candidate"
-            $runtime = Join-Path $workRoot 'runtime/consumer'
-            $installRoot = Join-Path $workRoot 'runtime/installed/pester'
-            $sourceTools = Join-Path $workRoot 'source-tools'
-            foreach ($directory in @($candidate,$runtime,$installRoot,$sourceTools,(Join-Path $candidate 'config'),(Join-Path $candidate 'tests'))) {
-                [void][IO.Directory]::CreateDirectory($directory)
-            }
-            Copy-Item (Join-Path $script:RepositoryRoot 'scripts/consumer/Invoke-ConsumerRepositoryCheck.ps1') `
-                (Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1')
-            Write-FixtureJson (Join-Path $candidate 'config/consumer-gate.json') ([ordered]@{
-                    repositoryChecks=@([ordered]@{ id='pester'
-                     kind='pester'
-                     path='tests' })
-                    activeSkills=@('fixture')
-                })
+        if ($scenario -eq 'success-runner') {
+            Remove-Variable StandardValidationPlatformBinding -Scope Script -ErrorAction SilentlyContinue
+            . (Join-Path $script:RepositoryRoot 'scripts/Invoke-StandardValidation.ps1') `
+                -CandidateRoot $TestDrive -AdapterPath 'unused' -ArtifactsRoot $TestDrive `
+                -SourceRepository 'https://example.test/consumer-check.git' -SourceRevision ('a'*40) -BaseRevision ('b'*40) -DefineFunctionsOnly
+            Initialize-StandardValidationPlatformRuntime
+        }
+        $workRoot = Join-Path $TestDrive "pester-wrapper-$scenario"
+        $candidate = Join-Path $workRoot "$coreRunId/candidate"
+        $runtime = Join-Path $workRoot 'runtime/consumer'
+        $installRoot = Join-Path $workRoot 'runtime/installed/pester'
+        $sourceTools = Join-Path $workRoot 'source-tools'
+        foreach ($directory in @($candidate,$runtime,$installRoot,$sourceTools,(Join-Path $candidate 'config'),(Join-Path $candidate 'tests'))) {
+            [void][IO.Directory]::CreateDirectory($directory)
+        }
+        Copy-Item (Join-Path $script:RepositoryRoot 'scripts/consumer/Invoke-ConsumerRepositoryCheck.ps1') `
+            (Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1')
+        Write-FixtureJson (Join-Path $candidate 'config/consumer-gate.json') ([ordered]@{
+                repositoryChecks=@([ordered]@{ id='pester'
+                 kind='pester'
+                 path='tests' })
+                activeSkills=@('fixture')
+            })
+        [IO.File]::WriteAllText(
+            (Join-Path $candidate 'tests/Fixture.Tests.ps1'),
+            "Describe 'fixture' { It 'passes' { 1 | Should -Be 1 } }`n",
+            [Text.UTF8Encoding]::new($false)
+        )
+        if ($scenario -eq 'partial') {
             [IO.File]::WriteAllText(
-                (Join-Path $candidate 'tests/Fixture.Tests.ps1'),
-                "Describe 'fixture' { It 'passes' { 1 | Should Be 1 } }`n",
+                (Join-Path $candidate 'tests/Unreported.Tests.ps1'),
+                "Describe 'unreported' { It 'passes' { 1 | Should -Be 1 } }`n",
                 [Text.UTF8Encoding]::new($false)
             )
-            if ($scenario -eq 'partial') {
-                [IO.File]::WriteAllText(
-                    (Join-Path $candidate 'tests/Unreported.Tests.ps1'),
-                    "Describe 'unreported' { It 'passes' { 1 | Should Be 1 } }`n",
-                    [Text.UTF8Encoding]::new($false)
-                )
-            }
-            $module = @'
+        }
+        $module = @'
 function New-PesterConfiguration {
     [pscustomobject]@{
         Run = [pscustomobject]@{ Path=$null; PassThru=$false; RepoRoot=$null }
@@ -3759,10 +3772,14 @@ function Invoke-Pester {
     $executed = $scenario -ne 'notrun'
     $expandedPath = if ($scenario -eq 'failed') { 'fixture/failed-case' } else { 'fixture/passes' }
     $test = [pscustomobject]@{ ScriptBlock=$block; ExpandedPath=$expandedPath; Result=$resultName; Executed=$executed }
-    $tests = if ($scenario -eq 'duplicate') { @($test,$test) } else { @($test) }
+    $tests = @(switch ($scenario) {
+        'duplicate' { $test; $test }
+        'empty' {}
+        default { $test }
+    })
     $total = $tests.Count
     [pscustomobject]@{
-        Result = if ($scenario -in @('skipped','notrun','failed')) { 'Failed' } else { 'Passed' }
+        Result = if ($scenario -in @('skipped','notrun','empty','failed')) { 'Failed' } else { 'Passed' }
         Tests = $tests
         Containers = @([pscustomobject]@{ Name=$file.FullName })
         TotalCount = $total
@@ -3777,53 +3794,110 @@ function Invoke-Pester {
 }
 Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
 '@
-            $modulePath = Join-Path $installRoot 'Pester.psm1'
-            $manifestPath = Join-Path $installRoot 'Pester.psd1'
-            [IO.File]::WriteAllText($modulePath,$module,[Text.UTF8Encoding]::new($false))
-            [IO.File]::WriteAllText(
-                $manifestPath,
-                "@{ RootModule='Pester.psm1'; ModuleVersion='6.2.0'; FunctionsToExport=@('New-PesterConfiguration','Invoke-Pester') }",
-                [Text.UTF8Encoding]::new($false)
-            )
-            foreach ($relative in @('bin/runner.ps1','lib/helper.ps1','en-US/about.txt','Dependencies/dependency.ps1')) {
-                $path = Join-Path $installRoot $relative
-                [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
-                [IO.File]::WriteAllText($path,"fixture $relative`n",[Text.UTF8Encoding]::new($false))
+        $modulePath = Join-Path $installRoot 'Pester.psm1'
+        $manifestPath = Join-Path $installRoot 'Pester.psd1'
+        [IO.File]::WriteAllText($modulePath,$module,[Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText(
+            $manifestPath,
+            "@{ RootModule='Pester.psm1'; ModuleVersion='6.2.0'; FunctionsToExport=@('New-PesterConfiguration','Invoke-Pester') }",
+            [Text.UTF8Encoding]::new($false)
+        )
+        foreach ($relative in @('bin/runner.ps1','lib/helper.ps1','en-US/about.txt','Dependencies/dependency.ps1')) {
+            $path = Join-Path $installRoot $relative
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+            [IO.File]::WriteAllText($path,"fixture $relative`n",[Text.UTF8Encoding]::new($false))
+        }
+        $closure = @('Pester.psd1','Pester.psm1','bin/runner.ps1','lib/helper.ps1','en-US/about.txt',
+            'Dependencies/dependency.ps1') | ForEach-Object {
+            [ordered]@{ path=$_
+             sha256=(Get-FileHash (Join-Path $installRoot $_) -Algorithm SHA256).Hash.ToLowerInvariant() }
+        }
+        $ordinalClosure=[Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach($entry in $closure){$ordinalClosure.Add([string]$entry.path,$entry)}
+        $closureText = (@($ordinalClosure.Values | ForEach-Object { "$($_.path)`t$($_.sha256)`n" }) -join '')
+        $closureSha = [Convert]::ToHexString(
+            [Security.Cryptography.SHA256]::HashData([Text.UTF8Encoding]::new($false).GetBytes($closureText))
+        ).ToLowerInvariant()
+        $manifestSha = (Get-FileHash $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $receiptPath = Join-Path $sourceTools 'receipt-pester.json'
+        $receiptClosure=if($scenario-eq'duplicatepath'){@($closure)+@($closure[0])}else{@($closure)}
+        Write-FixtureJson $receiptPath ([ordered]@{
+                toolName='pester'
+                 resolvedVersion='6.2.0'
+                identityKind='approved-payload-and-installed-closure'
+                 frozenForRun=$true
+                installRoot=$installRoot
+                 modulePath=$manifestPath
+                 executableSha256=$manifestSha
+                dependencyClosure=$receiptClosure
+                 dependencyClosureSha256=$closureSha
+                 installedClosureSha256=$closureSha
+            })
+        $receiptSha = (Get-FileHash $receiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($scenario -eq 'tampered') {
+            [IO.File]::AppendAllText($modulePath, "`n# tampered", [Text.UTF8Encoding]::new($false))
+        }
+        $oldScenario = $env:FAKE_PESTER_SCENARIO
+        $oldRunId = $env:STANDARD_VALIDATION_CORE_RUN_ID
+        $oldCheckId = $env:STANDARD_VALIDATION_CORE_CHECK_ID
+        $oldSkills = $env:STANDARD_VALIDATION_CORE_SKILLS
+        try {
+            $env:FAKE_PESTER_SCENARIO = $scenario
+            $env:STANDARD_VALIDATION_CORE_RUN_ID = $coreRunId
+            $env:STANDARD_VALIDATION_CORE_CHECK_ID = 'fixture-pester'
+            $env:STANDARD_VALIDATION_CORE_SKILLS = 'fixture'
+            Push-Location $candidate
+            try {
+                $trustedCheck=Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1'
+                $checkTokens=@('-Mode','pester','-PesterReceiptSha256',$receiptSha,'-PesterManifestSha256',$manifestSha,
+                    '-PesterVersion','6.2.0')
+                if($scenario-ceq'success-runner'){
+                    $processResult=Invoke-StandardValidationProcess -Command $trustedCheck -Arguments $checkTokens `
+                        -WorkingDirectory $candidate -TimeoutSeconds 60 -Environment @{
+                            STANDARD_VALIDATION_CORE_RUN_ID=$coreRunId
+                            STANDARD_VALIDATION_CORE_CHECK_ID='fixture-pester'
+                            STANDARD_VALIDATION_CORE_SKILLS='fixture'
+                        }
+                    $output=@($processResult.stdout,$processResult.stderr)
+                    $exitCode=[int]$processResult.exitCode
+                }else{
+                    $output=@(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $trustedCheck @checkTokens 2>&1)
+                    $exitCode = $LASTEXITCODE
+                }
             }
-            $closure = @('Pester.psd1','Pester.psm1','bin/runner.ps1','lib/helper.ps1','en-US/about.txt',
-                'Dependencies/dependency.ps1') | ForEach-Object {
-                [ordered]@{ path=$_
-                 sha256=(Get-FileHash (Join-Path $installRoot $_) -Algorithm SHA256).Hash.ToLowerInvariant() }
-            }
-            $ordinalClosure=[Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
-            foreach($entry in $closure){$ordinalClosure.Add([string]$entry.path,$entry)}
-            $closureText = (@($ordinalClosure.Values | ForEach-Object { "$($_.path)`t$($_.sha256)`n" }) -join '')
-            $closureSha = [Convert]::ToHexString(
-                [Security.Cryptography.SHA256]::HashData([Text.UTF8Encoding]::new($false).GetBytes($closureText))
-            ).ToLowerInvariant()
-            $manifestSha = (Get-FileHash $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            $receiptPath = Join-Path $sourceTools 'receipt-pester.json'
-            $receiptClosure=if($scenario-eq'duplicatepath'){@($closure)+@($closure[0])}else{@($closure)}
-            Write-FixtureJson $receiptPath ([ordered]@{
-                    toolName='pester'
-                     resolvedVersion='6.2.0'
-                    identityKind='approved-payload-and-installed-closure'
-                     frozenForRun=$true
-                    installRoot=$installRoot
-                     modulePath=$manifestPath
-                     executableSha256=$manifestSha
-                    dependencyClosure=$receiptClosure
-                     dependencyClosureSha256=$closureSha
-                     installedClosureSha256=$closureSha
-                })
-            $receiptSha = (Get-FileHash $receiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($scenario -eq 'tampered') {
-                [IO.File]::AppendAllText($modulePath, "`n# tampered", [Text.UTF8Encoding]::new($false))
-            }
-            $oldScenario = $env:FAKE_PESTER_SCENARIO
-            $oldRunId = $env:STANDARD_VALIDATION_CORE_RUN_ID
-            $oldCheckId = $env:STANDARD_VALIDATION_CORE_CHECK_ID
-            $oldSkills = $env:STANDARD_VALIDATION_CORE_SKILLS
+            finally { Pop-Location }
+        }
+        finally {
+            $env:FAKE_PESTER_SCENARIO = $oldScenario
+            $env:STANDARD_VALIDATION_CORE_RUN_ID = $oldRunId
+            $env:STANDARD_VALIDATION_CORE_CHECK_ID = $oldCheckId
+            $env:STANDARD_VALIDATION_CORE_SKILLS = $oldSkills
+        }
+        if ($scenario -like 'success-*') {
+            if($exitCode-ne0){throw "Scenario $scenario expected exit code 0, got $exitCode. output=$($output-join[Environment]::NewLine)"}
+            $exitCode | Should -Be 0
+            ($output -join "`n") | Should -Match '"passed":1'
+            (Get-Content -Raw (Join-Path $workRoot "$coreRunId/repository-pester-case-inventory-v1.json") | `
+                    ConvertFrom-Json).complete | Should -Be $true
+
+            $trustedPath=Join-Path $script:RepositoryRoot 'scripts/consumer/Invoke-ConsumerRepositoryCheck.ps1'
+            $trustedText=Get-Content -Raw -LiteralPath $trustedPath
+            $tokens=$null;$errors=$null
+            $trustedAst=[Management.Automation.Language.Parser]::ParseInput($trustedText,[ref]$tokens,[ref]$errors)
+            @($errors).Count|Should -Be 0
+            $closureFunction=@($trustedAst.FindAll({param($node)$node-is[Management.Automation.Language.FunctionDefinitionAst]-and
+                        $node.Name-ceq'Assert-PesterClosure'},$true))[0]
+            $orderedAssignment=@($closureFunction.Body.FindAll({param($node)
+                        $node-is[Management.Automation.Language.AssignmentStatementAst]-and
+                        $node.Left.Extent.Text-ceq'$ordered'},$true))
+            @($orderedAssignment).Count|Should -Be 1
+            $replacement='$ordered=@($entries|Sort-Object -Property path)'
+            $mutantText=$trustedText.Remove($orderedAssignment[0].Extent.StartOffset,
+                $orderedAssignment[0].Extent.EndOffset-$orderedAssignment[0].Extent.StartOffset).Insert(
+                $orderedAssignment[0].Extent.StartOffset,$replacement)
+            [IO.File]::WriteAllText((Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1'),$mutantText,
+                [Text.UTF8Encoding]::new($false))
+            Remove-Item -LiteralPath (Join-Path $workRoot "$coreRunId/repository-pester-case-inventory-v1.json")
             try {
                 $env:FAKE_PESTER_SCENARIO = $scenario
                 $env:STANDARD_VALIDATION_CORE_RUN_ID = $coreRunId
@@ -3831,92 +3905,43 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
                 $env:STANDARD_VALIDATION_CORE_SKILLS = 'fixture'
                 Push-Location $candidate
                 try {
-                    $trustedCheck=Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1'
-                    $checkTokens=@('-Mode','pester','-PesterReceiptSha256',$receiptSha,'-PesterManifestSha256',$manifestSha,
-                        '-PesterVersion','6.2.0')
-                    if($scenario-ceq'success-runner'){
-                        $processResult=Invoke-StandardValidationProcess -Command $trustedCheck -Arguments $checkTokens `
-                            -WorkingDirectory $candidate -TimeoutSeconds 60 -Environment @{
-                                STANDARD_VALIDATION_CORE_RUN_ID=$coreRunId
-                                STANDARD_VALIDATION_CORE_CHECK_ID='fixture-pester'
-                                STANDARD_VALIDATION_CORE_SKILLS='fixture'
-                            }
-                        $output=@($processResult.stdout,$processResult.stderr)
-                        $exitCode=[int]$processResult.exitCode
-                    }else{
-                        $output=@(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $trustedCheck @checkTokens 2>&1)
-                        $exitCode = $LASTEXITCODE
-                    }
-                }
-                finally { Pop-Location }
-            }
-            finally {
+                    $mutantOutput=@(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File `
+                            (Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1') -Mode pester `
+                            -PesterReceiptSha256 $receiptSha -PesterManifestSha256 $manifestSha `
+                            -PesterVersion 6.2.0 2>&1)
+                    $mutantExitCode=$LASTEXITCODE
+                }finally{Pop-Location}
+            }finally{
                 $env:FAKE_PESTER_SCENARIO = $oldScenario
                 $env:STANDARD_VALIDATION_CORE_RUN_ID = $oldRunId
                 $env:STANDARD_VALIDATION_CORE_CHECK_ID = $oldCheckId
                 $env:STANDARD_VALIDATION_CORE_SKILLS = $oldSkills
             }
-            if ($scenario -like 'success-*') {
-                if($exitCode-ne0){throw "Scenario $scenario expected exit code 0, got $exitCode. output=$($output-join[Environment]::NewLine)"}
-                $exitCode | Should Be 0
-                ($output -join "`n") | Should Match '"passed":1'
-                (Get-Content -Raw (Join-Path $workRoot "$coreRunId/repository-pester-case-inventory-v1.json") | `
-                        ConvertFrom-Json).complete | Should Be $true
-
-                $trustedPath=Join-Path $script:RepositoryRoot 'scripts/consumer/Invoke-ConsumerRepositoryCheck.ps1'
-                $trustedText=Get-Content -Raw -LiteralPath $trustedPath
-                $tokens=$null;$errors=$null
-                $trustedAst=[Management.Automation.Language.Parser]::ParseInput($trustedText,[ref]$tokens,[ref]$errors)
-                @($errors).Count|Should Be 0
-                $closureFunction=@($trustedAst.FindAll({param($node)$node-is[Management.Automation.Language.FunctionDefinitionAst]-and
-                            $node.Name-ceq'Assert-PesterClosure'},$true))[0]
-                $orderedAssignment=@($closureFunction.Body.FindAll({param($node)
-                            $node-is[Management.Automation.Language.AssignmentStatementAst]-and
-                            $node.Left.Extent.Text-ceq'$ordered'},$true))
-                @($orderedAssignment).Count|Should Be 1
-                $replacement='$ordered=@($entries|Sort-Object -Property path)'
-                $mutantText=$trustedText.Remove($orderedAssignment[0].Extent.StartOffset,
-                    $orderedAssignment[0].Extent.EndOffset-$orderedAssignment[0].Extent.StartOffset).Insert(
-                    $orderedAssignment[0].Extent.StartOffset,$replacement)
-                [IO.File]::WriteAllText((Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1'),$mutantText,
-                    [Text.UTF8Encoding]::new($false))
-                Remove-Item -LiteralPath (Join-Path $workRoot "$coreRunId/repository-pester-case-inventory-v1.json")
-                try {
-                    $env:FAKE_PESTER_SCENARIO = $scenario
-                    $env:STANDARD_VALIDATION_CORE_RUN_ID = $coreRunId
-                    $env:STANDARD_VALIDATION_CORE_CHECK_ID = 'fixture-pester'
-                    $env:STANDARD_VALIDATION_CORE_SKILLS = 'fixture'
-                    Push-Location $candidate
-                    try {
-                        $mutantOutput=@(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File `
-                                (Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1') -Mode pester `
-                                -PesterReceiptSha256 $receiptSha -PesterManifestSha256 $manifestSha `
-                                -PesterVersion 6.2.0 2>&1)
-                        $mutantExitCode=$LASTEXITCODE
-                    }finally{Pop-Location}
-                }finally{
-                    $env:FAKE_PESTER_SCENARIO = $oldScenario
-                    $env:STANDARD_VALIDATION_CORE_RUN_ID = $oldRunId
-                    $env:STANDARD_VALIDATION_CORE_CHECK_ID = $oldCheckId
-                    $env:STANDARD_VALIDATION_CORE_SKILLS = $oldSkills
-                }
-                $mutantExitCode|Should Be 1
-                ($mutantOutput-join"`n")|Should Match 'Verified Pester closure identity changed'
+            $mutantExitCode|Should -Be 1
+            ($mutantOutput-join"`n")|Should -Match 'Verified Pester closure identity changed'
+        }
+        else {
+            $exitCode | Should -Be 1
+            $outputText = $output -join "`n"
+            $outputText | Should -Not -Match 'Cannot overwrite variable'
+            $outputText | Should -Not -Match '無法覆寫變數'
+            if ($scenario -in @('notrun','empty')) {
+                $outputText | Should -Not -Match 'cannot be found on this object|找不到.*屬性'
+                $ledgerPath = Join-Path $workRoot "$coreRunId/repository-pester-case-inventory-v1.json"
+                Test-Path -LiteralPath $ledgerPath -PathType Leaf | Should -Be $true
+                $ledger = Get-Content -Raw -LiteralPath $ledgerPath | ConvertFrom-Json
+                $ledger.complete | Should -Be $false
+                $ledger.caseExecutionCount | Should -Be 0
+                $ledger.caseDiscoveryCount | Should -Be ([int]($scenario -eq 'notrun'))
             }
-            else {
-                $exitCode | Should Be 1
-                $outputText = $output -join "`n"
-                $outputText | Should Not Match 'Cannot overwrite variable'
-                $outputText | Should Not Match '無法覆寫變數'
-                if ($scenario -in @('skipped','failed')) {
-                    $outputText | Should Match ([regex]::Escape('Pester did not report a complete unskipped pass.'))
-                }
-                if ($scenario -in @('partial','duplicate')) {
-                    $outputText | Should Match ([regex]::Escape('Pester case, container, or test-file identity is incomplete.'))
-                }
-                if ($scenario -eq 'failed') {
-                    $outputText | Should Match ([regex]::Escape('fixture/failed-case'))
-                }
+            if ($scenario -in @('skipped','notrun','empty','failed')) {
+                $outputText | Should -Match ([regex]::Escape('Pester did not report a complete unskipped pass.'))
+            }
+            if ($scenario -in @('partial','duplicate')) {
+                $outputText | Should -Match ([regex]::Escape('Pester case, container, or test-file identity is incomplete.'))
+            }
+            if ($scenario -eq 'failed') {
+                $outputText | Should -Match ([regex]::Escape('fixture/failed-case'))
             }
         }
     }

@@ -101,14 +101,14 @@ function Get-RemediationGitRefState {
     $lines = @(Invoke-RemediationGit -Repository $Repository -GitExecutable $GitExecutable `
         -Arguments @('for-each-ref','--format=%(refname)%09%(objectname)','--',$Reference) |
         Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-    $matches = @($lines | ForEach-Object {
+    $refRecords = @($lines | ForEach-Object {
         $match = [regex]::Match(([string]$_).Trim(),'^(?<Reference>[^\t]+)\t(?<ObjectId>[0-9a-fA-F]+)$')
         if (-not $match.Success) { throw "git for-each-ref returned an invalid ref state record for ${Reference}: $_" }
         if ($match.Groups['Reference'].Value -ceq $Reference) { $match.Groups['ObjectId'].Value.ToLowerInvariant() }
     })
-    if ($matches.Count -eq 0) { return [pscustomobject][ordered]@{ Exists = $false; ObjectId = $null } }
-    if ($matches.Count -ne 1) { throw "git for-each-ref returned multiple state records for $Reference." }
-    return [pscustomobject][ordered]@{ Exists = $true; ObjectId = [string]$matches[0] }
+    if ($refRecords.Count -eq 0) { return [pscustomobject][ordered]@{ Exists = $false; ObjectId = $null } }
+    if ($refRecords.Count -ne 1) { throw "git for-each-ref returned multiple state records for $Reference." }
+    return [pscustomobject][ordered]@{ Exists = $true; ObjectId = [string]$refRecords[0] }
 }
 
 function ConvertFrom-RemediationGitQuotedPath {

@@ -172,12 +172,12 @@ if (-not (Test-Path -LiteralPath $EventPath -PathType Leaf)) { throw 'BLOCKED|Sa
 $eventItem = Get-Item -LiteralPath $EventPath -Force
 if ($eventItem.Length -gt 1048576) { throw 'BLOCKED|Saved event exceeds the byte quota.' }
 $eventBytes = [IO.File]::ReadAllBytes([IO.Path]::GetFullPath($EventPath))
-$event = ConvertFrom-MaintenanceAcquisitionJson -Bytes $eventBytes -Context 'saved event'
-Assert-MaintenanceAcquisitionEqual (Get-MaintenanceAcquisitionProperty $event 'action' 'event') 'completed' 'event action'
-$eventRepository = Get-MaintenanceAcquisitionProperty $event 'repository' 'event'
+$workflowEvent = ConvertFrom-MaintenanceAcquisitionJson -Bytes $eventBytes -Context 'saved event'
+Assert-MaintenanceAcquisitionEqual (Get-MaintenanceAcquisitionProperty $workflowEvent 'action' 'event') 'completed' 'event action'
+$eventRepository = Get-MaintenanceAcquisitionProperty $workflowEvent 'repository' 'event'
 Assert-MaintenanceAcquisitionEqual (Get-MaintenanceAcquisitionProperty $eventRepository 'id' 'event repository') $RepositoryId 'event repository id'
 Assert-MaintenanceAcquisitionEqual (Get-MaintenanceAcquisitionProperty $eventRepository 'full_name' 'event repository') $RepositoryFullName 'event repository name'
-$eventRun = Get-MaintenanceAcquisitionProperty $event 'workflow_run' 'event'
+$eventRun = Get-MaintenanceAcquisitionProperty $workflowEvent 'workflow_run' 'event'
 Assert-MaintenanceAcquisitionEqual (Get-MaintenanceAcquisitionProperty $eventRun 'id' 'event run') $RunId 'event run id'
 Assert-MaintenanceAcquisitionEqual (Get-MaintenanceAcquisitionProperty $eventRun 'run_attempt' 'event run') $RunAttempt 'event run attempt'
 Assert-MaintenanceAcquisitionEqual (Get-MaintenanceAcquisitionProperty $eventRun 'workflow_id' 'event run') $WorkflowId 'event workflow id'

@@ -91,9 +91,9 @@ function Compress-TestDirectory {
             foreach ($file in @(Get-ChildItem -LiteralPath $resolvedSource -Recurse -Force -File | Sort-Object FullName)) {
                 $relativePath = $file.FullName.Substring($resolvedSource.Length).TrimStart([char[]]@('\','/')).Replace('\','/')
                 $entry = $archive.CreateEntry("$rootName/$relativePath", [System.IO.Compression.CompressionLevel]::Optimal)
-                $input = [System.IO.File]::OpenRead($file.FullName)
+                $sourceStream = [System.IO.File]::OpenRead($file.FullName)
                 $output = $entry.Open()
-                try { $input.CopyTo($output) } finally { $output.Dispose(); $input.Dispose() }
+                try { $sourceStream.CopyTo($output) } finally { $output.Dispose(); $sourceStream.Dispose() }
             }
         }
         finally { $archive.Dispose() }

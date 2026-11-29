@@ -113,9 +113,9 @@ Describe 'production Skills Catalog' {
             @{ Id='configure-jira-api-access'; Profile='atlassian' }
         )
         foreach ($setup in $setupSkills) {
-            $profile = @($script:catalog.profiles | Where-Object { [string]$_.id -eq [string]$setup.Profile })[0]
+            $catalogProfile = @($script:catalog.profiles | Where-Object { [string]$_.id -eq [string]$setup.Profile })[0]
             $skill = @($script:catalog.skills | Where-Object { [string]$_.id -eq [string]$setup.Id })[0]
-            @($profile.includes | Where-Object { [string]$_ -eq [string]$setup.Id }).Count | Should Be 0
+            @($catalogProfile.includes | Where-Object { [string]$_ -eq [string]$setup.Id }).Count | Should Be 0
             @($skill.profiles).Count | Should Be 0
         }
     }
@@ -313,13 +313,13 @@ Describe 'production Skills Catalog' {
     # Scenario: Durable AI memory is selected with an opt-in profile, and the previous stable ID resolves through its tombstone.
     # Purpose: Keep existing selections working across the rename without requiring any connector at installation time.
     It 'InterT19_routes_AI_memory_through_the_opt_in_profile_and_legacy_alias' {
-        $profile = @($script:catalog.profiles | Where-Object { [string]$_.id -eq 'ai-memory' })
+        $catalogProfile = @($script:catalog.profiles | Where-Object { [string]$_.id -eq 'ai-memory' })
         $skill = @($script:catalog.skills | Where-Object { [string]$_.id -eq 'manage-ai-memory' })
         $legacy = @($script:catalog.skills | Where-Object { [string]$_.id -eq 'manage-notion-ai-memory' })
 
-        $profile.Count | Should Be 1
-        [bool]$profile[0].default | Should Be $false
-        Assert-StringSequence -Actual @($profile[0].includes) -Expected @('manage-ai-memory','manage-task-handoff')
+        $catalogProfile.Count | Should Be 1
+        [bool]$catalogProfile[0].default | Should Be $false
+        Assert-StringSequence -Actual @($catalogProfile[0].includes) -Expected @('manage-ai-memory','manage-task-handoff')
         $skill.Count | Should Be 1
         [string]$skill[0].group | Should Be 'knowledge-management'
         Assert-StringSequence -Actual @($skill[0].profiles) -Expected @('ai-memory')
@@ -363,12 +363,12 @@ Describe 'production Skills Catalog' {
         @($script:pins.sources).Count | Should Be @($script:catalog.sources).Count
 
         foreach ($source in @($script:catalog.sources)) {
-            $matches = @($script:pins.sources | Where-Object { [string]$_.id -eq [string]$source.id })
-            $matches.Count | Should Be 1
-            [string]$matches[0].requestedRef | Should Be 'main'
-            [string]$matches[0].requestedRefType | Should Be 'branch'
-            [string]$matches[0].resolvedCommit | Should Match '^[0-9a-f]{40}$'
-            [string]$matches[0].resolvedVersion | Should Not BeNullOrEmpty
+            $sourcePins = @($script:pins.sources | Where-Object { [string]$_.id -eq [string]$source.id })
+            $sourcePins.Count | Should Be 1
+            [string]$sourcePins[0].requestedRef | Should Be 'main'
+            [string]$sourcePins[0].requestedRefType | Should Be 'branch'
+            [string]$sourcePins[0].resolvedCommit | Should Match '^[0-9a-f]{40}$'
+            [string]$sourcePins[0].resolvedVersion | Should Not BeNullOrEmpty
         }
     }
 

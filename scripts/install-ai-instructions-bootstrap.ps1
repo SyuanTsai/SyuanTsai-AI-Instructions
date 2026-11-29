@@ -372,13 +372,13 @@ function Expand-InstallerGitSnapshotArchive {
                 }
                 $parent = Split-Path -Parent $destinationPath
                 if (-not (Test-Path -LiteralPath $parent -PathType Container)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
-                $input = $entry.Open()
+                $sourceStream = $entry.Open()
                 try {
                     $output = [System.IO.File]::Open($destinationPath,[System.IO.FileMode]::CreateNew,[System.IO.FileAccess]::Write,[System.IO.FileShare]::None)
-                    try { $input.CopyTo($output) }
+                    try { $sourceStream.CopyTo($output) }
                     finally { $output.Dispose() }
                 }
-                finally { $input.Dispose() }
+                finally { $sourceStream.Dispose() }
             }
         }
         finally { $archive.Dispose() }
@@ -461,12 +461,12 @@ function Expand-InstallerSafeSourceArchive {
             if ($isDirectory) { New-Item -ItemType Directory -Force -Path $destinationPath | Out-Null; continue }
             $parent = Split-Path -Parent $destinationPath
             if (-not (Test-Path -LiteralPath $parent -PathType Container)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
-            $input = $entry.Open()
+            $sourceStream = $entry.Open()
             try {
                 $output = [IO.File]::Open($destinationPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-                try { $input.CopyTo($output) } finally { $output.Dispose() }
+                try { $sourceStream.CopyTo($output) } finally { $output.Dispose() }
             }
-            finally { $input.Dispose() }
+            finally { $sourceStream.Dispose() }
         }
     }
     catch {
@@ -527,7 +527,7 @@ function Select-InstallerLicenseDeliveryDocumentPaths {
 function Assert-InstallerPlatformRuntimeSourceInventory {
     param([Parameter(Mandatory = $true)][string] $RuntimeRoot)
     $manifestPath = Join-Path $RuntimeRoot 'platform-runtime.psd1'
-    $expectedManifestSha256 = '5052eac31585ad76c77008b9935fbc9c7e2815b544ab9d6a4b4d997d7c602475'
+    $expectedManifestSha256 = 'd45134beaf483e6967da085415511aafc73aec61756feb45f3482c771585ea47'
     if ((Get-InstallerCanonicalTextSha256 -Path $manifestPath) -cne $expectedManifestSha256) { throw 'Platform runtime manifest differs from the installer trust anchor.' }
     $manifest = Import-PowerShellDataFile -LiteralPath $manifestPath
     if ($null -eq $manifest.PrivateData -or $null -eq $manifest.PrivateData.PlatformRuntime -or

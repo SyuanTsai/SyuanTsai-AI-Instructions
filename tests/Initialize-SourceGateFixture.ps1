@@ -227,14 +227,14 @@ if ($PSVersionTable.PSEdition -ceq 'Core' -and $IsMacOS -and $script:SourceGateF
         }
         function Set-SourceGateEnvelope {
             param($Report, [int] $Index, [scriptblock] $Mutate)
-            $event=$Report.sourceValidation.events[$Index]
-            $raw=Get-Content -Raw $event.outputPath | ConvertFrom-Json
+            $eventRecord=$Report.sourceValidation.events[$Index]
+            $raw=Get-Content -Raw $eventRecord.outputPath | ConvertFrom-Json
             $envelope=$raw.stdout | ConvertFrom-Json
             & $Mutate $envelope
             $raw.stdout=$envelope | ConvertTo-Json -Depth 30 -Compress
             $raw.process.stdout=$raw.stdout
-            $event.outputSha256=Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr $raw.stderr
-            Write-SourceGateFixtureJson -Path $event.outputPath -Value $raw
+            $eventRecord.outputSha256=Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr $raw.stderr
+            Write-SourceGateFixtureJson -Path $eventRecord.outputPath -Value $raw
         }
         function Set-SourceGateCases {
             param($Report, [scriptblock] $Mutate)
