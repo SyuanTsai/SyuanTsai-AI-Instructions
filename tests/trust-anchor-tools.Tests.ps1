@@ -1311,7 +1311,7 @@ function Get-TestCompleteOperationInventory {
 }
 function Test-TestCompleteOperationContract {
     param([Parameter(Mandatory)]$Inventory)
-    return $null-ne$Inventory-and$Inventory.RecordCount-eq1823-and$Inventory.OperationCount-eq3481-and$Inventory.Sha256-ceq'4b89947fe2590500613a1bc4916f121a59e870ca6a1d2c553e04b2e45d127d59'
+    return $null-ne$Inventory-and$Inventory.RecordCount-eq1823-and$Inventory.OperationCount-eq3481-and$Inventory.Sha256-ceq'e36d7ff76a8ffc68beefc6b0304211497ffd3ab53ee96a1860e6fb2cad679edb'
 }
 function Get-TestRuntimeModuleScriptBlockCalls {
     param([Parameter(Mandatory)][Management.Automation.Language.ScriptBlockAst]$Ast,[string]$DriverSource=(Get-TestCliDriverSource))

@@ -1414,6 +1414,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "tests/automatic-variable-names.Tests.ps1",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "tests/bootstrap-ai-instructions-multisource-lock-arrays.Tests.ps1",
       "license": "Apache-2.0"
     },
