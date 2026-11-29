@@ -891,8 +891,8 @@ function Get-TestManagedManifestV4 {
         $catalogSkill = @($catalog.skills | Where-Object { $_.id -ceq 'work-with-jira' })[0]
         $catalogSkill.id = 'skills'
         $catalogSkill.source.sourcePath = 'skills/skills'
-        foreach ($profile in @($catalog.profiles)) {
-            $profile.includes = @($profile.includes | ForEach-Object {
+        foreach ($catalogProfile in @($catalog.profiles)) {
+            $catalogProfile.includes = @($catalogProfile.includes | ForEach-Object {
                 if ($_ -ceq 'work-with-jira') { 'skills' } else { $_ }
             })
         }

@@ -270,8 +270,8 @@ try {
     $execution=@($result.Tests|Where-Object{[bool]$_.Executed}|ForEach-Object{New-ConsumerPesterCase $_ $testRoot $testFiles})
     $containerFiles=@($result.Containers|ForEach-Object{$name=if($null-ne$_.PSObject.Properties['Name']){[string]$_.Name}else{[string]$_.Item}
     [IO.Path]::GetRelativePath($testRoot,[IO.Path]::GetFullPath($name)).Replace('\','/')}|Sort-Object -Unique -CaseSensitive)
-    $discoveredFiles=@($discovery.sourceFile|Sort-Object -Unique -CaseSensitive)
-    $identities=@($execution.identity)
+    $discoveredFiles=@($discovery | ForEach-Object { $_.sourceFile } | Sort-Object -Unique -CaseSensitive)
+    $identities=@($execution | ForEach-Object { $_.identity })
     $identitySet=@($identities|Select-Object -Unique)
     $afterManifest=Assert-PesterClosure $workRoot $PesterReceiptSha256 $PesterManifestSha256 $PesterVersion
     $afterSnapshot=Get-ConsumerSnapshotRows $candidateRoot

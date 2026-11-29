@@ -111,8 +111,8 @@ function New-P7eSourceArchive {
             foreach($file in @($files|Sort-Object FullName)){
                 $relative=$file.FullName.Substring($root.Length).TrimStart([char[]]@('\','/')).Replace('\','/')
                 $entry=$archive.CreateEntry("candidate-root/$relative")
-                $input=[IO.File]::OpenRead($file.FullName);$output=$entry.Open()
-                try{$input.CopyTo($output)}finally{$output.Dispose();$input.Dispose()}
+                $sourceStream=[IO.File]::OpenRead($file.FullName);$output=$entry.Open()
+                try{$sourceStream.CopyTo($output)}finally{$output.Dispose();$sourceStream.Dispose()}
             }
         }finally{$archive.Dispose()}
     }finally{$stream.Dispose()}
@@ -236,8 +236,8 @@ function New-P9bInstructionArchive {
             foreach($file in @(Get-ChildItem -LiteralPath $root -Recurse -Force -File|Sort-Object FullName)){
                 $relative=$file.FullName.Substring($root.Length).TrimStart([char[]]@('\','/')).Replace('\','/')
                 $entry=$archive.CreateEntry("p9b-source/$relative",[IO.Compression.CompressionLevel]::Optimal)
-                $input=[IO.File]::OpenRead($file.FullName);$output=$entry.Open()
-                try{$input.CopyTo($output)}finally{$output.Dispose();$input.Dispose()}
+                $sourceStream=[IO.File]::OpenRead($file.FullName);$output=$entry.Open()
+                try{$sourceStream.CopyTo($output)}finally{$output.Dispose();$sourceStream.Dispose()}
             }
         }finally{$archive.Dispose()}
     }finally{$stream.Dispose()}

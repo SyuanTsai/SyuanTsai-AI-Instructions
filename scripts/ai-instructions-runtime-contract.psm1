@@ -83,9 +83,9 @@ function Get-AiInstructionsRefusalCode {
         $candidate = $candidate.InnerException
     }
     $text = [string]$ErrorRecordOrException
-    $matches = [regex]::Matches($text,'\[ai-instructions-refusal-code=([^\]\r\n]*)\]')
-    if ($matches.Count -gt 0) {
-        $match = $matches[$matches.Count - 1]
+    $refusalMarkers = [regex]::Matches($text,'\[ai-instructions-refusal-code=([^\]\r\n]*)\]')
+    if ($refusalMarkers.Count -gt 0) {
+        $match = $refusalMarkers[$refusalMarkers.Count - 1]
         if ($match.Groups[1].Value -cin $script:AiInstructionsRefusalCodes) { return $match.Groups[1].Value }
     }
     return $null
@@ -158,12 +158,12 @@ function Assert-AiInstructionsProjectionCapabilityReceipt {
     }
     $missing = New-Object System.Collections.Generic.List[string]
     foreach ($required in @($RequiredCapabilities)) {
-        $matches = @($Receipt.capabilities | Where-Object {
+        $capabilityMatches = @($Receipt.capabilities | Where-Object {
             $_ -ne $null -and (Test-AiInstructionsObjectHasProperty -Object $_ -Name 'name') -and
             (Test-AiInstructionsObjectHasProperty -Object $_ -Name 'status') -and
             [string]$_.name -ceq [string]$required -and [string]$_.status -ceq 'available'
         })
-        if ($matches.Count -ne 1) { $missing.Add([string]$required) }
+        if ($capabilityMatches.Count -ne 1) { $missing.Add([string]$required) }
     }
     if ($missing.Count -gt 0) {
         throw (New-AiInstructionsRefusalException -Code capability-unavailable -Message ('Required projection runtime capabilities are unavailable: ' + ($missing.ToArray() -join ', ')))
@@ -1033,7 +1033,7 @@ function Get-AiInstructionsNormalizedExplicitIncludes {
     }
 
     $profilesById = @{}
-    foreach ($profile in @($Catalog.profiles)) { $profilesById[[string]$profile.id] = $profile }
+    foreach ($catalogProfile in @($Catalog.profiles)) { $profilesById[[string]$catalogProfile.id] = $catalogProfile }
     $skillsById = @{}
     $aliasesById = @{}
     foreach ($skill in @($Catalog.skills)) {
@@ -1060,12 +1060,12 @@ function Get-AiInstructionsNormalizedExplicitIncludes {
         if (-not $profilesById.ContainsKey($profileId)) {
             throw "AI instruction sync configuration references unknown profile '$profileId'."
         }
-        $profile = $profilesById[$profileId]
-        foreach ($skillIdValue in @($profile.includes)) {
+        $catalogProfile = $profilesById[$profileId]
+        foreach ($skillIdValue in @($catalogProfile.includes)) {
             $skillId = Resolve-AiInstructionsCatalogSkillId -SkillId ([string]$skillIdValue) -SkillsById $skillsById -AliasesById $aliasesById
             $profileSelected[$skillId] = $true
         }
-        foreach ($skillIdValue in @($profile.excludes)) {
+        foreach ($skillIdValue in @($catalogProfile.excludes)) {
             $skillId = Resolve-AiInstructionsCatalogSkillId -SkillId ([string]$skillIdValue) -SkillsById $skillsById -AliasesById $aliasesById
             $profileExcluded[$skillId] = $true
         }

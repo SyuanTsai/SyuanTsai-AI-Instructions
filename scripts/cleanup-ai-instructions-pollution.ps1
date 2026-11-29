@@ -309,13 +309,13 @@ function Restore-CleanupIndexSnapshot {
         $current = @(Get-CleanupIndexSnapshot -Repository $Repository -Paths $Paths)
         $restoreEntries = New-Object System.Collections.Generic.List[object]
         foreach ($snapshotEntry in $Snapshot) {
-            $matches = @($current | Where-Object { $_.Path -ceq [string]$snapshotEntry.Path })
-            if ($matches.Count -eq 0) {
+            $indexEntries = @($current | Where-Object { $_.Path -ceq [string]$snapshotEntry.Path })
+            if ($indexEntries.Count -eq 0) {
                 if ([int]$snapshotEntry.Stage -ne 0) { throw "Unable to restore a non-stage-zero Git index entry: $($snapshotEntry.Path)" }
                 $restoreEntries.Add($snapshotEntry)
                 continue
             }
-            if ($matches.Count -ne 1 -or [string]$matches[0].Line -cne [string]$snapshotEntry.Line) {
+            if ($indexEntries.Count -ne 1 -or [string]$indexEntries[0].Line -cne [string]$snapshotEntry.Line) {
                 $driftedPaths.Add([string]$snapshotEntry.Path)
             }
         }
@@ -750,9 +750,9 @@ function Get-CleanupClaudeProjectOwnedWorktreeRoots {
                 elseif ($candidate.schemaVersion -in @(2,3)) { Assert-ManagedManifest -Manifest $candidate }
                 elseif ($candidate.schemaVersion -eq 1) { Assert-LegacyManagedManifestV1 -Manifest $candidate }
                 else { throw "unsupported schemaVersion '$($candidate.schemaVersion)'." }
-                $matches = @($candidate.files | Where-Object { [string]$_.targetPath -ceq 'CLAUDE.md' })
-                if ($matches.Count -gt 1) { throw 'duplicate CLAUDE.md ownership entries.' }
-                if ($matches.Count -eq 1) { $managedEntry = $matches[0] }
+                $managedEntries = @($candidate.files | Where-Object { [string]$_.targetPath -ceq 'CLAUDE.md' })
+                if ($managedEntries.Count -gt 1) { throw 'duplicate CLAUDE.md ownership entries.' }
+                if ($managedEntries.Count -eq 1) { $managedEntry = $managedEntries[0] }
             }
             catch {
                 if ($Strict) { throw "Invalid linked worktree manifest '$manifestPath': $($_.Exception.Message)" }

@@ -202,14 +202,14 @@ function Test-CapabilityIdAvailable {
         }
     }
 
-    $matches = @($requirements | Where-Object {
+    $matchingRequirements = @($requirements | Where-Object {
         [string](Get-OptionalPropertyValue -Object $_ -Name 'id' -DefaultValue '') -ceq $CapabilityId
     })
-    if ($matches.Count -ne 1) {
+    if ($matchingRequirements.Count -ne 1) {
         throw "Conditional capability '$CapabilityId' for Skill '$([string]$Skill.id)' must declare exactly one compatibility requirement with its required kind and state."
     }
 
-    return [bool](Test-CapabilityRequirement -Requirement $matches[0] -Evidence $Evidence)
+    return [bool](Test-CapabilityRequirement -Requirement $matchingRequirements[0] -Evidence $Evidence)
 }
 
 function Test-SkillCompatibility {
@@ -452,8 +452,8 @@ function Resolve-SkillsSelection {
     )
 
     $profilesById = @{}
-    foreach ($profile in @($Catalog.profiles)) {
-        $profilesById[[string]$profile.id] = $profile
+    foreach ($catalogProfile in @($Catalog.profiles)) {
+        $profilesById[[string]$catalogProfile.id] = $catalogProfile
     }
 
     $skillsById = @{}
@@ -505,8 +505,8 @@ function Resolve-SkillsSelection {
             throw "Unknown Skills Catalog profile '$profileId'."
         }
 
-        $profile = $profilesById[$profileId]
-        foreach ($skillIdValue in @($profile.includes)) {
+        $catalogProfile = $profilesById[$profileId]
+        foreach ($skillIdValue in @($catalogProfile.includes)) {
             $configuredId = [string]$skillIdValue
             $skillId = Resolve-ConfiguredSkillId -SkillId $configuredId -SkillsById $skillsById -AliasesById $aliasesById
             if ([string]::IsNullOrWhiteSpace($skillId)) {
@@ -515,7 +515,7 @@ function Resolve-SkillsSelection {
             $selected[$skillId] = $true
             $profileSelected[$skillId] = $true
         }
-        foreach ($skillIdValue in @($profile.excludes)) {
+        foreach ($skillIdValue in @($catalogProfile.excludes)) {
             $configuredId = [string]$skillIdValue
             $skillId = Resolve-ConfiguredSkillId -SkillId $configuredId -SkillsById $skillsById -AliasesById $aliasesById
             if ([string]::IsNullOrWhiteSpace($skillId)) {

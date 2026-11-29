@@ -127,13 +127,13 @@ function Assert-Throws {
 function Get-AiInvariantIds {
     param([Parameter(Mandatory = $true)][string] $Text)
 
-    $matches = [regex]::Matches($Text, '<!-- ai-invariant:(?<id>[a-z0-9][a-z0-9.-]*) -->')
+    $invariantMarkers = [regex]::Matches($Text, '<!-- ai-invariant:(?<id>[a-z0-9][a-z0-9.-]*) -->')
     $prefixCount = [regex]::Matches($Text, '<!--\s*ai-invariant:').Count
-    if ($prefixCount -ne $matches.Count) {
+    if ($prefixCount -ne $invariantMarkers.Count) {
         throw 'An AI invariant marker is malformed.'
     }
 
-    foreach ($match in $matches) {
+    foreach ($match in $invariantMarkers) {
         $lineStart = $Text.LastIndexOf("`n", [Math]::Max(0, $match.Index - 1))
         if ($lineStart -lt 0) { $lineStart = 0 } else { $lineStart++ }
         $prefix = $Text.Substring($lineStart, $match.Index - $lineStart).Trim()
@@ -142,7 +142,7 @@ function Get-AiInvariantIds {
         }
     }
 
-    return @($matches | ForEach-Object { $_.Groups['id'].Value })
+    return @($invariantMarkers | ForEach-Object { $_.Groups['id'].Value })
 }
 
 function ConvertFrom-AiUnicodeEscape {
@@ -212,14 +212,14 @@ function Assert-AiLocalRuntimeSupportMatrix {
 function Get-AiRoutes {
     param([Parameter(Mandatory = $true)][string] $Text)
 
-    $matches = [regex]::Matches($Text, '(?m)^(?<line>[^\n]*<!-- ai-route:(?<payload>\{[^\n]*\}) -->[ \t]*)$')
+    $routeMarkers = [regex]::Matches($Text, '(?m)^(?<line>[^\n]*<!-- ai-route:(?<payload>\{[^\n]*\}) -->[ \t]*)$')
     $prefixCount = [regex]::Matches($Text, '<!--\s*ai-route:').Count
-    if ($prefixCount -ne $matches.Count) {
+    if ($prefixCount -ne $routeMarkers.Count) {
         throw 'An AI route marker is malformed or is not contained on one instruction line.'
     }
 
     $routes = @()
-    foreach ($match in $matches) {
+    foreach ($match in $routeMarkers) {
         $line = $match.Groups['line'].Value
         $json = $match.Groups['payload'].Value
         if (-not $line.TrimStart().StartsWith('-')) {

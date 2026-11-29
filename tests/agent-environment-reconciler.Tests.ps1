@@ -207,8 +207,8 @@ function New-TestProjectionSourceArchive {
         $archive=New-Object IO.Compression.ZipArchive($stream,[IO.Compression.ZipArchiveMode]::Create,$false)
         try{
             $entry=$archive.CreateEntry("agent-skills-$Commit/skills/$SkillId/SKILL.md",[IO.Compression.CompressionLevel]::Optimal)
-            $input=[IO.File]::OpenRead($PayloadPath);$output=$entry.Open()
-            try{$input.CopyTo($output)}finally{$output.Dispose();$input.Dispose()}
+            $sourceStream=[IO.File]::OpenRead($PayloadPath);$output=$entry.Open()
+            try{$sourceStream.CopyTo($output)}finally{$output.Dispose();$sourceStream.Dispose()}
         }finally{$archive.Dispose()}
     }finally{$stream.Dispose()}
     return $ArchivePath
@@ -2493,7 +2493,7 @@ Describe 'SYP-511 capability evidence reconciliation' {
         $newSkill.lifecycle=[pscustomobject][ordered]@{status='active';aliases=@($oldId)}
         $oldSkill.profiles=@()
         $oldSkill.lifecycle=[pscustomobject][ordered]@{status='removed';aliases=@();replacementId=$newId}
-        foreach($profile in @($catalog.profiles)){$profile.includes=@($profile.includes|ForEach-Object{if([string]$_-ceq$oldId){$newId}else{$_}})}
+        foreach($catalogProfile in @($catalog.profiles)){$catalogProfile.includes=@($catalogProfile.includes|ForEach-Object{if([string]$_-ceq$oldId){$newId}else{$_}})}
         $catalog.skills=@($catalog.skills)+@($newSkill)
         [byte[]]$catalogBytes=[Text.UTF8Encoding]::new($false).GetBytes(($catalog|ConvertTo-Json -Depth 20)+"`n")
         [IO.File]::WriteAllBytes($catalogPath,$catalogBytes)
@@ -2829,8 +2829,8 @@ Export-ModuleMember -Function Assert-UserProjectionRuntimeGate,Get-UserSkillsDes
             foreach($mode in @('verify','whatif')){foreach($classification in @('valid','malformed','orphan','invalid-name')){foreach($layout in @('legacy-only','new-only','both')){
                 $matrixUserHome=Join-Path $TestDrive "matrix-$mode-$classification-$layout";New-Item -ItemType Directory -Path $matrixUserHome|Out-Null;Add-MatrixResidue $matrixUserHome $classification $layout
                 $beforeUser=Get-TestTreeSnapshot $matrixUserHome;$beforeCodex=Get-TestTreeSnapshot $codexHome
-                $args=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$entry,'-CodexHome',$codexHome,'-UserHome',$matrixUserHome,'-OutputFormat','Json')+$(if($mode-ceq'verify'){@('-VerifyOnly')}else{@('-Apply','-WhatIf')})
-                $output=@(& $script:TestPowerShellExecutable @args);$exit=$LASTEXITCODE;$result=$output[-1]|ConvertFrom-Json
+                $processArguments=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$entry,'-CodexHome',$codexHome,'-UserHome',$matrixUserHome,'-OutputFormat','Json')+$(if($mode-ceq'verify'){@('-VerifyOnly')}else{@('-Apply','-WhatIf')})
+                $output=@(& $script:TestPowerShellExecutable @processArguments);$exit=$LASTEXITCODE;$result=$output[-1]|ConvertFrom-Json
                 $exit|Should Be 1;$result.Code|Should Be 'interrupted-install';(Get-TestTreeSnapshot $matrixUserHome)|Should Be $beforeUser;(Get-TestTreeSnapshot $codexHome)|Should Be $beforeCodex
                 if($layout-in@('new-only','both')){@(Get-ChildItem -Force -LiteralPath (Join-Path $matrixUserHome '.ai-instructions-txn')).Count|Should BeGreaterThan 0}
             }}}
@@ -2842,7 +2842,7 @@ Export-ModuleMember -Function Assert-UserProjectionRuntimeGate,Get-UserSkillsDes
                 $bothHome=Join-Path $TestDrive "matrix-recover-both-$classification";New-Item -ItemType Directory -Path $bothHome|Out-Null;Add-MatrixResidue $bothHome $classification 'both'
                 $bothBefore=Get-TestTreeSnapshot $bothHome;$bothCodexBefore=Get-TestTreeSnapshot $codexHome;$bothOutput=@(& $script:TestPowerShellExecutable -NoProfile -ExecutionPolicy Bypass -File $entry -CodexHome $codexHome -UserHome $bothHome -Recover -OutputFormat Json);$LASTEXITCODE|Should Be 1;($bothOutput[-1]|ConvertFrom-Json).Code|Should Be 'interrupted-install';(Get-TestTreeSnapshot $bothHome)|Should Be $bothBefore;(Get-TestTreeSnapshot $codexHome)|Should Be $bothCodexBefore
             }
-            foreach($mode in @('verify','whatif')){$matrixUserHome=Join-Path $TestDrive "matrix-baseline-$mode";New-Item -ItemType Directory -Path $matrixUserHome|Out-Null;$args=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$entry,'-CodexHome',$codexHome,'-UserHome',$matrixUserHome,'-OutputFormat','Json')+$(if($mode-ceq'verify'){@('-VerifyOnly')}else{@('-Apply','-WhatIf')});$output=@(& $script:TestPowerShellExecutable @args);$result=$output[-1]|ConvertFrom-Json;if($mode-ceq'verify'){$LASTEXITCODE|Should Be 2;$result.outcome|Should Be 'drift'}else{$LASTEXITCODE|Should Be 0;$result.outcome|Should Be 'planned'};Test-Path (Join-Path $matrixUserHome '.agents/skills/alpha/SKILL.md')|Should Be $false}
+            foreach($mode in @('verify','whatif')){$matrixUserHome=Join-Path $TestDrive "matrix-baseline-$mode";New-Item -ItemType Directory -Path $matrixUserHome|Out-Null;$processArguments=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$entry,'-CodexHome',$codexHome,'-UserHome',$matrixUserHome,'-OutputFormat','Json')+$(if($mode-ceq'verify'){@('-VerifyOnly')}else{@('-Apply','-WhatIf')});$output=@(& $script:TestPowerShellExecutable @processArguments);$result=$output[-1]|ConvertFrom-Json;if($mode-ceq'verify'){$LASTEXITCODE|Should Be 2;$result.outcome|Should Be 'drift'}else{$LASTEXITCODE|Should Be 0;$result.outcome|Should Be 'planned'};Test-Path (Join-Path $matrixUserHome '.agents/skills/alpha/SKILL.md')|Should Be $false}
             $downgradeHome=Join-Path $TestDrive 'matrix-downgrade';New-Item -ItemType Directory -Force -Path (Join-Path $downgradeHome '.agents')|Out-Null
             Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'catalog/examples/user-skills-managed-manifest-v3.example.json') -Destination (Join-Path $downgradeHome '.agents/catalog-skills.manifest.json')
             $downgradeBefore=Get-TestTreeSnapshot $downgradeHome;$downgradeCodexBefore=Get-TestTreeSnapshot $codexHome

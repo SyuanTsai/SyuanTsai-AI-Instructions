@@ -49,9 +49,9 @@ $fixtureHome=New-Home 'home-clean'
 $personal=Join-Path $fixtureHome '.agents/skills/personal/SKILL.md'
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $personal))
 [IO.File]::WriteAllText($personal,'owned personal content')
-$profile=Join-Path $fixtureHome 'diagram-profile.json'
-[IO.File]::WriteAllText($profile,'{"brand":"personal"}')
-$profileHash=Hash $profile
+$profilePath=Join-Path $fixtureHome 'diagram-profile.json'
+[IO.File]::WriteAllText($profilePath,'{"brand":"personal"}')
+$profileHash=Hash $profilePath
 $first=Invoke-UserSkillsReconciliation -DesiredState $desired -UserHome $fixtureHome -Mode Apply
 Assert-Case ($first.outcome -ceq 'applied') 'Initial installation failed.'
 foreach($file in $desired.Files) {Assert-Case ((Hash (Join-Path $fixtureHome $file.targetPath)) -ceq $file.sha256) 'Installed bytes mismatch.'}
@@ -73,7 +73,7 @@ $emptyManifest.files=@()
 $empty=[pscustomobject]@{RuntimeRoot=$runtime;Catalog=$desired.Catalog;SkillIds=@();Files=@();Manifest=$emptyManifest}
 $removed=Invoke-UserSkillsReconciliation -DesiredState $empty -UserHome $fixtureHome -Mode Apply
 Assert-Case ($removed.outcome -ceq 'applied' -and @($removed.removed).Count -eq 282) 'Managed deselection failed.'
-Assert-Case (([IO.File]::ReadAllText($personal)) -ceq 'owned personal content' -and (Hash $profile) -ceq $profileHash) 'Personal content or profile changed.'
+Assert-Case (([IO.File]::ReadAllText($personal)) -ceq 'owned personal content' -and (Hash $profilePath) -ceq $profileHash) 'Personal content or profile changed.'
 $rollbackHome=New-Home 'home-rollback'
 $rollback=Invoke-UserSkillsReconciliation -DesiredState $desired -UserHome $rollbackHome -Mode Apply -FailureAfterMutationCount 3
 Assert-Case ($rollback.outcome -ceq 'failed' -and $rollback.rollbackState -ceq 'completed') 'Injected failure did not roll back.'

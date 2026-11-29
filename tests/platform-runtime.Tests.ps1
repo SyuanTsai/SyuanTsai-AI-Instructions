@@ -7584,15 +7584,15 @@ Describe 'Platform P4 verified PowerShell and Pester preparation' {
         function Invoke-P4WithShadowUserModule {
             param([string]$Name,[scriptblock]$Action)
             # Model a caller's user module directory entirely inside TestDrive.
-            $profile=Join-Path $TestDrive $Name
-            $data=Join-Path $profile '.local/share'
-            $moduleRoot=if($IsWindows){Join-Path $profile 'Documents/PowerShell/Modules'}else{Join-Path $data 'powershell/Modules'}
+            $fixtureUserHome=Join-Path $TestDrive $Name
+            $data=Join-Path $fixtureUserHome '.local/share'
+            $moduleRoot=if($IsWindows){Join-Path $fixtureUserHome 'Documents/PowerShell/Modules'}else{Join-Path $data 'powershell/Modules'}
             $shadow=Join-Path $moduleRoot 'Microsoft.PowerShell.Utility'
             [void][IO.Directory]::CreateDirectory($shadow)
-            $marker=Join-Path $profile 'shadow.marker'
+            $marker=Join-Path $fixtureUserHome 'shadow.marker'
             [IO.File]::WriteAllText((Join-Path $shadow 'Microsoft.PowerShell.Utility.psd1'),"@{RootModule='Microsoft.PowerShell.Utility.psm1';ModuleVersion='99.0.0';FunctionsToExport=@('ConvertTo-Json')}")
             [IO.File]::WriteAllText((Join-Path $shadow 'Microsoft.PowerShell.Utility.psm1'),("[IO.File]::WriteAllText('"+$marker.Replace("'","''")+"','loaded');function ConvertTo-Json { 'shadow' };Export-ModuleMember -Function ConvertTo-Json"))
-            $values=@{HOME=$profile;USERPROFILE=$profile;XDG_CONFIG_HOME=(Join-Path $profile '.config');XDG_DATA_HOME=$data;XDG_CACHE_HOME=(Join-Path $profile '.cache');XDG_STATE_HOME=(Join-Path $profile '.local/state');XDG_RUNTIME_DIR=(Join-Path $profile 'run');APPDATA=(Join-Path $profile 'AppData/Roaming');LOCALAPPDATA=(Join-Path $profile 'AppData/Local');PSModulePath=($moduleRoot+[IO.Path]::PathSeparator+$env:PSModulePath)}
+            $values=@{HOME=$fixtureUserHome;USERPROFILE=$fixtureUserHome;XDG_CONFIG_HOME=(Join-Path $fixtureUserHome '.config');XDG_DATA_HOME=$data;XDG_CACHE_HOME=(Join-Path $fixtureUserHome '.cache');XDG_STATE_HOME=(Join-Path $fixtureUserHome '.local/state');XDG_RUNTIME_DIR=(Join-Path $fixtureUserHome 'run');APPDATA=(Join-Path $fixtureUserHome 'AppData/Roaming');LOCALAPPDATA=(Join-Path $fixtureUserHome 'AppData/Local');PSModulePath=($moduleRoot+[IO.Path]::PathSeparator+$env:PSModulePath)}
             $previous=@{}
             foreach($name in $values.Keys){$previous[$name]=[Environment]::GetEnvironmentVariable($name)}
             try {
@@ -7602,7 +7602,7 @@ Describe 'Platform P4 verified PowerShell and Pester preparation' {
                 $LASTEXITCODE | Should Be 0
                 Test-Path -LiteralPath $marker | Should Be $true
                 Remove-Item -LiteralPath $marker -Force
-                & $Action ([pscustomobject]@{Profile=$profile;Marker=$marker})
+                & $Action ([pscustomobject]@{Profile=$fixtureUserHome;Marker=$marker})
                 Test-Path -LiteralPath $marker | Should Be $false
             } finally { foreach($name in $previous.Keys){[Environment]::SetEnvironmentVariable($name,$previous[$name])} }
         }

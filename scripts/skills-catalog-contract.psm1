@@ -241,18 +241,18 @@ function Assert-SkillsCatalogCommon {
     $profiles = Get-RequiredProperty -Object $Catalog -Name 'profiles' -Context 'Skills Catalog'
     Assert-Array -Value $profiles -Context 'Skills Catalog profiles'
     $profileIds = @{}; $profileDocuments = @{}
-    foreach ($profile in @($profiles)) {
-        Assert-OnlyProperties -Object $profile -Allowed @('id','description','default','includes','excludes') -Context 'Skills Catalog profile'
-        $profileId = Get-RequiredProperty -Object $profile -Name 'id' -Context 'Skills Catalog profile'
+    foreach ($catalogProfile in @($profiles)) {
+        Assert-OnlyProperties -Object $catalogProfile -Allowed @('id','description','default','includes','excludes') -Context 'Skills Catalog profile'
+        $profileId = Get-RequiredProperty -Object $catalogProfile -Name 'id' -Context 'Skills Catalog profile'
         Assert-StableId -Value $profileId -Context 'Skills Catalog profile id'
         if ($profileIds.ContainsKey([string]$profileId)) { throw "Duplicate Skills Catalog profile ID: $profileId" }
-        $profileIds[[string]$profileId] = $true; $profileDocuments[[string]$profileId] = $profile
-        Assert-NonEmptyString -Value (Get-RequiredProperty -Object $profile -Name 'description' -Context "Skills Catalog profile '$profileId'") -Context "Skills Catalog profile '$profileId' description"
-        $defaultValue = Get-RequiredProperty -Object $profile -Name 'default' -Context "Skills Catalog profile '$profileId'"
+        $profileIds[[string]$profileId] = $true; $profileDocuments[[string]$profileId] = $catalogProfile
+        Assert-NonEmptyString -Value (Get-RequiredProperty -Object $catalogProfile -Name 'description' -Context "Skills Catalog profile '$profileId'") -Context "Skills Catalog profile '$profileId' description"
+        $defaultValue = Get-RequiredProperty -Object $catalogProfile -Name 'default' -Context "Skills Catalog profile '$profileId'"
         if ($defaultValue -isnot [bool]) { throw "Skills Catalog profile '$profileId' default must be boolean." }
-        Assert-StableIdArray -Value (Get-RequiredProperty -Object $profile -Name 'includes' -Context "Skills Catalog profile '$profileId'") -Context "Skills Catalog profile '$profileId' includes" -AllowEmpty
-        Assert-StableIdArray -Value (Get-RequiredProperty -Object $profile -Name 'excludes' -Context "Skills Catalog profile '$profileId'") -Context "Skills Catalog profile '$profileId' excludes" -AllowEmpty
-        foreach ($excludedId in @($profile.excludes)) { if (@($profile.includes) -contains [string]$excludedId) { throw "Skills Catalog profile '$profileId' includes and excludes Skill '$excludedId'." } }
+        Assert-StableIdArray -Value (Get-RequiredProperty -Object $catalogProfile -Name 'includes' -Context "Skills Catalog profile '$profileId'") -Context "Skills Catalog profile '$profileId' includes" -AllowEmpty
+        Assert-StableIdArray -Value (Get-RequiredProperty -Object $catalogProfile -Name 'excludes' -Context "Skills Catalog profile '$profileId'") -Context "Skills Catalog profile '$profileId' excludes" -AllowEmpty
+        foreach ($excludedId in @($catalogProfile.excludes)) { if (@($catalogProfile.includes) -contains [string]$excludedId) { throw "Skills Catalog profile '$profileId' includes and excludes Skill '$excludedId'." } }
     }
     if ($profileIds.Count -eq 0) { throw 'Skills Catalog must contain at least one profile.' }
 
@@ -396,9 +396,9 @@ function Assert-SkillsCatalogCommon {
     }
 
     foreach ($profileId in $profileDocuments.Keys) {
-        $profile = $profileDocuments[$profileId]
-        foreach ($skillId in @($profile.includes)+@($profile.excludes)) { if (-not $skillIds.ContainsKey([string]$skillId)) { throw "Skills Catalog profile '$profileId' references unknown Skill '$skillId'." } }
-        foreach ($skillId in @($profile.includes)) {
+        $catalogProfile = $profileDocuments[$profileId]
+        foreach ($skillId in @($catalogProfile.includes)+@($catalogProfile.excludes)) { if (-not $skillIds.ContainsKey([string]$skillId)) { throw "Skills Catalog profile '$profileId' references unknown Skill '$skillId'." } }
+        foreach ($skillId in @($catalogProfile.includes)) {
             if (@($skillDocuments[[string]$skillId].profiles) -notcontains [string]$profileId) { throw "Skills Catalog profile '$profileId' includes Skill '$skillId', but the Skill does not declare that profile." }
             if ([string]$skillDocuments[[string]$skillId].lifecycle.status -eq 'removed') { throw "Skills Catalog profile '$profileId' cannot include removed Skill '$skillId'." }
         }
@@ -1309,7 +1309,7 @@ function Assert-SyncConfigurationV4 {
     if ([string]$selection.repository -cne $script:CanonicalAiInstructionsRepository) { throw "AI instruction sync configuration catalog repository must be the canonical repository '$script:CanonicalAiInstructionsRepository'." }
     $catalogRef=Get-RequiredProperty -Object $selection -Name 'ref' -Context 'AI instruction sync configuration catalog'; Assert-NonEmptyString -Value $catalogRef -Context 'AI instruction sync configuration catalog ref'; if ([string]$catalogRef -cnotmatch '^[0-9a-f]{40}$') { throw 'AI instruction sync configuration catalog ref must be a full lowercase commit SHA.' }
     Assert-StableIdArray -Value (Get-RequiredProperty -Object $selection -Name 'profiles' -Context 'AI instruction sync configuration catalog') -Context 'AI instruction sync configuration catalog profiles' -AllowEmpty; Assert-StableIdArray -Value (Get-RequiredProperty -Object $selection -Name 'includeSkills' -Context 'AI instruction sync configuration catalog') -Context 'AI instruction sync configuration catalog includeSkills' -AllowEmpty; Assert-StableIdArray -Value (Get-RequiredProperty -Object $selection -Name 'excludeSkills' -Context 'AI instruction sync configuration catalog') -Context 'AI instruction sync configuration catalog excludeSkills' -AllowEmpty
-    $profileIds=@{}; foreach ($profile in @($Catalog.profiles)) { $profileIds[[string]$profile.id]=$true }; $skillIds=@{}; foreach ($skill in @($Catalog.skills)) { $skillIds[[string]$skill.id]=$true }
+    $profileIds=@{}; foreach ($catalogProfile in @($Catalog.profiles)) { $profileIds[[string]$catalogProfile.id]=$true }; $skillIds=@{}; foreach ($skill in @($Catalog.skills)) { $skillIds[[string]$skill.id]=$true }
     foreach ($profileId in @($selection.profiles)) { if (-not $profileIds.ContainsKey([string]$profileId)) { throw "AI instruction sync configuration references unknown profile '$profileId'." } }
     foreach ($skillId in @($selection.includeSkills)+@($selection.excludeSkills)) { if (-not $skillIds.ContainsKey([string]$skillId)) { throw "AI instruction sync configuration references unknown Skill '$skillId'." } }
     foreach ($skillId in @($selection.includeSkills)) { if (@($selection.excludeSkills) -contains [string]$skillId) { throw "AI instruction sync configuration both includes and excludes Skill '$skillId'." } }

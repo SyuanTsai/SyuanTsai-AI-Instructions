@@ -373,9 +373,9 @@ Describe 'SYP280 runner inventory performance and compatibility' -Tag 'SYP280' {
         try { Invoke-StandardValidationCommandAndRecord @boundaryArguments }
         catch { $failure=$_.Exception.Message }
         if ($null -eq $failure -or $failure -notmatch ('^'+$Pattern+'\|')) { throw 'Non-success child must be refused.' }
-        $event=$script:StandardValidationLastEvent
-        $raw=Get-Content -Raw -LiteralPath $event.outputPath | ConvertFrom-Json
-        if ($event.exitCode -ne $ExitCode -or $raw.process.exitCode -ne $ExitCode -or $raw.process.status -cne $Status) {
+        $eventRecord=$script:StandardValidationLastEvent
+        $raw=Get-Content -Raw -LiteralPath $eventRecord.outputPath | ConvertFrom-Json
+        if ($eventRecord.exitCode -ne $ExitCode -or $raw.process.exitCode -ne $ExitCode -or $raw.process.status -cne $Status) {
             throw 'Timing or evidence must not replace the real child result.'
         }
     }
@@ -794,9 +794,9 @@ Describe 'SYP258 source validation result gate' {
         @{ Name='Static_unknown_severity'; Change={param($r) Set-SourceGateEnvelope $r 5 {param($e) $e.findings=@([pscustomobject]@{severity='unknown'})}} },
         @{ Name='Static_missing_package'; Change={param($r) Set-SourceGateEnvelope $r 5 {param($e) $e.activeSkills=@('alpha')}} },
         @{ Name='raw_replacement'; Change={param($r) [IO.File]::WriteAllText($r.sourceValidation.events[0].outputPath, '{}')} },
-        @{ Name='version_only_output'; Change={param($r) $event=$r.sourceValidation.events[0]; $raw=Get-Content -Raw $event.outputPath | ConvertFrom-Json; $raw.stdout='tool v1.0.0'; $raw.process.stdout=$raw.stdout; $event.outputSha256=Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr ''; Write-SourceGateFixtureJson $event.outputPath $raw} },
-        @{ Name='raw_cleanup_failure'; Change={param($r) $event=$r.sourceValidation.events[0]; $raw=Get-Content -Raw $event.outputPath | ConvertFrom-Json; $raw.process.cleanedUp=$false; Write-SourceGateFixtureJson $event.outputPath $raw} },
-        @{ Name='raw_process_stream_mismatch'; Change={param($r) $event=$r.sourceValidation.events[0]; $raw=Get-Content -Raw $event.outputPath | ConvertFrom-Json; $raw.process.stdout='different stream'; Write-SourceGateFixtureJson $event.outputPath $raw} },
+        @{ Name='version_only_output'; Change={param($r) $eventRecord=$r.sourceValidation.events[0]; $raw=Get-Content -Raw $eventRecord.outputPath | ConvertFrom-Json; $raw.stdout='tool v1.0.0'; $raw.process.stdout=$raw.stdout; $eventRecord.outputSha256=Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr ''; Write-SourceGateFixtureJson $eventRecord.outputPath $raw} },
+        @{ Name='raw_cleanup_failure'; Change={param($r) $eventRecord=$r.sourceValidation.events[0]; $raw=Get-Content -Raw $eventRecord.outputPath | ConvertFrom-Json; $raw.process.cleanedUp=$false; Write-SourceGateFixtureJson $eventRecord.outputPath $raw} },
+        @{ Name='raw_process_stream_mismatch'; Change={param($r) $eventRecord=$r.sourceValidation.events[0]; $raw=Get-Content -Raw $eventRecord.outputPath | ConvertFrom-Json; $raw.process.stdout='different stream'; Write-SourceGateFixtureJson $eventRecord.outputPath $raw} },
         @{ Name='Pester_zero_discovery'; Change={param($r) $r.checks[1].testCounts.total=0; $r.checks[1].testCounts.passed=0} },
         @{ Name='Pester_case_failure'; Change={param($r) $r.checks[1].testCounts.failed=1; $r.checks[1].testCounts.passed=1} },
         @{ Name='Pester_skip'; Change={param($r) $r.checks[1].testCounts.skipped=1; $r.checks[1].testCounts.passed=1} },
@@ -6722,11 +6722,11 @@ Describe 'SYP171 internal source continuation authority binding' {
             $standard -notmatch 'internal-source-continuation-v1\.schema\.json') {
             throw 'The normative Standard must require the continuation policy and schemas to come from the authenticated authority snapshot.'
         }
-        $profile = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $root 'docs/standards/static-parser-host-ownership.json') | ConvertFrom-Json
-        if ($profile.officialScannerVersion -cne '2.13.0' -or
-            $profile.officialScannerReleaseCommit -cne '091a509b3d6ba8ff5be528966e1f43c2e68cf214' -or
-            $profile.officialScannerReleaseAssetSha256 -cne '41e097b4127c0aa0732ad31cc909f8aee0b907d97816c866a55b8e782a6ca6dc' -or
-            $profile.officialAnalyzerSha256 -cne 'c799169f9ad716f8dbbbec5892ef76affd0f9974433709ed0c1cfc3bcd0b66a4' -or
+        $ownershipProfile = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $root 'docs/standards/static-parser-host-ownership.json') | ConvertFrom-Json
+        if ($ownershipProfile.officialScannerVersion -cne '2.13.0' -or
+            $ownershipProfile.officialScannerReleaseCommit -cne '091a509b3d6ba8ff5be528966e1f43c2e68cf214' -or
+            $ownershipProfile.officialScannerReleaseAssetSha256 -cne '41e097b4127c0aa0732ad31cc909f8aee0b907d97816c866a55b8e782a6ca6dc' -or
+            $ownershipProfile.officialAnalyzerSha256 -cne 'c799169f9ad716f8dbbbec5892ef76affd0f9974433709ed0c1cfc3bcd0b66a4' -or
             $standard -notmatch 'SkillSpector 2\.13\.0') {
             throw 'The normative Standard and parser profile must bind the reviewed SkillSpector 2.13.0 release.'
         }

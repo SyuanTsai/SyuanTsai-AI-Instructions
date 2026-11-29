@@ -379,8 +379,8 @@ function Test-Syp214CrashRecoveryRepositoryTree {
     $beforeRecords=@($Before)
     $afterRecords=@($After)
     foreach($record in $beforeRecords){
-        $matches=@($afterRecords | Where-Object { [string]$_.relativePath -ceq [string]$record.relativePath })
-        if($matches.Count -ne 1 -or -not (Test-Syp214FileInventoryRecordEqual -Left $record -Right $matches[0])){return $false}
+        $matchingRecords=@($afterRecords | Where-Object { [string]$_.relativePath -ceq [string]$record.relativePath })
+        if($matchingRecords.Count -ne 1 -or -not (Test-Syp214FileInventoryRecordEqual -Left $record -Right $matchingRecords[0])){return $false}
     }
     $extras=@($afterRecords | Where-Object {
         $candidate=$_
@@ -823,11 +823,11 @@ function Test-Syp214InventoryComposedFromSnapshots {
     param([object[]]$Before,[object[]]$Applied,[object[]]$Actual)
     $beforeRecords=@($Before);$appliedRecords=@($Applied);$actualRecords=@($Actual)
     foreach($record in $actualRecords){
-        $matches=@($beforeRecords+$appliedRecords | Where-Object {
+        $matchingRecords=@($beforeRecords+$appliedRecords | Where-Object {
             [string]$_.relativePath -ceq [string]$record.relativePath -and
             (Test-Syp214FileInventoryRecordEqual -Left $_ -Right $record)
         })
-        if($matches.Count -eq 0){return $false}
+        if($matchingRecords.Count -eq 0){return $false}
     }
     foreach($path in @(($beforeRecords+$appliedRecords | ForEach-Object { [string]$_.relativePath }) | Sort-Object -Unique)){
         $beforeHas=@($beforeRecords | Where-Object { [string]$_.relativePath -ceq $path }).Count -gt 0

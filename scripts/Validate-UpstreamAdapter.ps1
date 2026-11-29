@@ -87,8 +87,8 @@ function Assert-AdapterPropertySet {
         if ($Expected -cnotcontains $name) { throw "$Context contains unknown field '$name'." }
     }
     foreach ($name in $Expected) {
-        $matches = @($actual | Where-Object { $_ -ceq $name })
-        if ($matches.Count -gt 1) { throw "$Context contains duplicate field '$name'." }
+        $matchingFields = @($actual | Where-Object { $_ -ceq $name })
+        if ($matchingFields.Count -gt 1) { throw "$Context contains duplicate field '$name'." }
     }
 }
 
@@ -627,17 +627,17 @@ function Assert-AdapterReservedSurfacePaths {
         $parts = @(([string]$reserved.relative) -split '/')
         for ($index = 0; $index -lt $parts.Count; $index++) {
             $expectedName = [string]$parts[$index]
-            $matches = @(Get-ChildItem -Force -LiteralPath $current -ErrorAction Stop | Where-Object {
+            $matchingEntries = @(Get-ChildItem -Force -LiteralPath $current -ErrorAction Stop | Where-Object {
                 [string]::Equals([string]$_.Name, $expectedName, [System.StringComparison]::OrdinalIgnoreCase)
             })
-            foreach ($match in $matches) {
+            foreach ($match in $matchingEntries) {
                 $matchPath = [System.IO.Path]::GetFullPath($match.FullName)
                 [void](Assert-AdapterNoReparsePath -Path $matchPath -Root $rootFull -Context $reserved.context)
                 if ([string]$match.Name -cne $expectedName) {
                     throw "BLOCK: $($reserved.context) contains noncanonical case alias '$($match.Name)' for '$expectedName'."
                 }
             }
-            $exact = @($matches | Where-Object { [string]$_.Name -ceq $expectedName })
+            $exact = @($matchingEntries | Where-Object { [string]$_.Name -ceq $expectedName })
             if ($exact.Count -eq 0) { break }
             if ([string]$reserved.relative -ceq 'hooks') {
                 throw "BLOCK: Plugin hooks path is not permitted by the '$($Policy.hooksPolicy)' hooks policy."
@@ -981,8 +981,8 @@ function Assert-AdapterMcpServers {
                 throw "BLOCK: $Context server '$($serverProperty.Name)' uses an unapproved endpoint."
             }
         }
-        $args = Get-AdapterProperty -Object $server -Name 'args'
-        if ($null -ne $args) { Assert-AdapterStringArray -Value $args -Context "$Context server '$($serverProperty.Name)' args" -AllowEmpty }
+        $serverArguments = Get-AdapterProperty -Object $server -Name 'args'
+        if ($null -ne $serverArguments) { Assert-AdapterStringArray -Value $serverArguments -Context "$Context server '$($serverProperty.Name)' args" -AllowEmpty }
     }
 }
 
