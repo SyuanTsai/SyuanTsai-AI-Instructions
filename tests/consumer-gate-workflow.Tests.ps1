@@ -244,7 +244,8 @@ Describe 'Consumer gate workflow templates' {
                 $scriptBlock = [scriptblock]::Create($verify.run)
                 foreach ($case in $cases) {
                     [IO.File]::WriteAllText($env:GITHUB_OUTPUT, '')
-                    $LASTEXITCODE = 0
+                    # 以真正的原生命令讓 $LASTEXITCODE 為 0，不直接指派自動變數。
+                    & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command 'exit 0'
                     & $scriptBlock
                     (Get-Content -LiteralPath $env:GITHUB_OUTPUT) | Should BeExactly "retry=$($case.Retry)"
                 }
