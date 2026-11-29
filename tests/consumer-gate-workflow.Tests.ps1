@@ -116,8 +116,8 @@ Describe 'Consumer gate workflow templates' {
             $finalize=Get-ConsumerWorkflowStep $workflow.jobs.gate 'Finalize consumer gate'
             if (
                 $prepare.env.STANDARD_VALIDATION_GITHUB_API_TOKEN -cne '${{ github.token }}' -or
-                $null -ne $validate.env.STANDARD_VALIDATION_GITHUB_API_TOKEN -or
-                $null -ne $finalize.env.STANDARD_VALIDATION_GITHUB_API_TOKEN
+                $null -ne $validate.env['STANDARD_VALIDATION_GITHUB_API_TOKEN'] -or
+                $null -ne $finalize.env['STANDARD_VALIDATION_GITHUB_API_TOKEN']
             ) { throw 'Resolver token is not prepare-only.' }
             $token=Get-ConsumerWorkflowStep $workflow.jobs.report 'Create App token'
             if (
@@ -169,6 +169,105 @@ Describe 'Consumer gate workflow templates' {
          $script:Formal | Should Match 'persist-credentials: false'
     }
 
+    # Scenario: PR checkout 之後到 transition push 判斷之前有兩次可選的重試。
+    # Purpose: 限制重試次數與等待時間，並保留原本的 checkout 設定及憑證邊界。
+    It 'UnitT12_bounds_merge_ref_retries_to_two_pull_request_target_checkouts' {
+        $gate = $script:FormalYaml.jobs.gate
+        $checkout = Get-ConsumerWorkflowStep $gate 'Checkout candidate'
+        $stepNames = @($gate.steps.name)
+        $start = [array]::IndexOf($stepNames, 'Checkout candidate') + 1
+        $end = [array]::IndexOf($stepNames, 'Detect transition push') - 1
+        ($end - $start + 1) | Should Be 6
+        $steps = @($gate.steps[$start..$end])
+        ($steps.properties | ForEach-Object { $_['id'] }) -join ',' | Should BeExactly `
+            'merge_ref_status,wait_merge_ref_retry_1,checkout_candidate_retry_1,merge_ref_status_after_retry_1,wait_merge_ref_retry_2,checkout_candidate_retry_2'
+
+        $prOnly = "github.event_name == 'pull_request_target'"
+        $firstRetry = "$prOnly && steps.merge_ref_status.outputs.retry == 'true'"
+        $secondRetry = "$prOnly && steps.merge_ref_status_after_retry_1.outputs.retry == 'true'"
+        $conditions = @($prOnly, $firstRetry, $firstRetry, $firstRetry, $secondRetry, $secondRetry)
+        for ($index = 0; $index -lt $steps.Count; $index++) {
+            $steps[$index].name | Should Not BeNullOrEmpty
+            $steps[$index].properties['if'] | Should BeExactly $conditions[$index]
+            $steps[$index].properties.Contains('continue-on-error') | Should Be $false
+        }
+        $steps[1].run.Trim() | Should BeExactly 'Start-Sleep -Seconds 20'
+        $steps[4].run.Trim() | Should BeExactly 'Start-Sleep -Seconds 40'
+        foreach ($verify in @($steps[0], $steps[3])) {
+            $verify.properties['shell'] | Should BeExactly 'pwsh'
+            $verify.env.Count | Should Be 2
+            $verify.env['PR_BASE'] | Should BeExactly '${{ github.sha }}'
+            $verify.env['PR_HEAD'] | Should BeExactly '${{ github.event.pull_request.head.sha }}'
+            $verify.run | Should Not Match '(?i)\b(token|secret)s?\b'
+        }
+        foreach ($retry in @($steps[2], $steps[5])) {
+            $retry.properties['uses'] | Should Match '^actions/checkout@[0-9a-f]{40}\b'
+            $retry.properties['uses'] | Should BeExactly $checkout.properties['uses']
+            $retry.env.Count | Should Be 0
+            $retry.with.Count | Should Be 4
+            $retry.with['path'] | Should BeExactly 'candidate'
+            $retry.with['ref'] | Should BeExactly $checkout.with['ref']
+            $retry.with['fetch-depth'] | Should BeExactly '0'
+            $retry.with['persist-credentials'] | Should BeExactly 'false'
+        }
+    }
+
+    # Scenario: 兩個檢查步驟分別讀到事件指定的 parents、較新的 base、舊 head 或非合併提交。
+    # Purpose: 只有 head 尚未對上或缺少完整的 parent 資訊時才重試。
+    It 'UnitT13_retries_stale_merge_heads_but_leaves_base_mismatches_to_authority' {
+        $base = 'a' * 40
+        $head = 'b' * 40
+        $other = 'c' * 40
+        $cases = @(
+            @{ Parents = "$base $head"; Retry = 'false' }
+            @{ Parents = "$other $head"; Retry = 'false' }
+            @{ Parents = "$base $other"; Retry = 'true' }
+            @{ Parents = $base; Retry = 'true' }
+        )
+        $verifications = @($script:FormalYaml.jobs.gate.steps | Where-Object {
+            $_.properties['id'] -in @('merge_ref_status', 'merge_ref_status_after_retry_1')
+        })
+        $verifications.Count | Should Be 2
+        $savedEnvironment = @{}
+        foreach ($name in @('PR_BASE', 'PR_HEAD', 'GITHUB_OUTPUT')) {
+            $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        }
+        try {
+            $env:PR_BASE = $base
+            $env:PR_HEAD = $head
+            $env:GITHUB_OUTPUT = Join-Path $TestDrive 'merge-ref-output'
+            function git {
+                ($args -join ' ') | Should BeExactly '-C candidate show -s --format=%P HEAD'
+                $case.Parents
+            }
+            foreach ($verify in $verifications) {
+                $scriptBlock = [scriptblock]::Create($verify.run)
+                foreach ($case in $cases) {
+                    [IO.File]::WriteAllText($env:GITHUB_OUTPUT, '')
+                    # 以真正的原生命令讓 $LASTEXITCODE 為 0，不直接指派自動變數。
+                    & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command 'exit 0'
+                    & $scriptBlock
+                    (Get-Content -LiteralPath $env:GITHUB_OUTPUT) | Should BeExactly "retry=$($case.Retry)"
+                }
+            }
+        } finally {
+            foreach ($name in $savedEnvironment.Keys) {
+                [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process')
+            }
+        }
+    }
+
+    # Scenario: 重試已結束，但 candidate 的 parents 仍與事件不符。
+    # Purpose: Prepare 仍呼叫受保護的 bootstrap，並由 Assert-Revisions 拒絕不符的 parents。
+    It 'UnitT14_preserves_the_protected_bootstrap_parent_check_after_retries' {
+        $prepare = Get-ConsumerWorkflowStep $script:FormalYaml.jobs.gate 'Prepare consumer gate'
+        $prepare.properties['if'] | Should BeExactly "steps.transition_push.outputs.skip != 'true'"
+        $prepare.run | Should Match ([regex]::Escape('& ./base/scripts/Invoke-PinnedAuthority.ps1 -Phase prepare'))
+        $bootstrap = Get-Content -Raw -Encoding UTF8 (Join-Path $script:RepositoryRoot 'consumer/bootstrap/Invoke-PinnedAuthority.ps1')
+        $bootstrap | Should Match ([regex]::Escape('Assert-Revisions $TriggerEvent $BaseRevision $CandidateRevision $HeadRevision $BaseRoot $CandidateRoot'))
+        $bootstrap | Should Match ([regex]::Escape('if ($parents.Count -ne 2 -or $parents[0] -cne $Base -or $parents[1] -cne $Head) { Throw-ConsumerResult FAILED'))
+    }
+
     # Scenario: Every checkout job starts by disabling hosted-runner line-ending conversion.
     # Purpose: Base and candidate protected bytes remain LF before any checkout, and deleting any one setup step makes the contract fail.
     It 'UnitT15_configures_lf_before_every_checkout_and_rejects_each_step_deletion' {
@@ -183,7 +282,8 @@ Describe 'Consumer gate workflow templates' {
             Assert-CheckoutLineEndingSetup $block
             if($case.Text -ceq $script:Formal){
                 @([regex]::Matches($block,'fetch-depth: 2')).Count|Should Be 1
-                @([regex]::Matches($block,'fetch-depth: 0')).Count|Should Be 1
+                $candidateCheckouts = if ($case.Name -ceq 'gate') { 3 } else { 1 }
+                @([regex]::Matches($block,'fetch-depth: 0')).Count|Should Be $candidateCheckouts
             } else {
                 @([regex]::Matches($block,'fetch-depth: 2')).Count|Should Be 2
                 @([regex]::Matches($block,'fetch-depth: 0')).Count|Should Be 0
@@ -193,6 +293,54 @@ Describe 'Consumer gate workflow templates' {
             $setup.Success|Should Be $true
             $mutant=(ConvertTo-ConsumerWorkflowLf $block).Remove($setup.Groups['step'].Index,$setup.Groups['step'].Length)
             {Assert-CheckoutLineEndingSetup $mutant}|Should Throw
+        }
+    }
+
+    # Scenario: pull_request_target 的 candidate checkout 已完成，合併提交與 PR head 的 SHA 不同。
+    # Purpose: Bind 讀取最後一次成功 checkout 的 HEAD，並把該 SHA 傳給 Prepare、Validate 與 Finalize。
+    It 'UnitT16_binds_the_checked_out_candidate_head_after_retries_for_all_gate_phases' {
+        $gate = $script:FormalYaml.jobs.gate
+        $bind = Get-ConsumerWorkflowStep $gate 'Bind gate inputs'
+        $bindIndex = [array]::IndexOf($gate.steps, $bind)
+        $candidateCheckouts = @($gate.steps | Where-Object {
+            $_.properties['uses'] -match '^actions/checkout@' -and $_.with['path'] -ceq 'candidate'
+        })
+        foreach ($checkout in $candidateCheckouts) {
+            [array]::IndexOf($gate.steps, $checkout) | Should BeLessThan $bindIndex
+        }
+
+        $candidateSha = 'c' * 40
+        $environment = @{
+            EVENT_NAME = 'pull_request_target'
+            PR_BASE = 'a' * 40
+            PR_HEAD = 'b' * 40
+            REPOSITORY_URL = 'https://example.test/consumer.git'
+            GITHUB_ENV = Join-Path $TestDrive 'gate-inputs.env'
+        }
+        $savedEnvironment = @{}
+        try {
+            foreach ($name in $environment.Keys) {
+                $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+            function go { 'go version go1.25.0 windows/amd64' }
+            function git {
+                ($args -join ' ') | Should BeExactly '-C candidate rev-parse HEAD'
+                $candidateSha
+            }
+            & ([scriptblock]::Create($bind.run))
+            $candidateBinding = Get-Content -LiteralPath $env:GITHUB_ENV | Where-Object { $_ -clike 'GATE_CANDIDATE_REVISION=*' }
+            ($candidateBinding -join "`n") | Should BeExactly "GATE_CANDIDATE_REVISION=$candidateSha"
+        } finally {
+            foreach ($name in $savedEnvironment.Keys) {
+                [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process')
+            }
+        }
+
+        foreach ($phase in @('Prepare', 'Validate', 'Finalize')) {
+            $step = Get-ConsumerWorkflowStep $gate "$phase consumer gate"
+            [array]::IndexOf($gate.steps, $step) | Should BeGreaterThan $bindIndex
+            $step.run | Should Match '(?:^|\s)-CandidateRevision \$env:GATE_CANDIDATE_REVISION(?=\s|$)'
         }
     }
 
@@ -294,7 +442,7 @@ Describe 'Consumer gate workflow templates' {
         $formalPrepare=Get-ConsumerWorkflowStep $script:FormalYaml.jobs.gate 'Prepare consumer gate'
         $formalPrepare.env.STANDARD_VALIDATION_GITHUB_API_TOKEN | Should Be '${{ github.token }}'
         foreach ($step in @($script:FormalYaml.jobs.gate.steps | Where-Object name -ne 'Prepare consumer gate')) {
-            $step.env.STANDARD_VALIDATION_GITHUB_API_TOKEN | Should BeNullOrEmpty
+            $step.env['STANDARD_VALIDATION_GITHUB_API_TOKEN'] | Should BeNullOrEmpty
         }
         $transitionPrepare=Get-ConsumerWorkflowStep $script:TransitionYaml.jobs.gate 'Prepare transition'
         $transitionPrepare.env.STANDARD_VALIDATION_GITHUB_API_TOKEN | Should Be '${{ github.token }}'
@@ -315,7 +463,7 @@ Describe 'Consumer gate workflow templates' {
     It 'UnitT50_separates_app_reporting_from_candidate_execution' {
         $report=$script:FormalYaml.jobs.report
         $report.properties.environment | Should Be 'consumer-gate'
-        @($report.steps|Where-Object{$_.properties.uses-match'actions/checkout|download-artifact'}).Count|Should Be 0
+        @($report.steps|Where-Object{$_['properties']['uses']-match'actions/checkout|download-artifact'}).Count|Should Be 0
         $publish=Get-ConsumerWorkflowStep $report 'Publish required checks'
         foreach($context in @('repository-contract','skill-validator','skill-tools')){$publish.run|Should Match $context}
         $script:Formal | Should Not Match 'strict_required_status_checks_policy'
@@ -431,7 +579,7 @@ Describe 'Consumer gate workflow templates' {
         $mutatedYaml=ConvertFrom-ConsumerWorkflowYaml $mutatedProbe
         $mutatedSteps=@($mutatedYaml.jobs.aggregate.steps)
         $mutatedSteps[0].name|Should Not BeExactly 'Require successful transition legs'
-        @($mutatedSteps|Where-Object{$_.env.LEG_RESULT-ceq'${{ needs.leg.result }}'-and
+        @($mutatedSteps|Where-Object{$_['env']['LEG_RESULT']-ceq'${{ needs.leg.result }}'-and
                     $_.run-match '(?m)^if \(\$env:LEG_RESULT -cne ''success''\) \{$'}).Count|Should Be 0
         @([regex]::Matches($script:Probe,'(?m)^\s+- \{ os: (windows-latest|ubuntu-latest|macos-latest), platform: (windows|linux|macos) \}\s*$')).Count|Should Be 3
         foreach($binding in @('tests/Invoke-ConsumerTransitionProbe.ps1','-Mode leg','-Mode aggregate','needs: leg',
