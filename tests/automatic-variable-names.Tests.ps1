@@ -30,10 +30,6 @@ Describe 'PowerShell 自動與偏好變數名稱' {
             'Transcript','VerbosePreference','WarningPreference','WhatIfPreference'
         )
 
-        $temporaryHomeExceptions = @(
-            @{ Path = 'scripts/agent-environment-reconciler.psm1'; Name = 'Home'; Reason = '已知待改，PR2 移除。包含既有參數與區域變數。' }
-            @{ Path = 'tests/agent-environment-reconciler.Tests.ps1'; Name = 'Home'; Reason = '已知待改，PR2 移除。兩個 mock 仍使用既有模組參數。' }
-        )
         $allowedAssignments = @(
             @{ Path = 'scripts/Resolve-StandardValidationTool.ps1'; Name = 'PSDefaultParameterValues'; Reason = '隔離 Go 解析與傳輸的命令預設值，並在 finally 還原。' }
             @{ Path = 'tests/standard-validation-resolver-hardening.Tests.ps1'; Name = 'PSDefaultParameterValues'; Reason = '模擬呼叫端注入命令預設值，並在 finally 還原。' }
@@ -91,10 +87,6 @@ Describe 'PowerShell 自動與偏好變數名稱' {
                     if (-not $target.VariablePath.IsVariable) { continue }
                     $name = $target.VariablePath.UserPath -replace '^(global|script|local|private|variable):',''
                     if ($name -notin $automaticNames -and $name -notin $preferenceNames) { continue }
-                    if ($name -eq 'Home' -and $kind -in 'parameter','assignment' -and
-                        ($temporaryHomeExceptions | Where-Object { $_.Path -ceq $RelativePath -and $_.Name -ieq $name })) {
-                        continue
-                    }
                     if ($kind -in 'assignment','increment' -and $name -in $preferenceNames -and
                         $name -ne 'PSDefaultParameterValues') { continue }
                     if ($kind -eq 'assignment') {
@@ -169,8 +161,22 @@ Describe 'PowerShell 自動與偏好變數名稱' {
         @(Find-VariableWritesInSnippet 'param($LASTEXITCODE)' 'scripts/Invoke-StandardValidation.ps1').Count | Should -Be 1
         @(Find-VariableWritesInSnippet '$PSDefaultParameterValues = @{}').Count | Should -Be 1
         @(Find-VariableWritesInSnippet '$PSDefaultParameterValues = @{}' 'scripts/Resolve-StandardValidationTool.ps1').Count | Should -Be 0
-        @(Find-VariableWritesInSnippet 'param($Home)' 'scripts/agent-environment-reconciler.psm1').Count | Should -Be 0
-        @(Find-VariableWritesInSnippet 'param($Home)' 'scripts/agent-environment-reconciler-copy.psm1').Count | Should -Be 1
+    }
+
+    # Scenario: 在 reconciler 與其測試路徑模擬宣告、寫入或以 foreach 繫結 HOME。
+    # Purpose: 確認這兩個曾有例外的檔案也適用自動變數檢查。
+    It 'UnitT25_拒絕 <Path> 中 HOME 的 <Kind> 用法' -TestCases @(
+        @{ Path = 'scripts/agent-environment-reconciler.psm1'; Code = 'param($Home)'; Kind = 'parameter' }
+        @{ Path = 'scripts/agent-environment-reconciler.psm1'; Code = '$home = "test"'; Kind = 'assignment' }
+        @{ Path = 'tests/agent-environment-reconciler.Tests.ps1'; Code = 'param($Home)'; Kind = 'parameter' }
+        @{ Path = 'tests/agent-environment-reconciler.Tests.ps1'; Code = 'foreach ($HOME in 1) {}'; Kind = 'foreach' }
+    ) {
+        param($Path, $Code, $Kind)
+
+        $violations = @(Find-VariableWritesInSnippet $Code $Path)
+        $violations.Count | Should -Be 1
+        $violations[0].Name | Should -Be 'Home'
+        $violations[0].Kind | Should -Be $Kind
     }
 
     # Scenario: 對倉庫內的 PowerShell 腳本與模組執行 AST 掃描。

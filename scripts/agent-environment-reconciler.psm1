@@ -1,5 +1,6 @@
 Set-StrictMode -Version 2.0
 
+# 模組內的家目錄參數使用 -HomePath，並保留 -Home 作為相容別名。
 Import-Module (Join-Path $PSScriptRoot 'skills-catalog-contract.psm1') -Scope Local -ErrorAction Stop
 
 $script:agentEnvironmentRefusalCodes = @(
@@ -536,7 +537,7 @@ function Get-AgentEnvironmentObservedState {
         [Parameter(Mandatory = $true)][string] $Root,
         [Parameter(Mandatory = $true)][string] $RelativePath
     )
-    $state = Get-AgentEnvironmentFileJournalState -Home $Root -RelativePath $RelativePath
+    $state = Get-AgentEnvironmentFileJournalState -HomePath $Root -RelativePath $RelativePath
     return [pscustomobject][ordered]@{
         relativePath=$RelativePath
         existed=[bool]$state.exists
@@ -553,7 +554,7 @@ function Assert-AgentEnvironmentObservedState {
         [Parameter(Mandatory = $true)][object] $Observation
     )
     $relative = [string]$Observation.relativePath
-    $current = Get-AgentEnvironmentFileJournalState -Home $Root -RelativePath $relative
+    $current = Get-AgentEnvironmentFileJournalState -HomePath $Root -RelativePath $relative
     if (-not (Test-AgentEnvironmentJournalStateMatch -Observed $current -Expected $Observation)) {
         throw "Agent environment target changed after planning and before backup: $relative"
     }
@@ -1217,14 +1218,14 @@ function ConvertTo-AgentEnvironmentPermissionSnapshot {
 }
 
 function Open-AgentEnvironmentDirectoryLease {
-    param([Parameter(Mandatory = $true)][string]$Home,[Parameter(Mandatory = $true)][AllowEmptyString()][string]$RelativePath)
-    if ([string]::IsNullOrEmpty($RelativePath)) { return Open-PlatformDirectory -Root $Home -RootOnly }
-    return Open-PlatformDirectory -Root $Home -RelativePath $RelativePath
+    param([Parameter(Mandatory = $true)][Alias('Home')][string]$HomePath,[Parameter(Mandatory = $true)][AllowEmptyString()][string]$RelativePath)
+    if ([string]::IsNullOrEmpty($RelativePath)) { return Open-PlatformDirectory -Root $HomePath -RootOnly }
+    return Open-PlatformDirectory -Root $HomePath -RelativePath $RelativePath
 }
 
 function Open-AgentEnvironmentUserLockDirectory {
-    param([Parameter(Mandatory = $true)][string]$Home)
-    $homeFull=[IO.Path]::GetFullPath($Home).TrimEnd([char[]]@('\','/'))
+    param([Parameter(Mandatory = $true)][Alias('Home')][string]$HomePath)
+    $homeFull=[IO.Path]::GetFullPath($HomePath).TrimEnd([char[]]@('\','/'))
     if(-not(Test-Path -LiteralPath $homeFull)){
         $ancestor=$homeFull
         while(-not(Test-Path -LiteralPath $ancestor)){
@@ -1276,13 +1277,13 @@ function Get-AgentEnvironmentVolumeIdentity {
 }
 
 function Get-AgentEnvironmentFileJournalState {
-    param([Parameter(Mandatory = $true)][string]$Home,[Parameter(Mandatory = $true)][AllowEmptyString()][string]$RelativePath)
-    $full=Assert-AgentEnvironmentPathSafe -Root $Home -RelativePath $RelativePath
+    param([Parameter(Mandatory = $true)][Alias('Home')][string]$HomePath,[Parameter(Mandatory = $true)][AllowEmptyString()][string]$RelativePath)
+    $full=Assert-AgentEnvironmentPathSafe -Root $HomePath -RelativePath $RelativePath
     if (-not (Test-Path -LiteralPath $full)) { return [pscustomobject][ordered]@{exists=$false;sha256=$null;length=$null;identity=$null} }
     $parentRelative=[IO.Path]::GetDirectoryName($RelativePath.Replace('/',[IO.Path]::DirectorySeparatorChar)).Replace('\','/')
     $leaf=[IO.Path]::GetFileName($full); $parent=$null; $file=$null
     try {
-        $parent=Open-AgentEnvironmentDirectoryLease $Home $parentRelative
+        $parent=Open-AgentEnvironmentDirectoryLease $HomePath $parentRelative
         $file=Open-PlatformFile -ParentLease $parent -Leaf $leaf -Access Read -CreateMode OpenExisting
         $observed=Assert-PlatformFileIdentity -Lease $file -Expected $file.Observation -SingleLink -VerifyPath
         return [pscustomobject][ordered]@{exists=$true;sha256=(Get-AgentEnvironmentSha256 $full);length=[int64]$observed.Size;identity=(ConvertTo-AgentEnvironmentPlatformIdentity $observed)}
@@ -1341,13 +1342,13 @@ function Get-AgentEnvironmentPrivateFileJournalState {
 }
 
 function Get-AgentEnvironmentDirectoryJournalState {
-    param([Parameter(Mandatory = $true)][string]$Home,[Parameter(Mandatory = $true)][AllowEmptyString()][string]$RelativePath)
-    $full=Get-AgentEnvironmentFullPath -Root $Home -RelativePath $RelativePath
+    param([Parameter(Mandatory = $true)][Alias('Home')][string]$HomePath,[Parameter(Mandatory = $true)][AllowEmptyString()][string]$RelativePath)
+    $full=Get-AgentEnvironmentFullPath -Root $HomePath -RelativePath $RelativePath
     if(-not(Test-Path -LiteralPath $full)){return [pscustomobject][ordered]@{exists=$false;identity=$null;inventorySha256=$null;entryCount=$null}}
     $parentRelative=[IO.Path]::GetDirectoryName($RelativePath.Replace('/',[IO.Path]::DirectorySeparatorChar)).Replace('\','/')
     $parent=$null
     try{
-        $parent=Open-AgentEnvironmentDirectoryLease $Home $parentRelative
+        $parent=Open-AgentEnvironmentDirectoryLease $HomePath $parentRelative
         return Get-PlatformDirectoryState -ParentLease $parent -Leaf ($RelativePath.Split('/')[-1])
     }
     finally{if($null-ne$parent){$parent.Dispose()}}
@@ -1583,8 +1584,8 @@ function New-AgentEnvironmentPlatformOperation {
 }
 
 function Assert-AgentEnvironmentProjectionVolumes {
-    param([string]$Home,[object]$DesiredState,[AllowNull()][object]$ExistingManifest)
-    $homeFull = [IO.Path]::GetFullPath($Home).TrimEnd([char[]]@('\','/'))
+    param([Alias('Home')][string]$HomePath,[object]$DesiredState,[AllowNull()][object]$ExistingManifest)
+    $homeFull = [IO.Path]::GetFullPath($HomePath).TrimEnd([char[]]@('\','/'))
     $homeVolume=Get-AgentEnvironmentVolumeIdentity -Path $homeFull
     $roots=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     foreach($file in @($DesiredState.Files)){$segments=@(([string]$file.targetPath).Split('/'));if($segments.Count-ge2){[void]$roots.Add("$($segments[0])/$($segments[1])")}}
@@ -1613,7 +1614,7 @@ function Assert-AgentEnvironmentDirectoryPublicationCapability {
 
 function Test-AgentEnvironmentPlanRequiresCreateDirectory {
     param(
-        [Parameter(Mandatory = $true)][string]$Home,
+        [Parameter(Mandatory = $true)][Alias('Home')][string]$HomePath,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$WritePaths
     )
     foreach($path in $WritePaths){
@@ -1621,7 +1622,7 @@ function Test-AgentEnvironmentPlanRequiresCreateDirectory {
         $current=''
         for($index=0;$index-lt$segments.Count-1;$index++){
             $current=if([string]::IsNullOrEmpty($current)){$segments[$index]}else{"$current/$($segments[$index])"}
-            $full=Get-AgentEnvironmentFullPath -Root $Home -RelativePath $current
+            $full=Get-AgentEnvironmentFullPath -Root $HomePath -RelativePath $current
             if(-not(Test-Path -LiteralPath $full)){return $true}
             $item=Get-Item -Force -LiteralPath $full
             if(-not$item.PSIsContainer-or($item.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0){throw "Unsafe target ancestor: $current"}
@@ -1631,22 +1632,22 @@ function Test-AgentEnvironmentPlanRequiresCreateDirectory {
 }
 
 function Get-AgentEnvironmentFilePermissionSnapshot {
-    param([string]$Home,[string]$RelativePath)
-    $full=Get-AgentEnvironmentFullPath $Home $RelativePath;$parentRelative=[IO.Path]::GetDirectoryName($RelativePath.Replace('/',[IO.Path]::DirectorySeparatorChar)).Replace('\','/');$parent=$null;$file=$null
-    try{$parent=Open-AgentEnvironmentDirectoryLease $Home $parentRelative;$file=Open-PlatformFile -ParentLease $parent -Leaf ([IO.Path]::GetFileName($full)) -Access Read -CreateMode OpenExisting;return ConvertTo-AgentEnvironmentPermissionSnapshot (Get-PlatformPermissions -Lease $file)}finally{if($null-ne$file){$file.Dispose()};if($null-ne$parent){$parent.Dispose()}}
+    param([Alias('Home')][string]$HomePath,[string]$RelativePath)
+    $full=Get-AgentEnvironmentFullPath $HomePath $RelativePath;$parentRelative=[IO.Path]::GetDirectoryName($RelativePath.Replace('/',[IO.Path]::DirectorySeparatorChar)).Replace('\','/');$parent=$null;$file=$null
+    try{$parent=Open-AgentEnvironmentDirectoryLease $HomePath $parentRelative;$file=Open-PlatformFile -ParentLease $parent -Leaf ([IO.Path]::GetFileName($full)) -Access Read -CreateMode OpenExisting;return ConvertTo-AgentEnvironmentPermissionSnapshot (Get-PlatformPermissions -Lease $file)}finally{if($null-ne$file){$file.Dispose()};if($null-ne$parent){$parent.Dispose()}}
 }
 
 function Set-AgentEnvironmentJournalTargetPermissions {
-    param([string]$Home,[object]$Operation)
+    param([Alias('Home')][string]$HomePath,[object]$Operation)
     if($null-eq$Operation.permissions){return}
-    $relative=[string]$Operation.targetRelativePath;$full=Get-AgentEnvironmentFullPath $Home $relative;$parentRelative=[IO.Path]::GetDirectoryName($relative.Replace('/',[IO.Path]::DirectorySeparatorChar)).Replace('\','/');$parent=$null;$file=$null
-    try{$parent=Open-AgentEnvironmentDirectoryLease $Home $parentRelative;$file=Open-PlatformFile -ParentLease $parent -Leaf ([IO.Path]::GetFileName($full)) -Access ReadWrite -CreateMode OpenExisting;Set-PlatformPermissions -Lease $file -Snapshot $Operation.permissions|Out-Null}finally{if($null-ne$file){$file.Dispose()};if($null-ne$parent){$parent.Dispose()}}
+    $relative=[string]$Operation.targetRelativePath;$full=Get-AgentEnvironmentFullPath $HomePath $relative;$parentRelative=[IO.Path]::GetDirectoryName($relative.Replace('/',[IO.Path]::DirectorySeparatorChar)).Replace('\','/');$parent=$null;$file=$null
+    try{$parent=Open-AgentEnvironmentDirectoryLease $HomePath $parentRelative;$file=Open-PlatformFile -ParentLease $parent -Leaf ([IO.Path]::GetFileName($full)) -Access ReadWrite -CreateMode OpenExisting;Set-PlatformPermissions -Lease $file -Snapshot $Operation.permissions|Out-Null}finally{if($null-ne$file){$file.Dispose()};if($null-ne$parent){$parent.Dispose()}}
 }
 
 function Invoke-AgentEnvironmentJournalRollback {
-    param([string]$Home,[string]$TransactionPath,$TransactionLease,[object]$Journal,[string]$FailpointName)
+    param([Alias('Home')][string]$HomePath,[string]$TransactionPath,$TransactionLease,[object]$Journal,[string]$FailpointName)
     $observations=@{}
-    foreach($operation in @($Journal.operations)){$observations[[string]$operation.sequence]=Get-AgentEnvironmentRecoveryObservation $Home $TransactionPath $TransactionLease $operation}
+    foreach($operation in @($Journal.operations)){$observations[[string]$operation.sequence]=Get-AgentEnvironmentRecoveryObservation $HomePath $TransactionPath $TransactionLease $operation}
     $decisionPhase=[string]$Journal.phase
     if($decisionPhase-ceq'applied'){$Journal.phase='applying'}
     try{$decision=Get-AiInstructionsInstallRecoveryDecision -Journal $Journal -Observations $observations}
@@ -1656,12 +1657,12 @@ function Invoke-AgentEnvironmentJournalRollback {
         throw [IO.IOException]::new("USER transaction rollback requires retained evidence: $reason")
     }
     Assert-AgentEnvironmentRollbackStageEvidence -TransactionPath $TransactionPath -TransactionLease $TransactionLease -Journal $Journal -Decision $decision -Observations $observations
-    Invoke-AgentEnvironmentRecoveryRollbackDecision -Home $Home -TransactionPath $TransactionPath -TransactionLease $TransactionLease -Journal $Journal -Decision $decision -FailpointName $FailpointName
+    Invoke-AgentEnvironmentRecoveryRollbackDecision -HomePath $HomePath -TransactionPath $TransactionPath -TransactionLease $TransactionLease -Journal $Journal -Decision $decision -FailpointName $FailpointName
 }
 
 function Invoke-AgentEnvironmentRecoveryRollbackDecision {
     param(
-        [Parameter(Mandatory = $true)][string]$Home,
+        [Parameter(Mandatory = $true)][Alias('Home')][string]$HomePath,
         [Parameter(Mandatory = $true)][string]$TransactionPath,
         [Parameter(Mandatory = $true)]$TransactionLease,
         [Parameter(Mandatory = $true)][object]$Journal,
@@ -1679,15 +1680,15 @@ function Invoke-AgentEnvironmentRecoveryRollbackDecision {
         if($action-cne'none'){Invoke-AgentEnvironmentFailpoint -Name 'during-rollback' -ConfiguredName $FailpointName -MutationCount 0 -FailureAfterMutationCount 0}
         $relative=[string]$operation.targetRelativePath
         $directoryOperation=[string]$operation.kind-in@('swap-directory','create-directory')
-        Assert-AgentEnvironmentPathSafe -Root $Home -RelativePath $relative -AllowProjectionDirectory:$directoryOperation|Out-Null
+        Assert-AgentEnvironmentPathSafe -Root $HomePath -RelativePath $relative -AllowProjectionDirectory:$directoryOperation|Out-Null
         $parentRelative=[IO.Path]::GetDirectoryName($relative.Replace('/',[IO.Path]::DirectorySeparatorChar)).Replace('\','/')
         $leaf=$relative.Split('/')[-1]
         $parent=$null
         try{
-            $parent=Open-AgentEnvironmentDirectoryLease $Home $parentRelative
+            $parent=Open-AgentEnvironmentDirectoryLease $HomePath $parentRelative
             switch($action){
                 'none' { }
-                'restore-permissions' { Assert-AgentEnvironmentRecoveryMutationContext $RecoveryMutationContext;Set-AgentEnvironmentJournalTargetPermissions $Home $operation }
+                'restore-permissions' { Assert-AgentEnvironmentRecoveryMutationContext $RecoveryMutationContext;Set-AgentEnvironmentJournalTargetPermissions $HomePath $operation }
                 'remove-applied' {
                     Assert-AgentEnvironmentRecoveryMutationContext $RecoveryMutationContext
                     if([string]$operation.kind-ceq'create-directory'){
@@ -1698,18 +1699,18 @@ function Invoke-AgentEnvironmentRecoveryRollbackDecision {
                 }
                 'restore-original' {
                     if([string]$operation.kind-ceq'swap-directory'){
-                        $current=Get-AgentEnvironmentDirectoryJournalState $Home $relative
+                        $current=Get-AgentEnvironmentDirectoryJournalState $HomePath $relative
                         if([bool]$current.exists){Assert-AgentEnvironmentRecoveryMutationContext $RecoveryMutationContext;Move-PlatformOwnedDirectory -ParentLease $parent -Leaf $leaf -TransactionLease $TransactionLease -DestinationLeaf ([string]$operation.quarantineLeaf) -ExpectedIdentity $operation.applied.identity -Direction ToTransaction -ExpectedState $operation.applied -Journal $operation|Out-Null}
                         Assert-AgentEnvironmentRecoveryMutationContext $RecoveryMutationContext
                         Move-PlatformOwnedDirectory -ParentLease $parent -Leaf ([string]$operation.backupLeaf) -TransactionLease $TransactionLease -DestinationLeaf $leaf -ExpectedIdentity $operation.original.identity -Direction FromTransaction -ExpectedState $operation.original -Journal $operation|Out-Null
                     }else{
-                        $current=Get-AgentEnvironmentFileJournalState $Home $relative
+                        $current=Get-AgentEnvironmentFileJournalState $HomePath $relative
                         if([bool]$current.exists){Assert-AgentEnvironmentRecoveryMutationContext $RecoveryMutationContext;Remove-PlatformOwnedFile -ParentLease $parent -Leaf $leaf -ExpectedState $operation.applied -TransactionLease $TransactionLease -TombstoneLeaf ("rollback-$($operation.sequence)")|Out-Null}
                         $backup=Open-PlatformFile -ParentLease $TransactionLease -Leaf ([string]$operation.backupLeaf) -Access Read -CreateMode OpenExisting
                         try{Assert-AgentEnvironmentRecoveryMutationContext $RecoveryMutationContext;Publish-PlatformFile -ParentLease $parent -Leaf $leaf -TransactionLease $TransactionLease -StageLease $backup -ExpectedState ([pscustomobject]@{exists=$false;sha256=$null;length=$null;identity=$null}) -ExpectedStage $operation.original -NoReplace|Out-Null}
                         finally{$backup.Dispose()}
                         Assert-AgentEnvironmentRecoveryMutationContext $RecoveryMutationContext
-                        Set-AgentEnvironmentJournalTargetPermissions $Home $operation
+                        Set-AgentEnvironmentJournalTargetPermissions $HomePath $operation
                     }
                 }
                 default { throw "Unsupported USER recovery operation action '$action'." }
@@ -1726,7 +1727,7 @@ function Invoke-AgentEnvironmentRecoveryRollbackDecision {
 
 function Remove-AgentEnvironmentEmptyManagedDirectories {
     param(
-        [Parameter(Mandatory = $true)][string]$Home,
+        [Parameter(Mandatory = $true)][Alias('Home')][string]$HomePath,
         [Parameter(Mandatory = $true)]$TransactionLease,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$DeletedPaths,
         [scriptblock]$BeforeMoveAction
@@ -1744,11 +1745,11 @@ function Remove-AgentEnvironmentEmptyManagedDirectories {
         $ordinal++
         $parent=$null;$quarantineLeaf="pruned-$ordinal"
         try{
-            $state=Get-AgentEnvironmentDirectoryJournalState $Home $relative
+            $state=Get-AgentEnvironmentDirectoryJournalState $HomePath $relative
             if(-not[bool]$state.exists-or[int64]$state.entryCount-ne0){continue}
             if($null-ne$BeforeMoveAction){& $BeforeMoveAction $relative}
             $parentRelative=[IO.Path]::GetDirectoryName($relative.Replace('/',[IO.Path]::DirectorySeparatorChar)).Replace('\','/')
-            $parent=Open-AgentEnvironmentDirectoryLease $Home $parentRelative
+            $parent=Open-AgentEnvironmentDirectoryLease $HomePath $parentRelative
             Move-PlatformOwnedDirectory -ParentLease $parent -Leaf ($relative.Split('/')[-1]) -TransactionLease $TransactionLease -DestinationLeaf $quarantineLeaf -ExpectedIdentity $state.identity -Direction ToTransaction -ExpectedState $state|Out-Null
         }
         catch{
@@ -1765,31 +1766,31 @@ function Remove-AgentEnvironmentEmptyManagedDirectories {
 
 function Move-AgentEnvironmentCommittedBackups {
     param(
-        [Parameter(Mandatory = $true)][string]$Home,
+        [Parameter(Mandatory = $true)][Alias('Home')][string]$HomePath,
         [Parameter(Mandatory = $true)][string]$TransactionPath,
         [Parameter(Mandatory = $true)]$TransactionLease,
         [Parameter(Mandatory = $true)][object]$Journal,
         [object]$RecoveryMutationContext
     )
     $backupRootRelative=".agents/backups/update-agent-environment-$([string]$Journal.transactionId)"
-    $backupRoot=Get-AgentEnvironmentFullPath $Home $backupRootRelative
+    $backupRoot=Get-AgentEnvironmentFullPath $HomePath $backupRootRelative
     $backupRootLease=$null
     try{
         # CreatePrivate opens every existing ancestor without following reparse points and
         # creates only missing physical directories.  Keep the complete guard chain alive
         # until every committed backup has been verified or published.
         Assert-AgentEnvironmentRecoveryMutationContext $RecoveryMutationContext
-        $backupRootLease=Open-PlatformDirectory -Root $Home -RelativePath $backupRootRelative -CreatePrivate
+        $backupRootLease=Open-PlatformDirectory -Root $HomePath -RelativePath $backupRootRelative -CreatePrivate
         foreach($operation in @($Journal.operations|Where-Object{[bool]$_.original.exists})){
             if([string]$operation.kind-in@('swap-directory')){throw 'USER reconciler committed backup export does not support swap-directory.'}
             $relative=[string]$operation.targetRelativePath
             $destinationRelative="$backupRootRelative/$relative"
-            $destination=Get-AgentEnvironmentFullPath $Home $destinationRelative
+            $destination=Get-AgentEnvironmentFullPath $HomePath $destinationRelative
             $destinationParentRelative=[IO.Path]::GetDirectoryName($destinationRelative.Replace('/',[IO.Path]::DirectorySeparatorChar)).Replace('\','/')
             $destinationParentLease=$null;$destinationLease=$null;$backupLease=$null
             try{
                 Assert-AgentEnvironmentRecoveryMutationContext $RecoveryMutationContext
-                $destinationParentLease=Open-PlatformDirectory -Root $Home -RelativePath $destinationParentRelative -CreatePrivate
+                $destinationParentLease=Open-PlatformDirectory -Root $HomePath -RelativePath $destinationParentRelative -CreatePrivate
                 if(Test-Path -LiteralPath $destination){
                     $destinationLease=Open-PlatformFile -ParentLease $destinationParentLease -Leaf ([IO.Path]::GetFileName($destination)) -Access Read -CreateMode OpenExisting
                     $observed=Assert-PlatformFileIdentity -Lease $destinationLease -Expected $destinationLease.Observation -SingleLink -VerifyPath
@@ -1809,12 +1810,12 @@ function Move-AgentEnvironmentCommittedBackups {
 }
 
 function Invoke-AgentEnvironmentPlatformTransaction {
-    param([string]$Home,[object]$DesiredState,[hashtable]$Writes,[hashtable]$Deletes,[hashtable]$StagedSnapshots,[hashtable]$PlannedObservations,[byte[]]$ManifestBytes,[string]$ManifestSha,[int]$FailureAfterMutationCount,[string]$FailpointName,[scriptblock]$BeforeTransactionSnapshotAction,[scriptblock]$BeforeTransactionPrivateWriteAction,[scriptblock]$BeforeFinalVerificationAction,[scriptblock]$BeforeDirectoryPruneAction)
+    param([Alias('Home')][string]$HomePath,[object]$DesiredState,[hashtable]$Writes,[hashtable]$Deletes,[hashtable]$StagedSnapshots,[hashtable]$PlannedObservations,[byte[]]$ManifestBytes,[string]$ManifestSha,[int]$FailureAfterMutationCount,[string]$FailpointName,[scriptblock]$BeforeTransactionSnapshotAction,[scriptblock]$BeforeTransactionPrivateWriteAction,[scriptblock]$BeforeFinalVerificationAction,[scriptblock]$BeforeDirectoryPruneAction)
     $validatedOriginals=@{}
     try{
         if($null-ne$BeforeTransactionSnapshotAction){& $BeforeTransactionSnapshotAction}
         foreach($path in @($PlannedObservations.Keys|Sort-Object)){
-            $current=Get-AgentEnvironmentFileJournalState $Home $path
+            $current=Get-AgentEnvironmentFileJournalState $HomePath $path
             if(-not(Test-AgentEnvironmentJournalStateMatch $current $PlannedObservations[$path])){throw "Agent environment target changed after planning and before transaction snapshot: $path"}
             $validatedOriginals[$path]=$current
         }
@@ -1823,11 +1824,11 @@ function Invoke-AgentEnvironmentPlatformTransaction {
         $concurrent.Data['Code']='concurrent'
         throw $concurrent
     }
-    $transactionId=[guid]::NewGuid().ToString('N');$transactionRelative=".ai-instructions-txn/$transactionId";$transactionPath=Get-AgentEnvironmentFullPath $Home $transactionRelative
+    $transactionId=[guid]::NewGuid().ToString('N');$transactionRelative=".ai-instructions-txn/$transactionId";$transactionPath=Get-AgentEnvironmentFullPath $HomePath $transactionRelative
     $transactionLease=$null;$transactionContainerLease=$null;$transactionIdentity=$null;$journal=$null;$mutationCount=0
     try{
-        $transactionLease=Open-PlatformDirectory -Root $Home -RelativePath $transactionRelative -CreatePrivate
-        $transactionContainerLease=Open-PlatformDirectory -Root $Home -RelativePath '.ai-instructions-txn'
+        $transactionLease=Open-PlatformDirectory -Root $HomePath -RelativePath $transactionRelative -CreatePrivate
+        $transactionContainerLease=Open-PlatformDirectory -Root $HomePath -RelativePath '.ai-instructions-txn'
         $transactionState=Get-PlatformDirectoryState -ParentLease $transactionContainerLease -Leaf $transactionId
         if(-not[bool]$transactionState.exists){throw 'Agent environment transaction directory was not created.'}
         $transactionIdentity=$transactionState.identity
@@ -1837,11 +1838,11 @@ function Invoke-AgentEnvironmentPlatformTransaction {
         $directoryGroups=@{};$fileWritePaths=New-Object Collections.Generic.List[string]
         foreach($path in @($allWrites.Keys)){
             $segments=@($path.Split('/'));$current='';$missing=$null
-            for($i=0;$i-lt$segments.Count-1;$i++){$current=if($current){"$current/$($segments[$i])"}else{$segments[$i]};$full=Get-AgentEnvironmentFullPath $Home $current;if(-not(Test-Path -LiteralPath $full)){ $missing=$current;break };$item=Get-Item -Force -LiteralPath $full;if(-not$item.PSIsContainer-or($item.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0){throw "Unsafe target ancestor: $current"}}
+            for($i=0;$i-lt$segments.Count-1;$i++){$current=if($current){"$current/$($segments[$i])"}else{$segments[$i]};$full=Get-AgentEnvironmentFullPath $HomePath $current;if(-not(Test-Path -LiteralPath $full)){ $missing=$current;break };$item=Get-Item -Force -LiteralPath $full;if(-not$item.PSIsContainer-or($item.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0){throw "Unsafe target ancestor: $current"}}
             if($null-eq$missing){$fileWritePaths.Add($path)}else{if(-not$directoryGroups.ContainsKey($missing)){$directoryGroups[$missing]=New-Object Collections.Generic.List[string]};$directoryGroups[$missing].Add($path)}
         }
         $operations=New-Object Collections.Generic.List[object];$sequence=0
-        foreach($path in @($Deletes.Keys|Sort-Object)){$sequence++;$original=$validatedOriginals[$path];$permissions=Get-AgentEnvironmentFilePermissionSnapshot $Home $path;$operations.Add((New-AgentEnvironmentPlatformOperation $sequence 'remove-file' $path $null ("backup-$sequence") $null $original ([pscustomobject][ordered]@{exists=$false;sha256=$null;length=$null;identity=$null}) $permissions))}
+        foreach($path in @($Deletes.Keys|Sort-Object)){$sequence++;$original=$validatedOriginals[$path];$permissions=Get-AgentEnvironmentFilePermissionSnapshot $HomePath $path;$operations.Add((New-AgentEnvironmentPlatformOperation $sequence 'remove-file' $path $null ("backup-$sequence") $null $original ([pscustomobject][ordered]@{exists=$false;sha256=$null;length=$null;identity=$null}) $permissions))}
         foreach($root in @($directoryGroups.Keys|Sort-Object)){
             $sequence++;$stageLeaf="directory-$sequence";$existingStage=Get-PlatformDirectoryState -ParentLease $transactionLease -Leaf $stageLeaf
             if([bool]$existingStage.exists){throw "Transaction-private staged directory already exists: $stageLeaf"}
@@ -1868,17 +1869,17 @@ function Invoke-AgentEnvironmentPlatformTransaction {
         foreach($path in $orderedFileWrites){
             $sequence++;$stageLeaf="file-$sequence.stage"
             $applied=Write-AgentEnvironmentDurableStagePayload -ParentLease $transactionLease -ParentPath $transactionPath -TransactionPath $transactionPath -PrivateRelativePath $stageLeaf -Leaf $stageLeaf -Bytes ([byte[]]$allWrites[$path].bytes) -ExpectedSha256 ([string]$allWrites[$path].sha256)
-            $original=$validatedOriginals[$path];$kind=if($original.exists){'write-file'}else{'create-file'};$permissions=if($original.exists){Get-AgentEnvironmentFilePermissionSnapshot $Home $path}else{$null};$backup=if($original.exists){"backup-$sequence"}else{$null}
+            $original=$validatedOriginals[$path];$kind=if($original.exists){'write-file'}else{'create-file'};$permissions=if($original.exists){Get-AgentEnvironmentFilePermissionSnapshot $HomePath $path}else{$null};$backup=if($original.exists){"backup-$sequence"}else{$null}
             $operations.Add((New-AgentEnvironmentPlatformOperation $sequence $kind $path $stageLeaf $backup $null $original $applied $permissions))
         }
-        $manifestPath=Get-AgentEnvironmentFullPath $Home '.agents/catalog-skills.manifest.json';$previousHash=if([bool]$validatedOriginals['.agents/catalog-skills.manifest.json'].exists){[string]$validatedOriginals['.agents/catalog-skills.manifest.json'].sha256}else{'0'*64}
+        $manifestPath=Get-AgentEnvironmentFullPath $HomePath '.agents/catalog-skills.manifest.json';$previousHash=if([bool]$validatedOriginals['.agents/catalog-skills.manifest.json'].exists){[string]$validatedOriginals['.agents/catalog-skills.manifest.json'].sha256}else{'0'*64}
         $platform=Get-AgentEnvironmentPlatformName;$architecture=if([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()-ceq'Arm64'){'arm64'}else{'x64'}
         $journal=New-AiInstructionsInstallJournalV1 -TransactionId $transactionId -OwnerComponent 'user-reconciler' -OwnerProcessId $PID -OwnerProcessStartIdentity (Get-AgentEnvironmentProcessStartIdentity) -PlatformOs $platform -PlatformArchitecture $architecture -LockPrimitive $(if($platform-ceq'windows'){'windows-fileshare'}else{'flock'}) -LockLeaf 'update-agent-environment.lock' -PreviousBundleSha256 $previousHash -CandidateBundleSha256 $ManifestSha -Phase 'prepared' -Operations ([object[]]$operations.ToArray())
         Write-AgentEnvironmentInstallJournal $transactionPath $transactionLease $journal;Invoke-AgentEnvironmentFailpoint 'after-journal-publish' $FailpointName $mutationCount $FailureAfterMutationCount
         $journal.phase='applying';Write-AgentEnvironmentInstallJournal $transactionPath $transactionLease $journal
         foreach($operation in $journal.operations){
             $relative=[string]$operation.targetRelativePath;$parentRelative=[IO.Path]::GetDirectoryName($relative.Replace('/',[IO.Path]::DirectorySeparatorChar)).Replace('\','/');$leaf=$relative.Split('/')[-1];$parent=$null
-            try{$parent=Open-AgentEnvironmentDirectoryLease $Home $parentRelative
+            try{$parent=Open-AgentEnvironmentDirectoryLease $HomePath $parentRelative
                 switch([string]$operation.kind){
                     'create-directory'{Move-PlatformOwnedDirectory -ParentLease $parent -Leaf ([string]$operation.stageLeaf) -TransactionLease $transactionLease -DestinationLeaf $leaf -ExpectedIdentity $operation.applied.identity -Direction FromTransaction -ExpectedState $operation.applied -Journal $operation|Out-Null}
                     'remove-file'{Remove-PlatformOwnedFile -ParentLease $parent -Leaf $leaf -ExpectedState $operation.original -TransactionLease $transactionLease -TombstoneLeaf ([string]$operation.backupLeaf) -Journal $operation|Out-Null}
@@ -1913,25 +1914,25 @@ function Invoke-AgentEnvironmentPlatformTransaction {
         try{
             if($null-ne$BeforeFinalVerificationAction){& $BeforeFinalVerificationAction}
             foreach($operation in @($journal.operations|Where-Object{[string]$_.kind-ceq'create-directory'})){
-                $published=Get-AgentEnvironmentDirectoryJournalState $Home ([string]$operation.targetRelativePath)
+                $published=Get-AgentEnvironmentDirectoryJournalState $HomePath ([string]$operation.targetRelativePath)
                 if(-not[bool]$published.exists-or[string]$published.inventorySha256-cne[string]$operation.applied.inventorySha256-or[int64]$published.entryCount-ne[int64]$operation.applied.entryCount){throw "Final published subtree inventory verification failed: $($operation.targetRelativePath)"}
             }
-            foreach($file in $DesiredState.Files){$full=Assert-AgentEnvironmentPathSafe $Home ([string]$file.targetPath);if(-not(Test-Path -LiteralPath $full -PathType Leaf)-or(Get-AgentEnvironmentSha256 $full)-cne[string]$file.sha256){throw "Final user Skill inventory verification failed: $($file.targetPath)"}}
+            foreach($file in $DesiredState.Files){$full=Assert-AgentEnvironmentPathSafe $HomePath ([string]$file.targetPath);if(-not(Test-Path -LiteralPath $full -PathType Leaf)-or(Get-AgentEnvironmentSha256 $full)-cne[string]$file.sha256){throw "Final user Skill inventory verification failed: $($file.targetPath)"}}
             if($null-ne$DesiredState.PSObject.Properties['InstructionsArtifact']-and$null-ne$DesiredState.InstructionsArtifact){
-                $instructionsPath=Assert-AgentEnvironmentPathSafe $Home ([string]$DesiredState.InstructionsArtifact.targetPath)
+                $instructionsPath=Assert-AgentEnvironmentPathSafe $HomePath ([string]$DesiredState.InstructionsArtifact.targetPath)
                 $instructionsExpected=[string]$DesiredState.InstructionsArtifact.desiredSha256
                 if(-not(Test-Path -LiteralPath $instructionsPath -PathType Leaf)-or(Get-AgentEnvironmentSha256 $instructionsPath)-cne$instructionsExpected){throw 'Final USER Claude instructions byte verification failed.'}
             }
-            foreach($path in $Deletes.Keys){if(Test-Path -LiteralPath (Get-AgentEnvironmentFullPath $Home $path)){throw "Retired managed path still exists after cleanup: $path"}}
+            foreach($path in $Deletes.Keys){if(Test-Path -LiteralPath (Get-AgentEnvironmentFullPath $HomePath $path)){throw "Retired managed path still exists after cleanup: $path"}}
             if((Get-AgentEnvironmentSha256 $manifestPath)-cne$ManifestSha){throw 'Final user Skills manifest byte verification failed.'}
         }catch{
             $_.Exception.Data['Code']='post-install-integrity-failure'
             throw
         }
         $journal.phase='committed';Write-AgentEnvironmentInstallJournal $transactionPath $transactionLease $journal;Invoke-AgentEnvironmentFailpoint 'before-committed-cleanup' $FailpointName $mutationCount $FailureAfterMutationCount
-        Remove-AgentEnvironmentEmptyManagedDirectories -Home $Home -TransactionLease $transactionLease -DeletedPaths ([string[]]@($Deletes.Keys)) -BeforeMoveAction $BeforeDirectoryPruneAction
+        Remove-AgentEnvironmentEmptyManagedDirectories -HomePath $HomePath -TransactionLease $transactionLease -DeletedPaths ([string[]]@($Deletes.Keys)) -BeforeMoveAction $BeforeDirectoryPruneAction
         Invoke-AgentEnvironmentFailpoint 'before-committed-backup-export' $FailpointName $mutationCount $FailureAfterMutationCount
-        $backupPath=Move-AgentEnvironmentCommittedBackups -Home $Home -TransactionPath $transactionPath -TransactionLease $transactionLease -Journal $journal
+        $backupPath=Move-AgentEnvironmentCommittedBackups -HomePath $HomePath -TransactionPath $transactionPath -TransactionLease $transactionLease -Journal $journal
         Invoke-AgentEnvironmentFailpoint 'after-committed-backup-export' $FailpointName $mutationCount $FailureAfterMutationCount
         Invoke-AgentEnvironmentFailpoint 'before-committed-transaction-cleanup' $FailpointName $mutationCount $FailureAfterMutationCount
         $transactionLease.Dispose();$transactionLease=$null;Remove-AgentEnvironmentTransactionTree -TransactionRootLease $transactionContainerLease -Leaf $transactionId -ExpectedIdentity $transactionIdentity
@@ -1940,7 +1941,7 @@ function Invoke-AgentEnvironmentPlatformTransaction {
     }catch{
         $failure=$_
         if($null-eq$journal-and$failure.Exception.Data.Contains('Code')-and[string]$failure.Exception.Data['Code']-ceq'recovery-required'){throw $failure}
-        if($null-ne$journal-and[string]$journal.phase-cne'committed'){try{Invoke-AgentEnvironmentJournalRollback $Home $transactionPath $transactionLease $journal $FailpointName}catch{$rollbackFailure=[IO.IOException]::new("Agent environment transaction failed: $($failure.Exception.Message) Rollback failed: $($_.Exception.Message)",$_.Exception);$rollbackFailure.Data['Code']='recovery-required';$rollbackFailure.Data['TransactionPath']=$transactionPath;throw $rollbackFailure}}
+        if($null-ne$journal-and[string]$journal.phase-cne'committed'){try{Invoke-AgentEnvironmentJournalRollback $HomePath $transactionPath $transactionLease $journal $FailpointName}catch{$rollbackFailure=[IO.IOException]::new("Agent environment transaction failed: $($failure.Exception.Message) Rollback failed: $($_.Exception.Message)",$_.Exception);$rollbackFailure.Data['Code']='recovery-required';$rollbackFailure.Data['TransactionPath']=$transactionPath;throw $rollbackFailure}}
         elseif($null-ne$journal){$cleanupFailure=[IO.IOException]::new("Committed Agent environment transaction cleanup failed: $($failure.Exception.Message)",$failure.Exception);$cleanupFailure.Data['Code']='recovery-required';$cleanupFailure.Data['TransactionPath']=$transactionPath;throw $cleanupFailure}
         if($null-ne$transactionLease){$transactionLease.Dispose();$transactionLease=$null}
         if(Test-Path -LiteralPath $transactionPath){
@@ -1952,16 +1953,16 @@ function Invoke-AgentEnvironmentPlatformTransaction {
 }
 
 function Get-AgentEnvironmentDirectoryPermissionSnapshot {
-    param([string]$Home,[string]$RelativePath)
-    $lease=$null;try{$lease=Open-AgentEnvironmentDirectoryLease -Home $Home -RelativePath $RelativePath;return ConvertTo-AgentEnvironmentPermissionSnapshot (Get-PlatformPermissions $lease)}finally{if($null-ne$lease){$lease.Dispose()}}
+    param([Alias('Home')][string]$HomePath,[string]$RelativePath)
+    $lease=$null;try{$lease=Open-AgentEnvironmentDirectoryLease -HomePath $HomePath -RelativePath $RelativePath;return ConvertTo-AgentEnvironmentPermissionSnapshot (Get-PlatformPermissions $lease)}finally{if($null-ne$lease){$lease.Dispose()}}
 }
 
 function Get-AgentEnvironmentRecoveryObservation {
-    param([string]$Home,[string]$TransactionPath,$TransactionLease,[object]$Operation)
+    param([Alias('Home')][string]$HomePath,[string]$TransactionPath,$TransactionLease,[object]$Operation)
     $directoryOperation=[string]$Operation.kind-in@('swap-directory','create-directory')
-    Assert-AgentEnvironmentPathSafe -Root $Home -RelativePath ([string]$Operation.targetRelativePath) -AllowProjectionDirectory:$directoryOperation|Out-Null
-    $target=if($directoryOperation){Get-AgentEnvironmentDirectoryJournalState $Home ([string]$Operation.targetRelativePath)}else{Get-AgentEnvironmentFileJournalState $Home ([string]$Operation.targetRelativePath)}
-    $permissions=if($target.exists){if($directoryOperation){Get-AgentEnvironmentDirectoryPermissionSnapshot $Home ([string]$Operation.targetRelativePath)}else{Get-AgentEnvironmentFilePermissionSnapshot $Home ([string]$Operation.targetRelativePath)}}else{$null}
+    Assert-AgentEnvironmentPathSafe -Root $HomePath -RelativePath ([string]$Operation.targetRelativePath) -AllowProjectionDirectory:$directoryOperation|Out-Null
+    $target=if($directoryOperation){Get-AgentEnvironmentDirectoryJournalState $HomePath ([string]$Operation.targetRelativePath)}else{Get-AgentEnvironmentFileJournalState $HomePath ([string]$Operation.targetRelativePath)}
+    $permissions=if($target.exists){if($directoryOperation){Get-AgentEnvironmentDirectoryPermissionSnapshot $HomePath ([string]$Operation.targetRelativePath)}else{Get-AgentEnvironmentFilePermissionSnapshot $HomePath ([string]$Operation.targetRelativePath)}}else{$null}
     $backup=$null
     if($null-ne$Operation.backupLeaf){
         $backupState=if($directoryOperation){Get-AgentEnvironmentDirectoryJournalState $TransactionPath ([string]$Operation.backupLeaf)}else{Get-AgentEnvironmentPrivateFileJournalState -TransactionLease $TransactionLease -TransactionPath $TransactionPath -Leaf ([string]$Operation.backupLeaf)}
@@ -2094,8 +2095,8 @@ function Assert-AgentEnvironmentRecoveryMutationContext {
 }
 
 function Invoke-AgentEnvironmentNewJournalRecoveryLocked {
-    param([string]$Home,[ValidateSet('Apply','VerifyOnly','WhatIf')][string]$Mode='Apply',[object]$InstallReadLease)
-    $root=Join-Path $Home '.ai-instructions-txn'
+    param([Alias('Home')][string]$HomePath,[ValidateSet('Apply','VerifyOnly','WhatIf')][string]$Mode='Apply',[object]$InstallReadLease)
+    $root=Join-Path $HomePath '.ai-instructions-txn'
     if(-not(Test-Path -LiteralPath $root)){return [pscustomobject]@{outcome='nothing-to-recover';exitCode=0}}
     $rootItem=Get-Item -Force -LiteralPath $root
     if(-not$rootItem.PSIsContainer-or($rootItem.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0){return New-AgentEnvironmentInterruptedResult 'USER transaction root is not a physical directory.'}
@@ -2105,7 +2106,7 @@ function Invoke-AgentEnvironmentNewJournalRecoveryLocked {
     $containerLease=$null;$recoveredBackupPath=$null
     $recoveryMutationContext=[pscustomobject]@{InstallReadLease=$InstallReadLease}
     try{
-        $containerLease=Open-PlatformDirectory -Root $Home -RelativePath '.ai-instructions-txn'
+        $containerLease=Open-PlatformDirectory -Root $HomePath -RelativePath '.ai-instructions-txn'
         $classifiedEntries=New-Object Collections.Generic.List[object]
         $validatedEntries=New-Object Collections.Generic.List[object]
         foreach($entry in $entries){
@@ -2113,7 +2114,7 @@ function Invoke-AgentEnvironmentNewJournalRecoveryLocked {
             $journalEvidence=[pscustomobject]@{entryKind=$null;json=$null};$previousEvidence=[pscustomobject]@{entryKind=$null;json=$null};$classificationLease=$null
             try{
                 if($entryKind-ceq'directory'){
-                    $classificationLease=Open-PlatformDirectory -Root $Home -RelativePath ".ai-instructions-txn/$($entry.Name)"
+                    $classificationLease=Open-PlatformDirectory -Root $HomePath -RelativePath ".ai-instructions-txn/$($entry.Name)"
                     $journalEvidence=Get-AgentEnvironmentPrivateFileJournalEvidence -TransactionLease $classificationLease -TransactionPath $entry.FullName -Leaf 'journal.json'
                     $previousEvidence=Get-AgentEnvironmentPrivateFileJournalEvidence -TransactionLease $classificationLease -TransactionPath $entry.FullName -Leaf 'journal.prev'
                 }
@@ -2128,7 +2129,7 @@ function Invoke-AgentEnvironmentNewJournalRecoveryLocked {
                 $entryState=Get-PlatformDirectoryState -ParentLease $containerLease -Leaf $entry.Name
                 $orphanLease=$null
                 try{
-                    $orphanLease=Open-PlatformDirectory -Root $Home -RelativePath ".ai-instructions-txn/$($entry.Name)"
+                    $orphanLease=Open-PlatformDirectory -Root $HomePath -RelativePath ".ai-instructions-txn/$($entry.Name)"
                     Assert-AgentEnvironmentOrphanTransactionTreeSafe -TransactionPath $entry.FullName -TransactionLease $orphanLease
                 }
                 catch{$validationFailures.Add("USER orphan transaction residue '$($entry.Name)' contains unsafe prepositioned content: $($_.Exception.Message)");continue}
@@ -2144,15 +2145,15 @@ function Invoke-AgentEnvironmentNewJournalRecoveryLocked {
             $targetScopeValid=$true
             foreach($operation in @($classification.journal.operations)){
                 $directoryOperation=[string]$operation.kind-in@('swap-directory','create-directory')
-                try{Assert-AgentEnvironmentPathSafe -Root $Home -RelativePath ([string]$operation.targetRelativePath) -AllowProjectionDirectory:$directoryOperation|Out-Null}
+                try{Assert-AgentEnvironmentPathSafe -Root $HomePath -RelativePath ([string]$operation.targetRelativePath) -AllowProjectionDirectory:$directoryOperation|Out-Null}
                 catch{$validationFailures.Add("USER transaction residue '$($entry.Name)' contains an out-of-scope target: $($_.Exception.Message)");$targetScopeValid=$false;break}
             }
             if(-not$targetScopeValid){continue}
             $journal=$classification.journal
             $validationLease=$null
             try{
-                $validationLease=Open-PlatformDirectory -Root $Home -RelativePath ".ai-instructions-txn/$($entry.Name)"
-                $observations=@{};foreach($operation in $journal.operations){$observations[[string]$operation.sequence]=Get-AgentEnvironmentRecoveryObservation $Home $entry.FullName $validationLease $operation}
+                $validationLease=Open-PlatformDirectory -Root $HomePath -RelativePath ".ai-instructions-txn/$($entry.Name)"
+                $observations=@{};foreach($operation in $journal.operations){$observations[[string]$operation.sequence]=Get-AgentEnvironmentRecoveryObservation $HomePath $entry.FullName $validationLease $operation}
                 $decision=Get-AiInstructionsInstallRecoveryDecision -Journal $journal -Observations $observations
                 if([string]$decision.action-ceq'refuse'){$validationFailures.Add("USER transaction residue '$($entry.Name)' does not have sufficient exact recovery evidence.");continue}
                 $plan=Get-AiInstructionsInstallRecoveryPlan -Journal $journal -Decision $decision
@@ -2177,14 +2178,14 @@ function Invoke-AgentEnvironmentNewJournalRecoveryLocked {
             }
             $journal=$validated.journal;$observations=$validated.observations;$decision=$validated.decision;$transactionLease=$null;$backupPath=$null
             try{
-                $transactionLease=Open-PlatformDirectory -Root $Home -RelativePath ".ai-instructions-txn/$($entry.Name)"
+                $transactionLease=Open-PlatformDirectory -Root $HomePath -RelativePath ".ai-instructions-txn/$($entry.Name)"
                 if([string]$decision.action-ceq'roll-back'){
-                    Invoke-AgentEnvironmentRecoveryRollbackDecision -Home $Home -TransactionPath $entry.FullName -TransactionLease $transactionLease -Journal $journal -Decision $decision -RecoveryMutationContext $recoveryMutationContext
+                    Invoke-AgentEnvironmentRecoveryRollbackDecision -HomePath $HomePath -TransactionPath $entry.FullName -TransactionLease $transactionLease -Journal $journal -Decision $decision -RecoveryMutationContext $recoveryMutationContext
                 }elseif([string]$decision.action-ceq'commit'){
                     $journal.phase='committed';Write-AgentEnvironmentInstallJournal $entry.FullName $transactionLease $journal -RecoveryMutationContext $recoveryMutationContext
-                    $backupPath=Move-AgentEnvironmentCommittedBackups -Home $Home -TransactionPath $entry.FullName -TransactionLease $transactionLease -Journal $journal -RecoveryMutationContext $recoveryMutationContext
+                    $backupPath=Move-AgentEnvironmentCommittedBackups -HomePath $HomePath -TransactionPath $entry.FullName -TransactionLease $transactionLease -Journal $journal -RecoveryMutationContext $recoveryMutationContext
                 }elseif([string]$decision.action-ceq'none'-and[string]$journal.phase-ceq'committed'){
-                    $backupPath=Move-AgentEnvironmentCommittedBackups -Home $Home -TransactionPath $entry.FullName -TransactionLease $transactionLease -Journal $journal -RecoveryMutationContext $recoveryMutationContext
+                    $backupPath=Move-AgentEnvironmentCommittedBackups -HomePath $HomePath -TransactionPath $entry.FullName -TransactionLease $transactionLease -Journal $journal -RecoveryMutationContext $recoveryMutationContext
                 }
                 if(-not[string]::IsNullOrWhiteSpace([string]$backupPath)){$recoveredBackupPath=$backupPath}
                 $transactionLease.Dispose();$transactionLease=$null;Remove-AgentEnvironmentTransactionTree -TransactionRootLease $containerLease -Leaf $entry.Name -ExpectedIdentity $entryState.identity -RecoveryMutationContext $recoveryMutationContext
@@ -2214,8 +2215,8 @@ function Invoke-UserSkillsReconciliation {
         [scriptblock] $BeforeFinalVerificationAction,
         [scriptblock] $BeforeDirectoryPruneAction
     )
-    $home = [System.IO.Path]::GetFullPath($UserHome).TrimEnd([char[]]@('\','/'))
-    $agentsRoot = Join-Path $home '.agents'
+    $resolvedHomePath = [System.IO.Path]::GetFullPath($UserHome).TrimEnd([char[]]@('\','/'))
+    $agentsRoot = Join-Path $resolvedHomePath '.agents'
     $skillsRoot = Join-Path $agentsRoot 'skills'
     if ((Test-Path -LiteralPath $agentsRoot) -and ((Get-Item -Force -LiteralPath $agentsRoot).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw 'User .agents root must not be a reparse point.' }
     if ((Test-Path -LiteralPath $skillsRoot) -and ((Get-Item -Force -LiteralPath $skillsRoot).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw 'User Skills root must not be a reparse point.' }
@@ -2223,15 +2224,15 @@ function Invoke-UserSkillsReconciliation {
     $journalPath = Join-Path $agentsRoot 'update-agent-environment.recovery.json'
     $journalRelative = '.agents/update-agent-environment.recovery.json'
     $manifestRelative = '.agents/catalog-skills.manifest.json'
-    $manifestPath = Get-AgentEnvironmentFullPath -Root $home -RelativePath $manifestRelative
-    $existingManifestSnapshot = Get-AgentEnvironmentManifestSnapshot -Root $home -RelativePath $manifestRelative
+    $manifestPath = Get-AgentEnvironmentFullPath -Root $resolvedHomePath -RelativePath $manifestRelative
+    $existingManifestSnapshot = Get-AgentEnvironmentManifestSnapshot -Root $resolvedHomePath -RelativePath $manifestRelative
     $existingManifestIdentity = $existingManifestSnapshot.Identity
     if ((Test-Path -LiteralPath $journalPath) -and $Mode -ne 'Apply') {
-        Assert-AgentEnvironmentPathSafe -Root $home -RelativePath $journalRelative | Out-Null
+        Assert-AgentEnvironmentPathSafe -Root $resolvedHomePath -RelativePath $journalRelative | Out-Null
         if (-not (Test-Path -LiteralPath $journalPath -PathType Leaf)) { throw 'Agent environment recovery journal path must be a file.' }
         return New-AgentEnvironmentInterruptedResult 'A legacy Agent environment transaction requires Apply recovery before read-only reconciliation.'
     }
-    $newTransactionRoot=Join-Path $home '.ai-instructions-txn'
+    $newTransactionRoot=Join-Path $resolvedHomePath '.ai-instructions-txn'
     $hasNewTransactionResidue=(Test-Path -LiteralPath $newTransactionRoot)-and(@(Get-ChildItem -Force -LiteralPath $newTransactionRoot -ErrorAction Stop).Count-gt0)
     if($hasNewTransactionResidue-and$Mode-cne'Apply'){return New-AgentEnvironmentInterruptedResult 'USER transaction residue requires Apply recovery before read-only reconciliation.'}
     Import-AgentEnvironmentRuntimeModules -RuntimeRoot ([string]$DesiredState.RuntimeRoot)
@@ -2257,7 +2258,7 @@ function Invoke-UserSkillsReconciliation {
         }
         elseif($null-ne$DesiredState.PSObject.Properties['InstructionsArtifact']-and$null-ne$DesiredState.InstructionsArtifact){throw (New-AgentEnvironmentRefusalException -Code 'projection-runtime-unavailable' -Message 'USER Claude instructions artifact is present without the user-claude projection.')}
     }
-    Assert-AgentEnvironmentProjectionVolumes -Home $home -DesiredState $DesiredState -ExistingManifest $existingManifestSnapshot.Manifest
+    Assert-AgentEnvironmentProjectionVolumes -HomePath $resolvedHomePath -DesiredState $DesiredState -ExistingManifest $existingManifestSnapshot.Manifest
 
     # Candidate and desired-manifest validation is deliberately completed before Apply
     # creates .agents or the user-scope lock. A bad candidate must not leave even an
@@ -2273,7 +2274,7 @@ function Invoke-UserSkillsReconciliation {
     foreach ($file in @($DesiredState.Files)) {
         $targetPath = [string]$file.targetPath
         try {
-            Assert-AgentEnvironmentPathSafe -Root $home -RelativePath $targetPath | Out-Null
+            Assert-AgentEnvironmentPathSafe -Root $resolvedHomePath -RelativePath $targetPath | Out-Null
         }
         catch {
             $failureEvidence = "Rejected target path '$targetPath'. $($_.Exception.Message)"
@@ -2313,7 +2314,7 @@ function Invoke-UserSkillsReconciliation {
     # the persistent USER lock. The bytes are read and merged again under that lock;
     # this first pass is validation only and does not transfer trust across the race.
     if($null-ne$instructionsArtifact){
-        $preflightInstructionsPath=Assert-AgentEnvironmentPathSafe -Root $home -RelativePath '.claude/CLAUDE.md'
+        $preflightInstructionsPath=Assert-AgentEnvironmentPathSafe -Root $resolvedHomePath -RelativePath '.claude/CLAUDE.md'
         if((Test-Path -LiteralPath $preflightInstructionsPath)-and-not(Test-Path -LiteralPath $preflightInstructionsPath -PathType Leaf)){throw 'USER Claude instructions target must be a regular file.'}
         [byte[]]$preflightInstructionsBytes=$null
         if(Test-Path -LiteralPath $preflightInstructionsPath -PathType Leaf){
@@ -2335,7 +2336,7 @@ function Invoke-UserSkillsReconciliation {
         try {
             if ($null -ne $BeforeLockAcquisitionAction) { & $BeforeLockAcquisitionAction }
             if ($Mode -eq 'Apply') {
-                $lockParentLease=Open-AgentEnvironmentUserLockDirectory -Home $home
+                $lockParentLease=Open-AgentEnvironmentUserLockDirectory -HomePath $resolvedHomePath
                 $lockStream=Enter-PlatformLock -ParentLease $lockParentLease -Leaf 'update-agent-environment.lock' -Mode Exclusive -Timeout ([TimeSpan]::Zero)
             }
             elseif(Test-Path -LiteralPath $lockPath -PathType Leaf){
@@ -2344,7 +2345,7 @@ function Invoke-UserSkillsReconciliation {
                 # observation, no writer has established that protocol; a writer that
                 # starts afterward is an ordinary read-only observation race, and this
                 # caller still must not turn the observation into a filesystem write.
-                $lockParentLease=Open-PlatformDirectory -Root $home -RelativePath '.agents'
+                $lockParentLease=Open-PlatformDirectory -Root $resolvedHomePath -RelativePath '.agents'
                 $lockStream=Enter-PlatformLock -ParentLease $lockParentLease -Leaf 'update-agent-environment.lock' -Mode Exclusive -Timeout ([TimeSpan]::Zero)
             }
         }
@@ -2356,21 +2357,21 @@ function Invoke-UserSkillsReconciliation {
         $hasNewTransactionResidue=(Test-Path -LiteralPath $newTransactionRoot)-and(@(Get-ChildItem -Force -LiteralPath $newTransactionRoot -ErrorAction Stop).Count-gt0)
         if($Mode-eq'Apply'-and$hasLegacyResidue-and$hasNewTransactionResidue){return New-AgentEnvironmentInterruptedResult 'Legacy and install-journal USER transaction residues coexist; recovery refused before mutation.'}
         if($Mode-eq'Apply'-and$hasLegacyResidue){
-            $legacyRecovery=Invoke-UserSkillsRecoveryLocked -UserHome $home -ExistingLock $lockStream -InstallReadLease $InstallReadLease
+            $legacyRecovery=Invoke-UserSkillsRecoveryLocked -UserHome $resolvedHomePath -ExistingLock $lockStream -InstallReadLease $InstallReadLease
             if([string]$legacyRecovery.outcome-ceq'failed'-or[string]$legacyRecovery.outcome-ceq'concurrent'){return $legacyRecovery}
         }
         if($Mode-eq'Apply'-and$hasNewTransactionResidue){
             if(-not(Test-AgentEnvironmentInstallReadLease $InstallReadLease)){return New-AgentEnvironmentInterruptedResult 'USER install-journal recovery requires stable-launcher validation and the install read lease.'}
-            $newRecovery=Invoke-AgentEnvironmentNewJournalRecoveryLocked -Home $home -Mode Apply -InstallReadLease $InstallReadLease
+            $newRecovery=Invoke-AgentEnvironmentNewJournalRecoveryLocked -HomePath $resolvedHomePath -Mode Apply -InstallReadLease $InstallReadLease
             if([string]$newRecovery.outcome-ceq'failed'){return $newRecovery}
         }
-        if($Mode-eq'Apply'-and($hasLegacyResidue-or$hasNewTransactionResidue)){$existingManifestIdentity=(Get-AgentEnvironmentManifestSnapshot -Root $home -RelativePath $manifestRelative).Identity}
+        if($Mode-eq'Apply'-and($hasLegacyResidue-or$hasNewTransactionResidue)){$existingManifestIdentity=(Get-AgentEnvironmentManifestSnapshot -Root $resolvedHomePath -RelativePath $manifestRelative).Identity}
         if (Test-Path -LiteralPath $manifestPath) {
-            Assert-AgentEnvironmentPathSafe -Root $home -RelativePath $manifestRelative | Out-Null
+            Assert-AgentEnvironmentPathSafe -Root $resolvedHomePath -RelativePath $manifestRelative | Out-Null
             if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw 'User Skills managed manifest path must be a file.' }
         }
-        $manifestObservation = Get-AgentEnvironmentObservedState -Root $home -RelativePath $manifestRelative
-        $lockedManifestSnapshot = Get-AgentEnvironmentManifestSnapshot -Root $home -RelativePath $manifestRelative
+        $manifestObservation = Get-AgentEnvironmentObservedState -Root $resolvedHomePath -RelativePath $manifestRelative
+        $lockedManifestSnapshot = Get-AgentEnvironmentManifestSnapshot -Root $resolvedHomePath -RelativePath $manifestRelative
         $existing = $lockedManifestSnapshot.Manifest
         $lockedManifestIdentity = $lockedManifestSnapshot.Identity
         if ($existingManifestIdentity -cne $lockedManifestIdentity) {
@@ -2387,9 +2388,9 @@ function Invoke-UserSkillsReconciliation {
         $instructionsRelative=$null;$instructionsObservation=$null;$instructionsDesiredBytes=$null;$instructionsDesiredSha=$null;$instructionsChanged=$false
         if($null-ne$instructionsArtifact){
             $instructionsRelative='.claude/CLAUDE.md'
-            $instructionsPath=Assert-AgentEnvironmentPathSafe -Root $home -RelativePath $instructionsRelative
+            $instructionsPath=Assert-AgentEnvironmentPathSafe -Root $resolvedHomePath -RelativePath $instructionsRelative
             if((Test-Path -LiteralPath $instructionsPath)-and-not(Test-Path -LiteralPath $instructionsPath -PathType Leaf)){throw 'USER Claude instructions target must be a regular file.'}
-            $instructionsObservation=Get-AgentEnvironmentObservedState -Root $home -RelativePath $instructionsRelative
+            $instructionsObservation=Get-AgentEnvironmentObservedState -Root $resolvedHomePath -RelativePath $instructionsRelative
             [byte[]]$existingInstructionsBytes=$null
             if([bool]$instructionsObservation.existed){
                 $existingInstructionsBytes=[IO.File]::ReadAllBytes($instructionsPath)
@@ -2432,7 +2433,7 @@ function Invoke-UserSkillsReconciliation {
                 $catalogEvidence = $catalogOwnership[$directory.Name]
                 $legacyItems = @(Get-ChildItem -LiteralPath $directory.FullName -Recurse -Force -ErrorAction Stop)
                 foreach ($item in $legacyItems) {
-                    $itemRelative = $item.FullName.Substring($home.Length).TrimStart([char[]]@('\','/')).Replace('\','/')
+                    $itemRelative = $item.FullName.Substring($resolvedHomePath.Length).TrimStart([char[]]@('\','/')).Replace('\','/')
                     if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
                         $failed.Add("Legacy Catalog Skill contains a reparse point: $itemRelative")
                         $failureDetails.Add((New-AgentEnvironmentFailureDetail -Code 'legacy-unsafe-entry' -SkillId ([string]$catalogEvidence.skillId) -Path $itemRelative -Classification 'unmanaged-unknown' -Owner 'none' -Evidence 'The legacy inventory contains a reparse point, so ownership and destructive scope cannot be proven.' -DestructiveChangeAllowed $false -BackupCreated $false -ExpectedSha256 $null -ActualSha256 $null -Remediation @('Remove the reparse point manually and rerun the explicit legacy migration.','Do not follow or delete reparse-backed legacy content.')))
@@ -2443,7 +2444,7 @@ function Invoke-UserSkillsReconciliation {
                     }
                 }
                 foreach ($file in @($legacyItems | Where-Object { -not $_.PSIsContainer -and (Test-Path -LiteralPath $_.FullName -PathType Leaf) })) {
-                    $relative = $file.FullName.Substring($home.Length).TrimStart([char[]]@('\','/')).Replace('\','/')
+                    $relative = $file.FullName.Substring($resolvedHomePath.Length).TrimStart([char[]]@('\','/')).Replace('\','/')
                     $legacyDefinitionPath = ".agents/skills/$($directory.Name)/SKILL.md"
                     if ($desiredByPath.ContainsKey($relative) -or $relative -ceq $legacyDefinitionPath) {
                         $migrationPaths[$relative] = $true
@@ -2463,7 +2464,7 @@ function Invoke-UserSkillsReconciliation {
         if($null-ne$instructionsObservation){$observationsByPath[$instructionsRelative]=$instructionsObservation}
         $observedTargetPaths = @(@($oldByPath.Keys) + @($desiredByPath.Keys) + @($migrationPaths.Keys) | Sort-Object -Unique)
         foreach ($path in $observedTargetPaths) {
-            $observationsByPath[$path] = Get-AgentEnvironmentObservedState -Root $home -RelativePath $path
+            $observationsByPath[$path] = Get-AgentEnvironmentObservedState -Root $resolvedHomePath -RelativePath $path
         }
         $writes = @{}
         $deletes = @{}
@@ -2554,12 +2555,12 @@ function Invoke-UserSkillsReconciliation {
         $mutationPaths = @(@($writes.Keys) + @($deletes.Keys) + @($manifestRelative) | Sort-Object -Unique)
         if ($null -ne $BeforeBackupValidationAction) { & $BeforeBackupValidationAction }
         foreach ($path in $mutationPaths) {
-            Assert-AgentEnvironmentObservedState -Root $home -Observation $observationsByPath[$path]
+            Assert-AgentEnvironmentObservedState -Root $resolvedHomePath -Observation $observationsByPath[$path]
         }
         $plannedMutationObservations=@{}
         foreach($path in $mutationPaths){$plannedMutationObservations[$path]=$observationsByPath[$path]}
         $plannedWritePaths=[string[]]@(@($writes.Keys)+@($manifestRelative)|Sort-Object -Unique)
-        if(Test-AgentEnvironmentPlanRequiresCreateDirectory -Home $home -WritePaths $plannedWritePaths){Assert-AgentEnvironmentDirectoryPublicationCapability}
+        if(Test-AgentEnvironmentPlanRequiresCreateDirectory -HomePath $resolvedHomePath -WritePaths $plannedWritePaths){Assert-AgentEnvironmentDirectoryPublicationCapability}
         $desiredManifestVersion=[int64]$DesiredState.Manifest.schemaVersion
         if($null-ne$existing-and[int64]$existing.schemaVersion-eq3-and$desiredManifestVersion-lt3){
             $failureDetails.Add((New-AgentEnvironmentFailureDetail -Code 'downgrade-refused' -SkillId 'managed-manifest' -Path $manifestRelative -Classification 'managed' -Owner 'managed-manifest-v3' -Evidence 'A legacy writer cannot replace a USER coordinator manifest v3.' -DestructiveChangeAllowed $false -BackupCreated $false -ExpectedSha256 $null -ActualSha256 $null -Remediation @('Use the projection-aware USER reconciler.')))
@@ -2576,7 +2577,7 @@ function Invoke-UserSkillsReconciliation {
             $manifestBytes=Get-AgentEnvironmentManifestBytes $DesiredState.Manifest;$manifestSha=Get-AgentEnvironmentBytesSha256 $manifestBytes
         }
         try{
-            $transactionResult=Invoke-AgentEnvironmentPlatformTransaction -Home $home -DesiredState $DesiredState -Writes $writes -Deletes $deletes -StagedSnapshots $stagedSnapshots -PlannedObservations $plannedMutationObservations -ManifestBytes $manifestBytes -ManifestSha $manifestSha -FailureAfterMutationCount $FailureAfterMutationCount -FailpointName $FailpointName -BeforeTransactionSnapshotAction $BeforeTransactionSnapshotAction -BeforeTransactionPrivateWriteAction $BeforeTransactionPrivateWriteAction -BeforeFinalVerificationAction $BeforeFinalVerificationAction -BeforeDirectoryPruneAction $BeforeDirectoryPruneAction
+            $transactionResult=Invoke-AgentEnvironmentPlatformTransaction -HomePath $resolvedHomePath -DesiredState $DesiredState -Writes $writes -Deletes $deletes -StagedSnapshots $stagedSnapshots -PlannedObservations $plannedMutationObservations -ManifestBytes $manifestBytes -ManifestSha $manifestSha -FailureAfterMutationCount $FailureAfterMutationCount -FailpointName $FailpointName -BeforeTransactionSnapshotAction $BeforeTransactionSnapshotAction -BeforeTransactionPrivateWriteAction $BeforeTransactionPrivateWriteAction -BeforeFinalVerificationAction $BeforeFinalVerificationAction -BeforeDirectoryPruneAction $BeforeDirectoryPruneAction
             return New-AgentEnvironmentResult -Outcome 'applied' -DesiredState $DesiredState -Installed $installed -Updated $updated -Removed $removed -Preserved $preserved -Failed @() -RollbackState 'not-needed' -BackupPath ([string]$transactionResult.backupPath) -FailureDetails @() -Ownership ([object[]]$ownership.ToArray())
         }catch{
             if($_.Exception.Data.Contains('Code')-and[string]$_.Exception.Data['Code']-ceq'concurrent'){
@@ -2602,8 +2603,8 @@ function Invoke-UserSkillsRecoveryLocked {
         [object] $InstallReadLease,
         [AllowNull()][object] $PreLockManifestSnapshot
     )
-    $home = [System.IO.Path]::GetFullPath($UserHome).TrimEnd([char[]]@('\','/'))
-    $agentsRoot = Join-Path $home '.agents'
+    $resolvedHomePath = [System.IO.Path]::GetFullPath($UserHome).TrimEnd([char[]]@('\','/'))
+    $agentsRoot = Join-Path $resolvedHomePath '.agents'
     $journalPath = Join-Path $agentsRoot 'update-agent-environment.recovery.json'
     $lockPath = Join-Path $agentsRoot 'update-agent-environment.lock'
     $manifestPath = Join-Path $agentsRoot 'catalog-skills.manifest.json'
@@ -2614,8 +2615,8 @@ function Invoke-UserSkillsRecoveryLocked {
     $hasLegacy = $false
     $hasNew = $false
     try {
-        Assert-AgentEnvironmentPathSafe -Root $home -RelativePath $journalRelative | Out-Null
-        $transactionRoot=Join-Path $home '.ai-instructions-txn'
+        Assert-AgentEnvironmentPathSafe -Root $resolvedHomePath -RelativePath $journalRelative | Out-Null
+        $transactionRoot=Join-Path $resolvedHomePath '.ai-instructions-txn'
         $hasLegacy=Test-Path -LiteralPath $journalPath
         $hasNew=(Test-Path -LiteralPath $transactionRoot)-and(@(Get-ChildItem -Force -LiteralPath $transactionRoot -ErrorAction Stop).Count-gt0)
         if(-not$hasLegacy-and-not$hasNew){return [pscustomobject][ordered]@{ schemaVersion=1; outcome='nothing-to-recover'; exitCode=0; rollbackState='not-needed' }}
@@ -2625,15 +2626,15 @@ function Invoke-UserSkillsRecoveryLocked {
         $hasLegacy=Test-Path -LiteralPath $journalPath
         $hasNew=(Test-Path -LiteralPath $transactionRoot)-and(@(Get-ChildItem -Force -LiteralPath $transactionRoot -ErrorAction Stop).Count-gt0)
         if($hasLegacy-and$hasNew){return New-AgentEnvironmentInterruptedResult 'Legacy and install-journal USER transaction residues coexist; recovery refused before mutation.'}
-        if($hasNew){if(-not(Test-AgentEnvironmentInstallReadLease $InstallReadLease)){return New-AgentEnvironmentInterruptedResult 'USER install-journal recovery requires stable-launcher validation and the install read lease.'};return Invoke-AgentEnvironmentNewJournalRecoveryLocked -Home $home -Mode Apply -InstallReadLease $InstallReadLease}
+        if($hasNew){if(-not(Test-AgentEnvironmentInstallReadLease $InstallReadLease)){return New-AgentEnvironmentInterruptedResult 'USER install-journal recovery requires stable-launcher validation and the install read lease.'};return Invoke-AgentEnvironmentNewJournalRecoveryLocked -HomePath $resolvedHomePath -Mode Apply -InstallReadLease $InstallReadLease}
         if(-not$hasLegacy){return [pscustomobject][ordered]@{ schemaVersion=1; outcome='nothing-to-recover'; exitCode=0; rollbackState='not-needed' }}
         if($null-ne$PreLockManifestSnapshot){
-            $lockedManifestSnapshot = Get-AgentEnvironmentManifestSnapshot -Root $home -RelativePath $manifestRelative
+            $lockedManifestSnapshot = Get-AgentEnvironmentManifestSnapshot -Root $resolvedHomePath -RelativePath $manifestRelative
             if ($PreLockManifestSnapshot.Identity -cne $lockedManifestSnapshot.Identity) {
                 return New-AgentEnvironmentRecoveryConcurrentResult
             }
         }
-        Assert-AgentEnvironmentPathSafe -Root $home -RelativePath $journalRelative | Out-Null
+        Assert-AgentEnvironmentPathSafe -Root $resolvedHomePath -RelativePath $journalRelative | Out-Null
         if (-not (Test-Path -LiteralPath $journalPath -PathType Leaf)) { throw 'Agent environment recovery journal path must be a file.' }
         $journal = Get-Content -Raw -Encoding UTF8 -LiteralPath $journalPath | ConvertFrom-Json
         $legacyJournalProperties = @('schemaVersion','userHome','backupPath','states')
@@ -2643,7 +2644,7 @@ function Invoke-UserSkillsRecoveryLocked {
         $isCanonicalJournal = $actualJournalProperties.Count -eq $canonicalJournalProperties.Count -and @($canonicalJournalProperties | Where-Object { $actualJournalProperties -cnotcontains $_ }).Count -eq 0
         if (-not $isLegacyJournal -and -not $isCanonicalJournal) { throw 'Agent environment recovery journal property set is invalid.' }
         if (($journal.schemaVersion -isnot [int] -and $journal.schemaVersion -isnot [long]) -or [long]$journal.schemaVersion -ne 1 -or
-            $journal.userHome -isnot [string] -or -not [string]::Equals([string]$journal.userHome,$home,[System.StringComparison]::Ordinal) -or
+            $journal.userHome -isnot [string] -or -not [string]::Equals([string]$journal.userHome,$resolvedHomePath,[System.StringComparison]::Ordinal) -or
             $journal.backupPath -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$journal.backupPath) -or
             $journal.states -isnot [System.Array] -or @($journal.states).Count -eq 0 -or
             ($isCanonicalJournal -and (
@@ -2653,7 +2654,7 @@ function Invoke-UserSkillsRecoveryLocked {
                 $journal.desiredInventorySha256 -isnot [string] -or [string]$journal.desiredInventorySha256 -cnotmatch '^[0-9a-f]{64}$'))) {
             throw 'Agent environment recovery journal identity or type contract is invalid.'
         }
-        $journalBackupRoot = Assert-AgentEnvironmentBackupDirectorySafe -Root $home -Path ([string]$journal.backupPath)
+        $journalBackupRoot = Assert-AgentEnvironmentBackupDirectorySafe -Root $resolvedHomePath -Path ([string]$journal.backupPath)
         $recoveryBackupPath = $journalBackupRoot
         $pathComparison = Get-AgentEnvironmentPathComparison
         $pathComparer = if ($pathComparison -eq [System.StringComparison]::OrdinalIgnoreCase) { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal }
@@ -2675,7 +2676,7 @@ function Invoke-UserSkillsRecoveryLocked {
             if ($relative -cne '.agents/catalog-skills.manifest.json' -and -not $relative.StartsWith('.agents/skills/',[System.StringComparison]::Ordinal)) {
                 throw "Agent environment recovery state is outside the recoverable scope: $relative"
             }
-            Assert-AgentEnvironmentPathSafe -Root $home -RelativePath $relative | Out-Null
+            Assert-AgentEnvironmentPathSafe -Root $resolvedHomePath -RelativePath $relative | Out-Null
             $appliedSha256 = $state.appliedSha256
             if ($null -ne $appliedSha256 -and ($appliedSha256 -isnot [string] -or [string]$appliedSha256 -cnotmatch '^[0-9a-f]{64}$')) {
                 throw "Agent environment recovery state has an invalid applied SHA-256: $relative"
@@ -2687,7 +2688,7 @@ function Invoke-UserSkillsRecoveryLocked {
                     (-not $isLegacyJournal -and ($state.backupSha256 -isnot [string] -or [string]$state.backupSha256 -cnotmatch '^[0-9a-f]{64}$'))) {
                     throw "Agent environment recovery state has invalid original backup metadata: $relative"
                 }
-                $stateBackupPath = Assert-AgentEnvironmentBackupFileSafe -Root $home -Path ([string]$state.backupPath)
+                $stateBackupPath = Assert-AgentEnvironmentBackupFileSafe -Root $resolvedHomePath -Path ([string]$state.backupPath)
                 $expectedBackupPath = [System.IO.Path]::GetFullPath((Join-Path $journalBackupRoot $relative.Replace('/',[System.IO.Path]::DirectorySeparatorChar)))
                 if (-not [string]::Equals($stateBackupPath,$expectedBackupPath,$pathComparison)) {
                     throw "Agent environment recovery state backup is not bound to its transaction and target: $relative"
@@ -2712,12 +2713,12 @@ function Invoke-UserSkillsRecoveryLocked {
         }
         foreach ($validatedState in $validatedStates.ToArray()) {
             if ([bool]$validatedState.HasBackup) {
-                Restore-AgentEnvironmentFileState -Root $home -State $validatedState.State -ValidatedBackupBytes $validatedState.BackupBytes
+                Restore-AgentEnvironmentFileState -Root $resolvedHomePath -State $validatedState.State -ValidatedBackupBytes $validatedState.BackupBytes
             }
             else {
-                Restore-AgentEnvironmentFileState -Root $home -State $validatedState.State
+                Restore-AgentEnvironmentFileState -Root $resolvedHomePath -State $validatedState.State
             }
-            Assert-AgentEnvironmentOriginalState -Root $home -State $validatedState.State
+            Assert-AgentEnvironmentOriginalState -Root $resolvedHomePath -State $validatedState.State
         }
         Remove-AgentEnvironmentRecoveryJournal -Path $journalPath
         return [pscustomobject][ordered]@{ schemaVersion=1; outcome='recovered'; exitCode=0; rollbackState='completed'; backupPath=[string]$journal.backupPath }
@@ -2738,9 +2739,9 @@ function Invoke-UserSkillsRecovery {
         [ValidateSet('Apply','VerifyOnly','WhatIf')][string] $Mode = 'Apply',
         [scriptblock] $BeforeLockAcquisitionAction
     )
-    $home=[IO.Path]::GetFullPath($UserHome).TrimEnd([char[]]@('\','/'))
-    $legacyPath=Join-Path $home '.agents/update-agent-environment.recovery.json'
-    $transactionRoot=Join-Path $home '.ai-instructions-txn'
+    $resolvedHomePath=[IO.Path]::GetFullPath($UserHome).TrimEnd([char[]]@('\','/'))
+    $legacyPath=Join-Path $resolvedHomePath '.agents/update-agent-environment.recovery.json'
+    $transactionRoot=Join-Path $resolvedHomePath '.ai-instructions-txn'
     $hasLegacy=Test-Path -LiteralPath $legacyPath
     $hasNew=(Test-Path -LiteralPath $transactionRoot)-and(@(Get-ChildItem -Force -LiteralPath $transactionRoot -ErrorAction Stop).Count-gt0)
     if(-not$hasLegacy-and-not$hasNew){return [pscustomobject][ordered]@{schemaVersion=1;outcome='nothing-to-recover';exitCode=0;rollbackState='not-needed'}}
@@ -2751,18 +2752,18 @@ function Invoke-UserSkillsRecovery {
     $lockParentLease=$null;$lockStream=$null
     try{
         if($hasLegacy-and-not$hasNew){
-            try{$preLockManifestSnapshot=Get-AgentEnvironmentManifestSnapshot -Root $home -RelativePath '.agents/catalog-skills.manifest.json'}
+            try{$preLockManifestSnapshot=Get-AgentEnvironmentManifestSnapshot -Root $resolvedHomePath -RelativePath '.agents/catalog-skills.manifest.json'}
             catch{return New-AgentEnvironmentRecoveryFailureResult -Message ([string]$_.Exception.Message) -JournalRelative '.agents/update-agent-environment.recovery.json' -BackupPath $null}
         }
-        $lockPath=Join-Path $home '.agents/update-agent-environment.lock'
+        $lockPath=Join-Path $resolvedHomePath '.agents/update-agent-environment.lock'
         if(Test-Path -LiteralPath $lockPath){$lockItem=Get-Item -Force -LiteralPath $lockPath;if($lockItem.PSIsContainer-or($lockItem.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0){throw 'Agent environment lock must be a non-reparse file.'}}
         try{
             if($null-ne$BeforeLockAcquisitionAction){& $BeforeLockAcquisitionAction}
-            $lockParentLease=Open-AgentEnvironmentUserLockDirectory -Home $home
+            $lockParentLease=Open-AgentEnvironmentUserLockDirectory -HomePath $resolvedHomePath
             $lockStream=Enter-PlatformLock -ParentLease $lockParentLease -Leaf 'update-agent-environment.lock' -Mode Exclusive -Timeout ([TimeSpan]::Zero)
         }
         catch{if(Test-AgentEnvironmentLockContention $_){return New-AgentEnvironmentRecoveryConcurrentResult};throw}
-        return Invoke-UserSkillsRecoveryLocked -UserHome $home -ExistingLock $lockStream -InstallReadLease $InstallReadLease -PreLockManifestSnapshot $preLockManifestSnapshot
+        return Invoke-UserSkillsRecoveryLocked -UserHome $resolvedHomePath -ExistingLock $lockStream -InstallReadLease $InstallReadLease -PreLockManifestSnapshot $preLockManifestSnapshot
     }
     finally{if($null-ne$lockStream){$lockStream.Dispose()};if($null-ne$lockParentLease){$lockParentLease.Dispose()}}
 }

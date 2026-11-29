@@ -346,6 +346,87 @@ function Copy-TestRecoveryRuntimeDependencies {
     Copy-TestPlatformRuntimeClosure -Destination $Destination
 }
 
+Describe 'USER 家目錄參數相容性' {
+    BeforeAll {
+        $reconciler = Import-Module (Join-Path $PSScriptRoot '../scripts/agent-environment-reconciler.psm1') -PassThru -ErrorAction Stop
+    }
+
+    # Scenario: 進入 reconciler 的模組範圍，反射所有已改名函式的參數。
+    # Purpose: 確認每個函式提供 HomePath，且保留 Home 別名與唯一的 Home 前綴。
+    It 'UnitT10_查得 <FunctionName> 的 HomePath 與 Home 別名' -TestCases @(
+        @{ FunctionName = 'Open-AgentEnvironmentDirectoryLease' }
+        @{ FunctionName = 'Open-AgentEnvironmentUserLockDirectory' }
+        @{ FunctionName = 'Get-AgentEnvironmentFileJournalState' }
+        @{ FunctionName = 'Get-AgentEnvironmentDirectoryJournalState' }
+        @{ FunctionName = 'Assert-AgentEnvironmentProjectionVolumes' }
+        @{ FunctionName = 'Test-AgentEnvironmentPlanRequiresCreateDirectory' }
+        @{ FunctionName = 'Get-AgentEnvironmentFilePermissionSnapshot' }
+        @{ FunctionName = 'Set-AgentEnvironmentJournalTargetPermissions' }
+        @{ FunctionName = 'Invoke-AgentEnvironmentJournalRollback' }
+        @{ FunctionName = 'Invoke-AgentEnvironmentRecoveryRollbackDecision' }
+        @{ FunctionName = 'Remove-AgentEnvironmentEmptyManagedDirectories' }
+        @{ FunctionName = 'Move-AgentEnvironmentCommittedBackups' }
+        @{ FunctionName = 'Invoke-AgentEnvironmentPlatformTransaction' }
+        @{ FunctionName = 'Get-AgentEnvironmentDirectoryPermissionSnapshot' }
+        @{ FunctionName = 'Get-AgentEnvironmentRecoveryObservation' }
+        @{ FunctionName = 'Invoke-AgentEnvironmentNewJournalRecoveryLocked' }
+    ) {
+        param($FunctionName)
+
+        $parameters = & $reconciler {
+            param($Name)
+            (Get-Command -Name $Name -CommandType Function -ErrorAction Stop).Parameters
+        } $FunctionName
+        ($parameters.ContainsKey('HomePath')) | Should -Be $true
+        ($parameters['HomePath'].Aliases -contains 'Home') | Should -Be $true
+        @($parameters.Keys -like 'Home*').Count | Should -Be 1
+    }
+
+    # Scenario: 在 StrictMode Latest 下匯入模組，對測試家目錄以新舊名稱執行規劃與唯讀復原。
+    # Purpose: 驗證兩種參數名稱產生相同結果，並保留呼叫端及模組範圍的自動變數 HOME。
+    It 'UnitT20_StrictMode 下新舊名稱回傳相同結果並保留 HOME' {
+        Set-StrictMode -Version Latest
+        $originalHome = $HOME
+        # 家目錄內預先建立父目錄，使結果會因實際使用的家目錄而不同（若誤用內建 $HOME 會得到 $true）。
+        New-Item -ItemType Directory -Path (Join-Path $TestDrive 'present') -Force | Out-Null
+        $strictReconciler = Import-Module (Join-Path $PSScriptRoot '../scripts/agent-environment-reconciler.psm1') -Force -PassThru -ErrorAction Stop
+
+        $result = & $strictReconciler {
+            param($FixturePath)
+            Set-StrictMode -Version Latest
+            $ErrorActionPreference = 'Stop'
+            $originalModuleHome = $HOME
+            $currentPlan = Test-AgentEnvironmentPlanRequiresCreateDirectory -HomePath $FixturePath -WritePaths 'missing/SKILL.md'
+            $legacyPlan = Test-AgentEnvironmentPlanRequiresCreateDirectory -Home $FixturePath -WritePaths 'missing/SKILL.md'
+            $currentPresent = Test-AgentEnvironmentPlanRequiresCreateDirectory -HomePath $FixturePath -WritePaths 'present/SKILL.md'
+            $legacyPresent = Test-AgentEnvironmentPlanRequiresCreateDirectory -Home $FixturePath -WritePaths 'present/SKILL.md'
+            $currentRecovery = Invoke-AgentEnvironmentNewJournalRecoveryLocked -HomePath $FixturePath -Mode VerifyOnly
+            $legacyRecovery = Invoke-AgentEnvironmentNewJournalRecoveryLocked -Home $FixturePath -Mode VerifyOnly
+
+            [pscustomobject]@{
+                CurrentPlan = $currentPlan
+                LegacyPlan = $legacyPlan
+                CurrentPresent = $currentPresent
+                LegacyPresent = $legacyPresent
+                CurrentRecovery = $currentRecovery
+                LegacyRecovery = $legacyRecovery
+                HomePreserved = $HOME -ceq $originalModuleHome
+            }
+        } $TestDrive
+
+        $result.CurrentPlan | Should -Be $true
+        $result.LegacyPlan | Should -Be $result.CurrentPlan
+        $result.CurrentPresent | Should -Be $false
+        $result.LegacyPresent | Should -Be $false
+        $result.CurrentRecovery.outcome | Should -Be 'nothing-to-recover'
+        $result.CurrentRecovery.exitCode | Should -Be 0
+        $result.LegacyRecovery.outcome | Should -Be $result.CurrentRecovery.outcome
+        $result.LegacyRecovery.exitCode | Should -Be $result.CurrentRecovery.exitCode
+        $result.HomePreserved | Should -Be $true
+        $HOME | Should -BeExactly $originalHome
+    }
+}
+
 Describe 'user-scoped Agent Skills reconciliation' {
     # Scenario: Callers invoke public recovery while reconciliation alone already owns the USER lock.
     # Purpose: Keep lock reuse private so external callers cannot bypass USER lock acquisition.
@@ -990,8 +1071,8 @@ $module=Get-Module agent-environment-reconciler
         }
     }
 
-    # Scenario: A retained USER journal has exact directory evidence for an out-of-scope USER-home target.
-    # Purpose: Reject the journal before recovery can lease, quarantine, or delete that unrelated directory.
+    # Scenario: 保留的 USER journal 含有家目錄受管範圍外的完整目錄證據。
+    # Purpose: 在取得租約、隔離或刪除無關目錄之前拒絕該 journal。
     It 'InterT84_rejects_an_out_of_scope_directory_journal_without_target_mutation' {
         $transactionId=[guid]::NewGuid().ToString('N')
         $transactionPath=Join-Path $userHome ".ai-instructions-txn/$transactionId"
@@ -1001,9 +1082,9 @@ $module=Get-Module agent-environment-reconciler
         [IO.File]::WriteAllText($sentinelPath,'preserve unrelated USER content',[Text.UTF8Encoding]::new($false))
         $module=Get-Module agent-environment-reconciler
         $applied=& $module {
-            param($RuntimeRoot,$Home)
+            param($RuntimeRoot,[Alias('Home')][string]$HomePath)
             Import-AgentEnvironmentRuntimeModules -RuntimeRoot $RuntimeRoot
-            Get-AgentEnvironmentDirectoryJournalState -Home $Home -RelativePath 'Documents'
+            Get-AgentEnvironmentDirectoryJournalState -HomePath $HomePath -RelativePath 'Documents'
         } $script:RuntimeRoot $userHome
         $journal=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot 'catalog/examples/ai-instructions-user-reconciler-journal-v1.example.json')|ConvertFrom-Json -DateKind String
         $journal.transactionId=$transactionId;$journal.phase='applying'
@@ -1024,8 +1105,8 @@ $module=Get-Module agent-environment-reconciler
         Test-Path -LiteralPath (Join-Path $transactionPath 'directory.quarantine')|Should Be $false
     }
 
-    # Scenario: Apply, VerifyOnly, WhatIf, and explicit Recover see an out-of-scope install journal in a USER home that did not have .agents.
-    # Purpose: Return the same interrupted-install refusal without touching the unrelated target or retained transaction evidence.
+    # Scenario: 尚無 .agents 的 USER 家目錄含有指向受管範圍外的 journal，分別執行 Apply、VerifyOnly、WhatIf 與 Recover。
+    # Purpose: 確認各模式皆回傳 interrupted-install，並保留無關目錄及交易證據。
     It 'InterT85_classifies_fresh_home_transaction_residue_consistently_in_every_mode' {
         $desired=New-TestDesiredState -Root (Join-Path $TestDrive 'fresh-home-mode-staging')
         $readLease=New-TestInstallReadLeaseEvidence
@@ -1040,9 +1121,9 @@ $module=Get-Module agent-environment-reconciler
                 [IO.File]::WriteAllText($sentinelPath,"preserve-$mode",[Text.UTF8Encoding]::new($false))
                 $module=Get-Module agent-environment-reconciler
                 $applied=& $module {
-                    param($RuntimeRoot,$Home)
+                    param($RuntimeRoot,[Alias('Home')][string]$HomePath)
                     Import-AgentEnvironmentRuntimeModules -RuntimeRoot $RuntimeRoot
-                    Get-AgentEnvironmentDirectoryJournalState -Home $Home -RelativePath 'Documents'
+                    Get-AgentEnvironmentDirectoryJournalState -HomePath $HomePath -RelativePath 'Documents'
                 } $script:RuntimeRoot $caseHome
                 $journal=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot 'catalog/examples/ai-instructions-user-reconciler-journal-v1.example.json')|ConvertFrom-Json -DateKind String
                 $journal.transactionId=$transactionId;$journal.phase='applying'
