@@ -33,10 +33,10 @@ function Assert-WindowsCoreAggregateEqualSet {
 
 function Get-WindowsCoreAggregateSingleFile {
     param([Parameter(Mandatory = $true)][string] $Root,[Parameter(Mandatory = $true)][string] $Leaf)
-    $matches = @(Get-ChildItem -LiteralPath $Root -File -Recurse | Where-Object Name -ceq $Leaf)
-    if ($matches.Count -ne 1) { throw "Expected exactly one '$Leaf' artifact; found $($matches.Count)." }
-    if (($matches[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Artifact '$Leaf' must be a regular file." }
-    return $matches[0].FullName
+    $artifactFiles = @(Get-ChildItem -LiteralPath $Root -File -Recurse | Where-Object Name -ceq $Leaf)
+    if ($artifactFiles.Count -ne 1) { throw "Expected exactly one '$Leaf' artifact; found $($artifactFiles.Count)." }
+    if (($artifactFiles[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Artifact '$Leaf' must be a regular file." }
+    return $artifactFiles[0].FullName
 }
 
 function Read-WindowsCoreAggregateJson {

@@ -1563,7 +1563,7 @@ function Get-InstalledPythonDistributionMetadata {
     }
 
     $targetName = Normalize-PythonPackageName -Name $DistributionName
-    $matches = @()
+    $matchingDistributions = @()
     foreach ($distInfo in @(Get-ChildItem -LiteralPath $sitePackages[0] -Directory -Filter '*.dist-info')) {
         if (($distInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Installed Python metadata directory is a reparse point: '$($distInfo.FullName)'."
@@ -1581,7 +1581,7 @@ function Get-InstalledPythonDistributionMetadata {
         if ([string]$metadata.normalizedName -ceq $targetName) {
             $entryPointsPath = Join-Path $distInfo.FullName 'entry_points.txt'
             $consoleEntryPoint = Get-PythonConsoleEntryPoint -EntryPointsPath $entryPointsPath -CommandName $targetName
-            $matches += [pscustomobject][ordered]@{
+            $matchingDistributions += [pscustomobject][ordered]@{
                 name = [string]$metadata.name
                 normalizedName = [string]$metadata.normalizedName
                 version = [string]$metadata.version
@@ -1591,10 +1591,10 @@ function Get-InstalledPythonDistributionMetadata {
             }
         }
     }
-    if ($matches.Count -ne 1) {
-        throw "Expected exactly one installed Python distribution '$targetName'; found $($matches.Count)."
+    if ($matchingDistributions.Count -ne 1) {
+        throw "Expected exactly one installed Python distribution '$targetName'; found $($matchingDistributions.Count)."
     }
-    return $matches[0]
+    return $matchingDistributions[0]
 }
 
 function Assert-NoPythonDirectReferences {

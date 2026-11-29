@@ -108,13 +108,13 @@ Describe 'Proposed PR12 source merge exception' {
                     stdout = $stdout; stderr = '' }
                 [IO.File]::WriteAllText($outputPath, ($raw | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
                 $outputSha256 = Get-StandardValidationOutputHash -Stdout $stdout -Stderr ''
-                $event = [ordered]@{ eventId = $eventId; stageId = 'supplemental-repository-tests'; toolId = $dispatch.id;
+                $eventRecord = [ordered]@{ eventId = $eventId; stageId = 'supplemental-repository-tests'; toolId = $dispatch.id;
                     skillId = $null; candidateId = $candidateId; status = 'passed'; exitCode = 0; cleanedUp = $true;
                     outputPath = $outputPath; outputSha256 = $outputSha256 }
                 $record = [ordered]@{ toolRole = if ($dispatch.kind -ceq 'pester') { 'pester' } else { 'domain' };
                     toolId = $dispatch.id; eventId = $eventId; candidateId = $candidateId; outputSha256 = $outputSha256;
                     testInventory = @("case:$($dispatch.id)"); testResult = $testResult; domainAdapterResult = $domainResult }
-                $supplemental += [ordered]@{ kind = $dispatch.kind; event = $event; record = $record }
+                $supplemental += [ordered]@{ kind = $dispatch.kind; event = $eventRecord; record = $record }
             }
             $policy = [ordered]@{ status = 'proposed'; sourceRepository = 'https://github.com/SyuanTsai/Skill-General.git';
                 pullRequest = 12; skillId = 'manage-task-handoff'; modulePath = 'skills/manage-task-handoff/scripts/GitRefHandoffAdapter.psm1';
@@ -381,9 +381,9 @@ Describe 'Proposed PR12 source merge exception' {
             }
         }
         [IO.File]::WriteAllText($path, ($raw | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
-        $event = [ordered]@{ eventId = $eventId; stageId = 'skillspector-static'; toolId = 'staticAnalyzer'
+        $eventRecord = [ordered]@{ eventId = $eventId; stageId = 'skillspector-static'; toolId = 'staticAnalyzer'
             candidateId = $candidateId; status = 'failed'; exitCode = 1; cleanedUp = $true; outputPath = $path }
-        $stage = [ordered]@{ events = @($event) }
+        $stage = [ordered]@{ events = @($eventRecord) }
         Assert-Draft (Test-StandardValidationPr12IncompleteStaticEvent -Stage $stage) 'The exact incomplete event should be reviewable.'
         $raw.process.stderr = 'A different scanner failure.'
         [IO.File]::WriteAllText($path, ($raw | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))

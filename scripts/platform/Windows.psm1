@@ -219,9 +219,9 @@ function Assert-WindowsPlatformLeasePaths {
 }
 function New-WindowsPlatformRecoveryError {
     param([string]$Capability,[string]$Message,$Receipt)
-    $error=New-WindowsPlatformVerificationError $Capability $Message
-    $error.Data['Receipt']=$Receipt
-    return $error
+    $recoveryException=New-WindowsPlatformVerificationError $Capability $Message
+    $recoveryException.Data['Receipt']=$Receipt
+    return $recoveryException
 }
 function Get-WindowsPlatformPostRenamePermissionEvidence {
     param([string]$Operation,[string]$Role,$Before,$Lease)
@@ -231,9 +231,9 @@ function Get-WindowsPlatformPostRenamePermissionEvidence {
         if ($null -ne $script:WindowsPostRenamePermissionReadbackTestHook) {
             $afterSnapshot=ConvertTo-WindowsPlatformPermissionSnapshot (& $script:WindowsPostRenamePermissionReadbackTestHook $Operation $Role $afterSnapshot) $Operation 'Post-rename permission readback hook'
         }
-        $matches=(& $script:WindowsDaclCompareCommand -FirstSddl ([string]$afterSnapshot.sddl) -SecondSddl ([string]$beforeSnapshot.sddl)) -and [bool]$afterSnapshot.readOnly -eq [bool]$beforeSnapshot.readOnly
+        $permissionsMatch=(& $script:WindowsDaclCompareCommand -FirstSddl ([string]$afterSnapshot.sddl) -SecondSddl ([string]$beforeSnapshot.sddl)) -and [bool]$afterSnapshot.readOnly -eq [bool]$beforeSnapshot.readOnly
         return [pscustomobject][ordered]@{
-            detected=[bool](-not $matches)
+            detected=[bool](-not $permissionsMatch)
             readbackAvailable=$true
             beforeSddl=[string]$beforeSnapshot.sddl
             afterSddl=[string]$afterSnapshot.sddl

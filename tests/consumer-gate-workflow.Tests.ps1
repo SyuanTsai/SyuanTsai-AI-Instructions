@@ -92,10 +92,10 @@ Describe 'Consumer gate workflow templates' {
         function Assert-CheckoutLineEndingSetup([string]$JobBlock) {
             $normalized=ConvertTo-ConsumerWorkflowLf $JobBlock
             $setupPattern='(?ms)^    steps:\n      - name: Configure Git checkout line endings\n        shell: pwsh\n        run: \|\n          git config --global core\.autocrlf false\n          git config --global core\.eol lf\n'
-            $matches=[regex]::Matches($normalized,$setupPattern)
-            if($matches.Count-ne1){throw 'Each checkout job must start with one canonical Git line-ending setup step.'}
+            $checkoutSetupMatches=[regex]::Matches($normalized,$setupPattern)
+            if($checkoutSetupMatches.Count-ne1){throw 'Each checkout job must start with one canonical Git line-ending setup step.'}
             $firstCheckout=$normalized.IndexOf('uses: actions/checkout@',[StringComparison]::Ordinal)
-            if($firstCheckout-lt0-or$matches[0].Index-ge$firstCheckout){throw 'Git line-ending setup must precede every checkout.'}
+            if($firstCheckout-lt0-or$checkoutSetupMatches[0].Index-ge$firstCheckout){throw 'Git line-ending setup must precede every checkout.'}
         }
         function Assert-FormalWorkflowStructure([string]$Text){
             $workflow=ConvertFrom-ConsumerWorkflowYaml $Text

@@ -1512,7 +1512,7 @@ function Get-AuthorityConsumerScriptText {
 
 function Get-AuthorityConsumerWorkflowCandidateKey {
     param(
-        [Parameter(Mandatory = $true)][string] $Event,
+        [Parameter(Mandatory = $true)][string] $TriggerName,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][string[]] $Lines
     )
 
@@ -1520,7 +1520,7 @@ function Get-AuthorityConsumerWorkflowCandidateKey {
     # change can match two normalized filter expressions. Use the event as the
     # conservative candidate key so overlapping adapters fail closed instead
     # of being treated as separate canonical executions.
-    return $Event
+    return $TriggerName
 }
 
 function Get-AuthorityConsumerWorkflowEvents {
@@ -1538,11 +1538,11 @@ function Get-AuthorityConsumerWorkflowEvents {
         if (-not [string]::IsNullOrWhiteSpace($inlineValue) -and $inlineValue -notmatch '^\{?\s*\}?$') {
             $recognized = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
             foreach ($match in [regex]::Matches($inlineValue, '(?<![A-Za-z0-9_-])(pull_request|push|workflow_dispatch)(?![A-Za-z0-9_-])')) {
-                $event = [string]$match.Groups[1].Value
-                if ($recognized.Add($event)) {
+                $triggerName = [string]$match.Groups[1].Value
+                if ($recognized.Add($triggerName)) {
                     [void]$candidates.Add([pscustomobject]@{
-                            Event = $event
-                            CandidateKey = Get-AuthorityConsumerWorkflowCandidateKey -Event $event -Lines @($inlineValue)
+                            Event = $triggerName
+                            CandidateKey = Get-AuthorityConsumerWorkflowCandidateKey -TriggerName $triggerName -Lines @($inlineValue)
                         })
                 }
             }
@@ -1570,7 +1570,7 @@ function Get-AuthorityConsumerWorkflowEvents {
                     if ($null -ne $currentEvent) {
                         [void]$candidates.Add([pscustomobject]@{
                                 Event = $currentEvent
-                                CandidateKey = Get-AuthorityConsumerWorkflowCandidateKey -Event $currentEvent -Lines $currentLines.ToArray()
+                                CandidateKey = Get-AuthorityConsumerWorkflowCandidateKey -TriggerName $currentEvent -Lines $currentLines.ToArray()
                             })
                     }
                     $currentEvent = [string]$Matches.event
@@ -1584,7 +1584,7 @@ function Get-AuthorityConsumerWorkflowEvents {
         if ($null -ne $currentEvent) {
             [void]$candidates.Add([pscustomobject]@{
                     Event = $currentEvent
-                    CandidateKey = Get-AuthorityConsumerWorkflowCandidateKey -Event $currentEvent -Lines $currentLines.ToArray()
+                    CandidateKey = Get-AuthorityConsumerWorkflowCandidateKey -TriggerName $currentEvent -Lines $currentLines.ToArray()
                 })
         }
         break
@@ -3048,18 +3048,18 @@ function Assert-AuthorityConsumerEntryPointContract {
                 throw "BLOCK: consumer entry-point contract found an unsupported or unbound trigger in workflow '$relativePath'."
             }
             foreach ($candidate in $candidates) {
-                $event = [string]$candidate.Event
-                if ($event -ceq 'pull_request_target' -and
+                $triggerName = [string]$candidate.Event
+                if ($triggerName -ceq 'pull_request_target' -and
                     (Get-AuthorityConsumerVerifiedDynamicCanonicalCount -Text $text -CanonicalRelativePath $canonicalRelative) -eq 1) {
                     # A proven base-owned supervisor validates the PR head as
                     # data. It is the same logical PR candidate key, so two
                     # PR trigger adapters cannot create a second execution.
-                    $event = 'pull_request'
+                    $triggerName = 'pull_request'
                 }
-                if ($event -notin @('pull_request', 'push', 'workflow_dispatch')) {
-                    throw "BLOCK: consumer entry-point contract found unsupported trigger '$event' in workflow '$relativePath'."
+                if ($triggerName -notin @('pull_request', 'push', 'workflow_dispatch')) {
+                    throw "BLOCK: consumer entry-point contract found unsupported trigger '$triggerName' in workflow '$relativePath'."
                 }
-                $candidateKey = if ([string]$candidate.Event -ceq 'pull_request_target' -and $event -ceq 'pull_request') { 'pull_request' } else { [string]$candidate.CandidateKey }
+                $candidateKey = if ([string]$candidate.Event -ceq 'pull_request_target' -and $triggerName -ceq 'pull_request') { 'pull_request' } else { [string]$candidate.CandidateKey }
                 if ($eventOwners.ContainsKey($candidateKey)) {
                     throw "BLOCK: consumer entry-point contract found duplicate canonical execution for event/candidate '$candidateKey' in '$relativePath' and '$($eventOwners[$candidateKey])'."
                 }

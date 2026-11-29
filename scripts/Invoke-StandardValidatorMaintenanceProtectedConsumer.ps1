@@ -32,16 +32,16 @@ if ($eventItem.Length -lt 1 -or $eventItem.Length -gt 1048576) {
     throw 'BLOCKED|Protected saved event exceeds the byte quota.'
 }
 $utf8 = New-Object Text.UTF8Encoding -ArgumentList @($false, $true)
-try { $event = ConvertFrom-Json -InputObject ($utf8.GetString([IO.File]::ReadAllBytes($eventItem.FullName))) }
+try { $workflowEvent = ConvertFrom-Json -InputObject ($utf8.GetString([IO.File]::ReadAllBytes($eventItem.FullName))) }
 catch { throw 'BLOCKED|Protected saved event is not UTF-8 JSON.' }
-if ($null -eq $event -or $null -eq $event.PSObject.Properties['action'] -or
-    [string]$event.action -cne 'completed' -or
-    $null -eq $event.PSObject.Properties['repository'] -or
-    $null -eq $event.PSObject.Properties['workflow_run']) {
+if ($null -eq $workflowEvent -or $null -eq $workflowEvent.PSObject.Properties['action'] -or
+    [string]$workflowEvent.action -cne 'completed' -or
+    $null -eq $workflowEvent.PSObject.Properties['repository'] -or
+    $null -eq $workflowEvent.PSObject.Properties['workflow_run']) {
     throw 'BLOCKED|Protected saved event lacks a completed workflow run.'
 }
-$repository = $event.repository
-$run = $event.workflow_run
+$repository = $workflowEvent.repository
+$run = $workflowEvent.workflow_run
 if ($null -eq $repository -or $null -eq $repository.PSObject.Properties['id'] -or
     $null -eq $repository.PSObject.Properties['full_name'] -or
     [string]$repository.id -cne [string]$RepositoryId -or

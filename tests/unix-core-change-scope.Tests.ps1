@@ -31,14 +31,14 @@ Describe 'Unix Core change scope' {
 
     # Scenario: A main push or manual run contains only an excluded edit.
     # Purpose: Reserve path-based skipping for PRs.
-    It 'InterT10_runs_full_tests_for_<Event>' -TestCases @(
-        @{ Event = 'push' }
-        @{ Event = 'workflow_dispatch' }
+    It 'InterT10_runs_full_tests_for_<TriggerName>' -TestCases @(
+        @{ TriggerName = 'push' }
+        @{ TriggerName = 'workflow_dispatch' }
     ) {
-        param($Event)
+        param($TriggerName)
         Set-ScopeFixtureFile 'docs/delivery/notes.md' 'edited'
         Invoke-ScopeFixtureGit commit -aqm head
-        & $script:UnixScopeScript -EventName $Event -BaseSha $scopeBase -RepositoryRoot $scopeRoot |
+        & $script:UnixScopeScript -EventName $TriggerName -BaseSha $scopeBase -RepositoryRoot $scopeRoot |
             Should Be $true
     }
 

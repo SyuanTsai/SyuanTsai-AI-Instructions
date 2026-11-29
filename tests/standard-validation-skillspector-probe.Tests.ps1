@@ -191,7 +191,7 @@ Describe 'Runner observed SkillSpector native compatibility' {
                 artifacts = [pscustomobject]@{ root = $TestDrive }
                 adapter = [pscustomobject]@{ mode = 'production'; sha256 = (Get-StandardValidationJsonSnapshot -Path $adapterPath -Context 'fixture adapter').sha256 }
             }
-            $event = [pscustomobject]@{
+            $eventRecord = [pscustomobject]@{
                 candidateId = $report.candidate.candidateId
                 stageId = 'skillspector-static'
                 toolId = 'staticAnalyzer'
@@ -203,9 +203,9 @@ Describe 'Runner observed SkillSpector native compatibility' {
             Mock New-StandardValidationNativeProbeContext { [pscustomobject]@{ eventId = $EventId } }
             $expectedTrustAnchorRoot = Join-Path $script:StandardValidationRepositoryRoot 'docs/standards/trust-anchors'
 
-            $result = Get-StandardValidationAdvancedProbeContext -Report $report -Event $event
+            $result = Get-StandardValidationAdvancedProbeContext -Report $report -SourceEvent $eventRecord
 
-            $result.eventId | Should Be $event.eventId
+            $result.eventId | Should Be $eventRecord.eventId
             Assert-MockCalled Assert-StandardValidationToolReceipt -Times 1 -Exactly -Scope It -ParameterFilter {
                 $FreshnessReferenceTime.UtcTicks -eq $eventTime.UtcTicks -and
                 [string]$TrustAnchorRoot -ceq $expectedTrustAnchorRoot
@@ -219,14 +219,14 @@ Describe 'Runner observed SkillSpector native compatibility' {
                 artifacts = [pscustomobject]@{ root = $TestDrive }
                 adapter = [pscustomobject]@{ mode = 'development-harness' }
             }
-            $event = [pscustomobject]@{
+            $eventRecord = [pscustomobject]@{
                 candidateId = $candidateId
                 stageId = 'skillspector-static'
                 toolId = 'staticAnalyzer'
                 outputPath = (Join-Path $TestDrive 'development-harness/events/static.json')
             }
 
-            { Get-StandardValidationAdvancedProbeContext -Report $report -Event $event } | Should Throw 'BLOCKED|Native probe retained readback requires the immutable trust-anchor root.'
+            { Get-StandardValidationAdvancedProbeContext -Report $report -SourceEvent $eventRecord } | Should Throw 'BLOCKED|Native probe retained readback requires the immutable trust-anchor root.'
         }
 
         It 'UnitT41_rejects_a_retained_event_without_its_process_start_time' {
@@ -240,9 +240,9 @@ Describe 'Runner observed SkillSpector native compatibility' {
                 candidate = [pscustomobject]@{ candidateId = $candidateId }
                 artifacts = [pscustomobject]@{ root = $TestDrive }
             }
-            $event = [pscustomobject]@{ candidateId = $candidateId; stageId = 'skillspector-static'; toolId = 'staticAnalyzer'; outputPath = $eventPath }
+            $eventRecord = [pscustomobject]@{ candidateId = $candidateId; stageId = 'skillspector-static'; toolId = 'staticAnalyzer'; outputPath = $eventPath }
 
-            { Get-StandardValidationAdvancedProbeContext -Report $report -Event $event } | Should Throw 'BLOCKED|Native probe event timestamp is missing.'
+            { Get-StandardValidationAdvancedProbeContext -Report $report -SourceEvent $eventRecord } | Should Throw 'BLOCKED|Native probe event timestamp is missing.'
         }
     }
 

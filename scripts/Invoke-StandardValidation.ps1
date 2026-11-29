@@ -3244,7 +3244,7 @@ function Merge-StandardValidationProcessStderr {
 function Initialize-StandardValidationPlatformRuntime {
     if ($null -ne (Get-Variable StandardValidationPlatformBinding -Scope Script -ErrorAction SilentlyContinue)) { return }
     $manifestPath = Join-Path $PSScriptRoot 'platform-runtime.psd1'
-    $pin = '5052eac31585ad76c77008b9935fbc9c7e2815b544ab9d6a4b4d997d7c602475'
+    $pin = 'd45134beaf483e6967da085415511aafc73aec61756feb45f3482c771585ea47'
     $canonicalHash = {
         param([string]$Path)
         $bytes = [IO.File]::ReadAllBytes($Path)
@@ -3445,9 +3445,9 @@ function ConvertTo-StandardValidationScriptArgumentBinding {
         $canonicalName = $null
         if ($names.ContainsKey($requestedName)) { $canonicalName = [string]$names[$requestedName] }
         else {
-            $matches = @($names.Keys | Where-Object { $_.StartsWith($requestedName, [StringComparison]::OrdinalIgnoreCase) } |
+            $matchingNames = @($names.Keys | Where-Object { $_.StartsWith($requestedName, [StringComparison]::OrdinalIgnoreCase) } |
                 ForEach-Object { [string]$names[$_] } | Select-Object -Unique)
-            if ($matches.Count -eq 1) { $canonicalName = [string]$matches[0] }
+            if ($matchingNames.Count -eq 1) { $canonicalName = [string]$matchingNames[0] }
             else {
                 $positional.Add($token)
                 continue
@@ -4117,16 +4117,16 @@ function Assert-StandardValidationNativeProbeEvidence {
 }
 
 function Get-StandardValidationAdvancedProbeContext {
-    param($Report, $Event)
-    if ($null -eq $Event -or [string]$Event.candidateId -cne [string]$Report.candidate.candidateId -or
-        [string]$Event.stageId -cne 'skillspector-static' -or [string]$Event.toolId -cne 'staticAnalyzer') { throw 'BLOCKED|Native probe static event is missing.' }
+    param($Report, [Alias('Event')]$SourceEvent)
+    if ($null -eq $SourceEvent -or [string]$SourceEvent.candidateId -cne [string]$Report.candidate.candidateId -or
+        [string]$SourceEvent.stageId -cne 'skillspector-static' -or [string]$SourceEvent.toolId -cne 'staticAnalyzer') { throw 'BLOCKED|Native probe static event is missing.' }
     $reportAdapter = Get-StandardValidationProperty -Object $Report -Name 'adapter'
     if ([string](Get-StandardValidationProperty -Object $reportAdapter -Name 'mode') -ceq 'development-harness') {
         throw 'BLOCKED|Native probe retained readback requires the immutable trust-anchor root.'
     }
-    $runRoot = Split-Path -Parent (Split-Path -Parent ([string]$Event.outputPath))
+    $runRoot = Split-Path -Parent (Split-Path -Parent ([string]$SourceEvent.outputPath))
     if (-not (Test-StandardValidationPathWithin -Path $runRoot -Root $Report.artifacts.root)) { throw 'BLOCKED|Native probe event is outside report artifacts.' }
-    $rawEvent = (Get-StandardValidationJsonSnapshot -Path ([string]$Event.outputPath) -Context 'native probe retained event' -PreserveDateStrings).value
+    $rawEvent = (Get-StandardValidationJsonSnapshot -Path ([string]$SourceEvent.outputPath) -Context 'native probe retained event' -PreserveDateStrings).value
     $eventProcess = Get-StandardValidationProperty -Object $rawEvent -Name 'process'
     $eventStartedAt = Get-StandardValidationProperty -Object $eventProcess -Name 'startedAt'
     if ($null -eq $eventStartedAt -or [string]::IsNullOrWhiteSpace([string]$eventStartedAt)) {
@@ -4147,8 +4147,8 @@ function Get-StandardValidationAdvancedProbeContext {
     $tool = Assert-StandardValidationToolReceipt -Provenance $spec.provenance -CommandPath (Get-StandardValidationFullPath -Path ([string]$spec.command) -Context 'retained native probe command') -CandidateRoot (Join-Path $runRoot 'candidate-snapshot') -ArtifactsRoot $Report.artifacts.root -TrustAnchorRoot $trustAnchorRoot -RunId ([guid]$Report.runId) -ExpectedToolName skillspector -Context 'retained native probe' -FreshnessReferenceTime $freshnessReferenceTime
     $receipt = (Get-StandardValidationJsonSnapshot -Path $tool.path -Context 'retained native probe receipt').value
     $command = [pscustomobject]@{command=$spec.command; commandSha256=$tool.executableSha256; arguments=@($spec.arguments)}
-    if ([string]$Event.commandSha256 -cne $command.commandSha256) { throw 'BLOCKED|Native probe dispatch command differs.' }
-    return New-StandardValidationNativeProbeContext -CommandSpec $command -Receipt $receipt -ReceiptBinding $tool -RunId $Report.runId -CandidateId $Report.candidate.candidateId -EventId $Event.eventId -RunRoot $runRoot
+    if ([string]$SourceEvent.commandSha256 -cne $command.commandSha256) { throw 'BLOCKED|Native probe dispatch command differs.' }
+    return New-StandardValidationNativeProbeContext -CommandSpec $command -Receipt $receipt -ReceiptBinding $tool -RunId $Report.runId -CandidateId $Report.candidate.candidateId -EventId $SourceEvent.eventId -RunRoot $runRoot
 }
 
 function ConvertTo-StandardValidationSkillSpectorPlatformUnavailableEvidence {
@@ -4457,12 +4457,12 @@ function Get-StandardValidationSourceTestInventoryIdentities {
 
 function Test-StandardValidationSourceEventOutputBinding {
     param(
-        [Parameter(Mandatory = $true)] $Event,
+        [Alias('Event')][Parameter(Mandatory = $true)] $SourceEvent,
         [Parameter(Mandatory = $true)] $Report
     )
 
-    $cleanedUp = Get-StandardValidationProperty -Object $Event -Name 'cleanedUp'
-    $outputPath = Get-StandardValidationProperty -Object $Event -Name 'outputPath'
+    $cleanedUp = Get-StandardValidationProperty -Object $SourceEvent -Name 'cleanedUp'
+    $outputPath = Get-StandardValidationProperty -Object $SourceEvent -Name 'outputPath'
     $artifacts = Get-StandardValidationProperty -Object $Report -Name 'artifacts'
     $artifactRoot = Get-StandardValidationProperty -Object $artifacts -Name 'root'
     if ($cleanedUp -isnot [bool] -or -not [bool]$cleanedUp -or
@@ -4480,7 +4480,7 @@ function Test-StandardValidationSourceEventOutputBinding {
         Assert-StandardValidationNoReparsePoints -Root $fullOutputPath -Context 'source-stage event output'
         $rawOutput = Get-StandardValidationJson -Path $fullOutputPath -Context 'source-stage event output'
         $rawProcess = Get-StandardValidationProperty -Object $rawOutput -Name 'process'
-        $eventOwnership = Get-StandardValidationProperty -Object $Event -Name 'processOwnership'
+        $eventOwnership = Get-StandardValidationProperty -Object $SourceEvent -Name 'processOwnership'
         $rawOwnership = Get-StandardValidationProperty -Object $rawProcess -Name 'processOwnership'
         if ($null -ne $eventOwnership -or $null -ne $rawOwnership) {
             if ($null -eq $eventOwnership -or $null -eq $rawOwnership) { return $false }
@@ -4491,13 +4491,13 @@ function Test-StandardValidationSourceEventOutputBinding {
         $rawSchemaVersion = Get-StandardValidationProperty -Object $rawOutput -Name 'schemaVersion'
         $rawStdout = Get-StandardValidationProperty -Object $rawOutput -Name 'stdout'
         $rawStderr = Get-StandardValidationProperty -Object $rawOutput -Name 'stderr'
-        $eventId = [string](Get-StandardValidationProperty -Object $Event -Name 'eventId')
-        $stageId = [string](Get-StandardValidationProperty -Object $Event -Name 'stageId')
-        $toolId = [string](Get-StandardValidationProperty -Object $Event -Name 'toolId')
-        $skillId = Get-StandardValidationProperty -Object $Event -Name 'skillId'
-        $candidateId = [string](Get-StandardValidationProperty -Object $Event -Name 'candidateId')
-        $eventExitCode = Get-StandardValidationProperty -Object $Event -Name 'exitCode'
-        $eventStatus = [string](Get-StandardValidationProperty -Object $Event -Name 'status')
+        $eventId = [string](Get-StandardValidationProperty -Object $SourceEvent -Name 'eventId')
+        $stageId = [string](Get-StandardValidationProperty -Object $SourceEvent -Name 'stageId')
+        $toolId = [string](Get-StandardValidationProperty -Object $SourceEvent -Name 'toolId')
+        $skillId = Get-StandardValidationProperty -Object $SourceEvent -Name 'skillId'
+        $candidateId = [string](Get-StandardValidationProperty -Object $SourceEvent -Name 'candidateId')
+        $eventExitCode = Get-StandardValidationProperty -Object $SourceEvent -Name 'exitCode'
+        $eventStatus = [string](Get-StandardValidationProperty -Object $SourceEvent -Name 'status')
         $rawExitCode = Get-StandardValidationProperty -Object $rawProcess -Name 'exitCode'
         $rawProcessStatus = [string](Get-StandardValidationProperty -Object $rawProcess -Name 'status')
         $rawCleanedUp = Get-StandardValidationProperty -Object $rawProcess -Name 'cleanedUp'
@@ -4522,7 +4522,7 @@ function Test-StandardValidationSourceEventOutputBinding {
             return $false
         }
         return ((Get-StandardValidationOutputHash -Stdout $rawStdout -Stderr $rawStderr) -ceq
-            [string](Get-StandardValidationProperty -Object $Event -Name 'outputSha256'))
+            [string](Get-StandardValidationProperty -Object $SourceEvent -Name 'outputSha256'))
     }
     catch {
         return $false
@@ -4609,7 +4609,7 @@ function New-StandardValidationSourceConformanceResult {
                         -Evidence (Get-StandardValidationProperty -Object $stage -Name 'platformUnavailableEvidence') `
                         -Policy (Get-StandardValidationProperty -Object $policyStage[0] -Name 'platformUnavailableException') `
                         -HostPlatform $HostPlatform `
-                        -ProbeContext (Get-StandardValidationAdvancedProbeContext -Report $Report -Event @($stage.events)[0]) `
+                        -ProbeContext (Get-StandardValidationAdvancedProbeContext -Report $Report -SourceEvent @($stage.events)[0]) `
                         -Context 'source conformance SkillSpector platform-unavailable evidence'
                 }
                 catch { [void]$reasons.Add('source-stage-4-platform-unavailable-evidence-invalid') }
@@ -4649,16 +4649,16 @@ function New-StandardValidationSourceConformanceResult {
                 [void]$reasons.Add("$stageId-events-missing")
                 continue
             }
-            foreach ($event in $events) {
+            foreach ($eventRecord in $events) {
                 $eventGuid = [guid]::Empty
-                $eventId = [string](Get-StandardValidationProperty -Object $event -Name 'eventId')
-                $eventStageId = [string](Get-StandardValidationProperty -Object $event -Name 'stageId')
-                $eventCandidateId = [string](Get-StandardValidationProperty -Object $event -Name 'candidateId')
-                $eventStatus = [string](Get-StandardValidationProperty -Object $event -Name 'status')
-                $eventExitCode = Get-StandardValidationProperty -Object $event -Name 'exitCode'
-                $eventToolId = [string](Get-StandardValidationProperty -Object $event -Name 'toolId')
-                $commandSha256 = [string](Get-StandardValidationProperty -Object $event -Name 'commandSha256')
-                $outputSha256 = [string](Get-StandardValidationProperty -Object $event -Name 'outputSha256')
+                $eventId = [string](Get-StandardValidationProperty -Object $eventRecord -Name 'eventId')
+                $eventStageId = [string](Get-StandardValidationProperty -Object $eventRecord -Name 'stageId')
+                $eventCandidateId = [string](Get-StandardValidationProperty -Object $eventRecord -Name 'candidateId')
+                $eventStatus = [string](Get-StandardValidationProperty -Object $eventRecord -Name 'status')
+                $eventExitCode = Get-StandardValidationProperty -Object $eventRecord -Name 'exitCode'
+                $eventToolId = [string](Get-StandardValidationProperty -Object $eventRecord -Name 'toolId')
+                $commandSha256 = [string](Get-StandardValidationProperty -Object $eventRecord -Name 'commandSha256')
+                $outputSha256 = [string](Get-StandardValidationProperty -Object $eventRecord -Name 'outputSha256')
                 $expectedEventStatus = if ($stageIndex -eq 3 -and [string](Get-StandardValidationProperty -Object $stage -Name 'status') -ceq 'platform-unavailable') { 'platform-unavailable' } else { 'passed' }
                 if (-not [guid]::TryParse($eventId, [ref]$eventGuid) -or $eventStageId -cne $stageId -or
                     $eventCandidateId -cne $candidateId -or $eventStatus -cne $expectedEventStatus -or
@@ -4667,16 +4667,16 @@ function New-StandardValidationSourceConformanceResult {
                     $outputSha256 -cnotmatch '^[0-9a-f]{64}$') {
                     [void]$reasons.Add("$stageId-event-invalid")
                 }
-                if (-not (Test-StandardValidationSourceEventOutputBinding -Event $event -Report $Report)) {
+                if (-not (Test-StandardValidationSourceEventOutputBinding -SourceEvent $eventRecord -Report $Report)) {
                     [void]$reasons.Add("$stageId-event-output-invalid")
                 }
                 elseif ($stageIndex -eq 3 -and ($eventStatus -ceq 'platform-unavailable' -or $expectedEventStatus -ceq 'platform-unavailable')) {
                     try {
-                        $rawEvent = Get-StandardValidationJson -Path ([string](Get-StandardValidationProperty -Object $event -Name 'outputPath')) -Context 'SkillSpector source projection raw event'
+                        $rawEvent = Get-StandardValidationJson -Path ([string](Get-StandardValidationProperty -Object $eventRecord -Name 'outputPath')) -Context 'SkillSpector source projection raw event'
                         $rawEnvelope = ([string](Get-StandardValidationProperty -Object $rawEvent -Name 'stdout')) | ConvertFrom-Json
                         $policyStage = @((Get-StandardValidationProperty -Object $Policy -Name 'stages') | Where-Object { [string]$_.id -ceq 'skillspector-static' })
                         if ($policyStage.Count -ne 1) { throw 'Missing unique SkillSpector policy.' }
-                        Assert-StandardValidationNativeProbeProcessBinding -Process $rawEvent.process -ProbeContext (Get-StandardValidationAdvancedProbeContext -Report $Report -Event $event) -ExpectedOutputSha256 $rawEnvelope.platformUnavailableEvidence.nativeProbe.outputSha256
+                        Assert-StandardValidationNativeProbeProcessBinding -Process $rawEvent.process -ProbeContext (Get-StandardValidationAdvancedProbeContext -Report $Report -SourceEvent $eventRecord) -ExpectedOutputSha256 $rawEnvelope.platformUnavailableEvidence.nativeProbe.outputSha256
                         Assert-StandardValidationSkillSpectorRawEnvelopeBinding -Envelope $rawEnvelope -ExpectedStatus $expectedEventStatus -Evidence (Get-StandardValidationProperty -Object $stage -Name 'platformUnavailableEvidence') -Policy (Get-StandardValidationProperty -Object $policyStage[0] -Name 'platformUnavailableException') -HostPlatform $HostPlatform
                     }
                     catch { [void]$reasons.Add('skillspector-static-raw-envelope-mismatch') }
@@ -4803,7 +4803,7 @@ function New-StandardValidationSourceConformanceResult {
             $recordOutputSha256 -cnotmatch '^[0-9a-f]{64}$' -or $recordOutputSha256 -cne $eventOutputSha256) {
             [void]$reasons.Add('pester-event-binding-invalid')
         }
-        if (-not (Test-StandardValidationSourceEventOutputBinding -Event $pesterEvent -Report $Report)) {
+        if (-not (Test-StandardValidationSourceEventOutputBinding -SourceEvent $pesterEvent -Report $Report)) {
             [void]$reasons.Add('pester-event-output-invalid')
             continue
         }
@@ -5070,15 +5070,15 @@ function Test-StandardValidationPr12IncompleteStaticEvent {
     try {
         $events = @($Stage.events)
         if ($events.Count -ne 1) { return $false }
-        $event = $events[0]
-        if ([string]$event.stageId -cne 'skillspector-static' -or
-            [string]$event.toolId -cne 'staticAnalyzer' -or
-            [string]$event.status -cne 'failed' -or [int]$event.exitCode -ne 1 -or
-            -not [bool]$event.cleanedUp) { return $false }
-        $raw = Get-StandardValidationJson -Path ([string]$event.outputPath) -Context 'review Static raw event'
+        $eventRecord = $events[0]
+        if ([string]$eventRecord.stageId -cne 'skillspector-static' -or
+            [string]$eventRecord.toolId -cne 'staticAnalyzer' -or
+            [string]$eventRecord.status -cne 'failed' -or [int]$eventRecord.exitCode -ne 1 -or
+            -not [bool]$eventRecord.cleanedUp) { return $false }
+        $raw = Get-StandardValidationJson -Path ([string]$eventRecord.outputPath) -Context 'review Static raw event'
         $process = Get-StandardValidationProperty -Object $raw -Name 'process'
-        return [string](Get-StandardValidationProperty -Object $raw -Name 'eventId') -ceq [string]$event.eventId -and
-            [string](Get-StandardValidationProperty -Object $raw -Name 'candidateId') -ceq [string]$event.candidateId -and
+        return [string](Get-StandardValidationProperty -Object $raw -Name 'eventId') -ceq [string]$eventRecord.eventId -and
+            [string](Get-StandardValidationProperty -Object $raw -Name 'candidateId') -ceq [string]$eventRecord.candidateId -and
             [string](Get-StandardValidationProperty -Object $process -Name 'status') -ceq 'failed' -and
             [bool](Get-StandardValidationProperty -Object $process -Name 'cleanedUp') -and
             ([string](Get-StandardValidationProperty -Object $process -Name 'stderr')).Trim() -ceq
@@ -5388,23 +5388,23 @@ function New-StandardValidationProposedSourceMergeExceptionDecision {
         $matching = @($dispatches | Where-Object { [string](Get-StandardValidationProperty -Object (Get-StandardValidationProperty -Object $_ -Name 'event') -Name 'toolId') -ceq $expected.id })
         if ($matching.Count -ne 1) { [void]$reasons.Add('exception-supplemental-dispatch-identity-invalid'); continue }
         $dispatch = $matching[0]
-        $event = Get-StandardValidationProperty -Object $dispatch -Name 'event'
+        $eventRecord = Get-StandardValidationProperty -Object $dispatch -Name 'event'
         $record = Get-StandardValidationProperty -Object $dispatch -Name 'record'
         if ([string](Get-StandardValidationProperty -Object $dispatch -Name 'kind') -cne $expected.kind -or
             [string](Get-StandardValidationProperty -Object $record -Name 'toolRole') -cne $expected.role -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'stageId') -cne 'supplemental-repository-tests' -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'status') -cne 'passed' -or
-            -not (Test-StandardValidationIntegerRange -Value (Get-StandardValidationProperty -Object $event -Name 'exitCode') -Minimum 0 -Maximum 0) -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'candidateId') -cne $candidateId -or
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'stageId') -cne 'supplemental-repository-tests' -or
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'status') -cne 'passed' -or
+            -not (Test-StandardValidationIntegerRange -Value (Get-StandardValidationProperty -Object $eventRecord -Name 'exitCode') -Minimum 0 -Maximum 0) -or
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'candidateId') -cne $candidateId -or
             [string](Get-StandardValidationProperty -Object $record -Name 'candidateId') -cne $candidateId -or
-            [string](Get-StandardValidationProperty -Object $record -Name 'eventId') -cne [string](Get-StandardValidationProperty -Object $event -Name 'eventId') -or
-            [string](Get-StandardValidationProperty -Object $record -Name 'outputSha256') -cne [string](Get-StandardValidationProperty -Object $event -Name 'outputSha256') -or
-            -not (Test-StandardValidationSourceEventOutputBinding -Event $event -Report $Report)) {
+            [string](Get-StandardValidationProperty -Object $record -Name 'eventId') -cne [string](Get-StandardValidationProperty -Object $eventRecord -Name 'eventId') -or
+            [string](Get-StandardValidationProperty -Object $record -Name 'outputSha256') -cne [string](Get-StandardValidationProperty -Object $eventRecord -Name 'outputSha256') -or
+            -not (Test-StandardValidationSourceEventOutputBinding -SourceEvent $eventRecord -Report $Report)) {
             [void]$reasons.Add('exception-supplemental-event-binding-invalid')
             continue
         }
         try {
-            $rawEvent = Get-StandardValidationJson -Path ([string](Get-StandardValidationProperty -Object $event -Name 'outputPath')) -Context 'supplemental test raw output'
+            $rawEvent = Get-StandardValidationJson -Path ([string](Get-StandardValidationProperty -Object $eventRecord -Name 'outputPath')) -Context 'supplemental test raw output'
             $rawProcess = Get-StandardValidationProperty -Object $rawEvent -Name 'process'
             $rawEnvelope = ([string](Get-StandardValidationProperty -Object $rawProcess -Name 'stdout')) | ConvertFrom-Json -ErrorAction Stop
             $rawInventory = Get-StandardValidationSourceTestInventoryIdentities -Inventory (Get-StandardValidationProperty -Object $rawEnvelope -Name 'testInventory') -Context 'supplemental raw inventory'
@@ -5778,18 +5778,18 @@ function Test-StandardValidationInternalContinuationScannerBinding {
         $stage = $stages[3]
         $events = Get-StandardValidationProperty -Object $stage -Name 'events'
         if ($events -isnot [array] -or @($events).Count -ne 1) { return $false }
-        $event = $events[0]
-        if ([string](Get-StandardValidationProperty -Object $event -Name 'stageId') -cne 'skillspector-static' -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'toolId') -cne 'staticAnalyzer' -or
-            $null -ne (Get-StandardValidationProperty -Object $event -Name 'skillId') -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'candidateId') -cne $CandidateId -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'status') -cne 'failed' -or
-            -not (Test-StandardValidationIntegerRange -Value (Get-StandardValidationProperty -Object $event -Name 'exitCode') -Minimum 1 -Maximum 1) -or
-            -not (Test-StandardValidationSourceEventOutputBinding -Event $event -Report $Report)) {
+        $eventRecord = $events[0]
+        if ([string](Get-StandardValidationProperty -Object $eventRecord -Name 'stageId') -cne 'skillspector-static' -or
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'toolId') -cne 'staticAnalyzer' -or
+            $null -ne (Get-StandardValidationProperty -Object $eventRecord -Name 'skillId') -or
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'candidateId') -cne $CandidateId -or
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'status') -cne 'failed' -or
+            -not (Test-StandardValidationIntegerRange -Value (Get-StandardValidationProperty -Object $eventRecord -Name 'exitCode') -Minimum 1 -Maximum 1) -or
+            -not (Test-StandardValidationSourceEventOutputBinding -SourceEvent $eventRecord -Report $Report)) {
             return $false
         }
 
-        $raw = Get-StandardValidationJson -Path ([string](Get-StandardValidationProperty -Object $event -Name 'outputPath')) -Context 'internal continuation Static raw event'
+        $raw = Get-StandardValidationJson -Path ([string](Get-StandardValidationProperty -Object $eventRecord -Name 'outputPath')) -Context 'internal continuation Static raw event'
         $stdout = Get-StandardValidationProperty -Object $raw -Name 'stdout'
         if ($stdout -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$stdout)) { return $false }
         $envelope = ([string]$stdout) | ConvertFrom-Json -ErrorAction Stop
@@ -5810,13 +5810,13 @@ function Test-StandardValidationInternalContinuationScannerBinding {
             $reportSha256 = [string](Get-StandardValidationProperty -Object $binding -Name 'sha256')
             $expectedSource = [string](Get-StandardValidationProperty -Object $binding -Name 'expectedSource')
             $reportedSource = [string](Get-StandardValidationProperty -Object $binding -Name 'reportedSource')
-            $matches = @($nativeReports | Where-Object { [string](Get-StandardValidationProperty -Object $_ -Name 'skillId') -ceq $skillId })
-            if ($matches.Count -ne 1 -or $skillId -cnotin $ActiveSkills -or
+            $matchingReports = @($nativeReports | Where-Object { [string](Get-StandardValidationProperty -Object $_ -Name 'skillId') -ceq $skillId })
+            if ($matchingReports.Count -ne 1 -or $skillId -cnotin $ActiveSkills -or
                 [string]::IsNullOrWhiteSpace($reportPath) -or [string]::IsNullOrWhiteSpace($expectedSource) -or
                 [string]::IsNullOrWhiteSpace($reportedSource)) {
                 return $false
             }
-            $native = $matches[0]
+            $native = $matchingReports[0]
             $nativePath = [string](Get-StandardValidationProperty -Object $native -Name 'path')
             $nativeSha256 = [string](Get-StandardValidationProperty -Object $native -Name 'sha256')
             $pathComparison = Get-StandardValidationPathComparison -Paths @($reportPath, $nativePath, $expectedSource, $reportedSource)
@@ -5874,9 +5874,9 @@ function Assert-StandardValidationInternalContinuationRepositoryTestEvidence {
         $matching = @($records | Where-Object { [string](Get-StandardValidationProperty -Object $_ -Name 'suite') -ceq $suite })
         if ($matching.Count -ne 1) { throw "Supplemental repository-test suite '$suite' is missing or duplicated." }
         $record = $matching[0]
-        $event = Get-StandardValidationProperty -Object $record -Name 'event'
-        $eventId = [string](Get-StandardValidationProperty -Object $event -Name 'eventId')
-        $eventOutputPath = [string](Get-StandardValidationProperty -Object $event -Name 'outputPath')
+        $eventRecord = Get-StandardValidationProperty -Object $record -Name 'event'
+        $eventId = [string](Get-StandardValidationProperty -Object $eventRecord -Name 'eventId')
+        $eventOutputPath = [string](Get-StandardValidationProperty -Object $eventRecord -Name 'outputPath')
         if ([string]::IsNullOrWhiteSpace($eventId) -or -not $eventIds.Add($eventId) -or
             [string]::IsNullOrWhiteSpace($eventOutputPath) -or
             -not $outputPaths.Add([IO.Path]::GetFullPath($eventOutputPath))) {
@@ -5886,7 +5886,7 @@ function Assert-StandardValidationInternalContinuationRepositoryTestEvidence {
         $expectedArguments = @('--suite', $suite)
         $recordArgumentsValue = Get-StandardValidationProperty -Object $record -Name 'arguments'
         $recordArguments = @($recordArgumentsValue | ForEach-Object { [string]$_ })
-        $eventArgumentsValue = Get-StandardValidationProperty -Object $event -Name 'arguments'
+        $eventArgumentsValue = Get-StandardValidationProperty -Object $eventRecord -Name 'arguments'
         $eventArguments = @($eventArgumentsValue | ForEach-Object { [string]$_ })
         $commandSha256 = Get-StandardValidationTextSha256 -Value ("pester`n" + ($expectedArguments -join "`n"))
         if ([string](Get-StandardValidationProperty -Object $record -Name 'toolId') -cne $toolId -or
@@ -5897,17 +5897,17 @@ function Assert-StandardValidationInternalContinuationRepositoryTestEvidence {
             [string](Get-StandardValidationProperty -Object $record -Name 'command') -cne 'pester' -or
             $recordArgumentsValue -isnot [array] -or ($recordArguments -join "`n") -cne ($expectedArguments -join "`n") -or
             [string](Get-StandardValidationProperty -Object $record -Name 'commandSha256') -cne $commandSha256 -or
-            [string](Get-StandardValidationProperty -Object $record -Name 'outputSha256') -cne [string](Get-StandardValidationProperty -Object $event -Name 'outputSha256') -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'stageId') -cne 'supplemental-repository-tests' -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'toolId') -cne $toolId -or
-            $null -ne (Get-StandardValidationProperty -Object $event -Name 'skillId') -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'candidateId') -cne $CandidateId -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'status') -cne 'passed' -or
-            -not (Test-StandardValidationIntegerRange -Value (Get-StandardValidationProperty -Object $event -Name 'exitCode') -Minimum 0 -Maximum 0) -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'command') -cne 'pester' -or
+            [string](Get-StandardValidationProperty -Object $record -Name 'outputSha256') -cne [string](Get-StandardValidationProperty -Object $eventRecord -Name 'outputSha256') -or
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'stageId') -cne 'supplemental-repository-tests' -or
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'toolId') -cne $toolId -or
+            $null -ne (Get-StandardValidationProperty -Object $eventRecord -Name 'skillId') -or
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'candidateId') -cne $CandidateId -or
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'status') -cne 'passed' -or
+            -not (Test-StandardValidationIntegerRange -Value (Get-StandardValidationProperty -Object $eventRecord -Name 'exitCode') -Minimum 0 -Maximum 0) -or
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'command') -cne 'pester' -or
             $eventArgumentsValue -isnot [array] -or ($eventArguments -join "`n") -cne ($expectedArguments -join "`n") -or
-            [string](Get-StandardValidationProperty -Object $event -Name 'commandSha256') -cne $commandSha256 -or
-            -not (Test-StandardValidationSourceEventOutputBinding -Event $event -Report $Report)) {
+            [string](Get-StandardValidationProperty -Object $eventRecord -Name 'commandSha256') -cne $commandSha256 -or
+            -not (Test-StandardValidationSourceEventOutputBinding -SourceEvent $eventRecord -Report $Report)) {
             throw "Supplemental repository-test suite '$suite' is not bound to a successful cleaned-up process event."
         }
 
@@ -6660,11 +6660,11 @@ function Resolve-StandardValidationInternalSkillUse {
         $key = "$($approval.sourceRepository)`n$($approval.skillId)`n$($approval.contentSha256)"
         if (-not $keys.Add($key)) { throw 'BLOCKED|Duplicate internal use approval identity.' }
     }
-    $matches = @($approvals | Where-Object {
+    $matchingApprovals = @($approvals | Where-Object {
         $_.sourceRepository -ceq $SourceRepository -and $_.skillId -ceq $SkillId -and $_.contentSha256 -ceq $content
     })
-    if ($matches.Count -ne 1) { throw 'BLOCKED|Exact internal Skill/content identity is not registered.' }
-    $approval = $matches[0]
+    if ($matchingApprovals.Count -ne 1) { throw 'BLOCKED|Exact internal Skill/content identity is not registered.' }
+    $approval = $matchingApprovals[0]
     if ($approval.status -cne 'approved' -or $approval.review.decision -cne 'approved-internal-use') {
         throw 'BLOCKED|Internal use approval is revoked or not approved.'
     }
@@ -6861,22 +6861,22 @@ function Assert-StandardValidationStaticExceptions {
         foreach ($exception in $registry.exceptions) {
             Assert-StaticExceptionStrings -Object $exception -Fields @('fingerprint','skillId','ruleId','file','exceptionId','necessity','riskAssessment','compensatingControls','owner','approvedOn','severity') -Label 'registry exception'
             if (-not ([string]::Equals($exception.severity, 'MEDIUM', [StringComparison]::Ordinal) -or [string]::Equals($exception.severity, 'LOW', [StringComparison]::Ordinal))) { throw 'registry exception severity must be MEDIUM or LOW.' }
-            $matches = @($fingerprints | Where-Object { [string]::Equals($_.value.hash, $exception.fingerprint, [StringComparison]::Ordinal) })
-            if ($matches.Count -ne 1 -or -not $exceptionHashes.Add($exception.fingerprint)) { throw 'registry exceptions and baseline fingerprints must be one-to-one.' }
-            $match = $matches[0]
+            $matchingFingerprints = @($fingerprints | Where-Object { [string]::Equals($_.value.hash, $exception.fingerprint, [StringComparison]::Ordinal) })
+            if ($matchingFingerprints.Count -ne 1 -or -not $exceptionHashes.Add($exception.fingerprint)) { throw 'registry exceptions and baseline fingerprints must be one-to-one.' }
+            $match = $matchingFingerprints[0]
             if (-not [string]::Equals($match.skillId, $exception.skillId, [StringComparison]::Ordinal) -or
                 -not [string]::Equals($match.value.rule_id, $exception.ruleId, [StringComparison]::Ordinal) -or
                 -not [string]::Equals($match.value.file, $exception.file, [StringComparison]::Ordinal)) { throw 'registry exception skillId, ruleId or file differs from its baseline fingerprint.' }
         }
         if ($exceptionHashes.Count -ne $fingerprints.Count) { throw 'registry exceptions and baseline fingerprints must be one-to-one.' }
         foreach ($finding in $suppressed) {
-            $matches = @($fingerprints | Where-Object {
+            $matchingFingerprints = @($fingerprints | Where-Object {
                 [string]::Equals($_.skillId, $finding.skillId, [StringComparison]::Ordinal) -and
                 [string]::Equals($_.value.reason, $finding.suppressionReason, [StringComparison]::Ordinal) -and
                 [string]::Equals($_.value.rule_id, $finding.ruleId, [StringComparison]::Ordinal) -and
                 [string]::Equals($_.value.file, $finding.file, [StringComparison]::Ordinal)
             })
-            if ($matches.Count -ne 1) { throw 'suppressed a finding that is not in the approved baseline.' }
+            if ($matchingFingerprints.Count -ne 1) { throw 'suppressed a finding that is not in the approved baseline.' }
         }
     }
     catch { throw "BLOCKED|$Context $($_.Exception.Message)" }
@@ -7320,7 +7320,7 @@ function Invoke-StandardValidationCommandAndRecord {
         -Path $rawOutputPath `
         -Value $rawOutput `
         -Context "$StageId/$ToolId event output")
-    $event = [pscustomobject][ordered]@{
+    $eventRecord = [pscustomobject][ordered]@{
         eventId = $eventId
         stageId = $StageId
         toolId = $ToolId
@@ -7334,7 +7334,7 @@ function Invoke-StandardValidationCommandAndRecord {
         cleanedUp = [bool]$processResult.cleanedUp
         processOwnership = Get-StandardValidationProperty -Object $processResult -Name 'processOwnership'
     }
-    $script:StandardValidationLastEvent = $event
+    $script:StandardValidationLastEvent = $eventRecord
     if (-not [bool]$processResult.cleanedUp) { throw 'FAILED|Validation child process cleanup failed.' }
     if ($processResult.PSObject.Properties.Name -contains 'outputQuotaExceeded' -and [bool]$processResult.outputQuotaExceeded) {
         throw "FAILED|$StageId/$ToolId output capture quota exceeded; the owned validator process was terminated."
@@ -7357,9 +7357,9 @@ function Invoke-StandardValidationCommandAndRecord {
         -ProbeContext $probeContext `
         -HostPlatform $HostPlatform
     if ([string](Get-StandardValidationProperty -Object $envelope -Name 'status') -ceq 'platform-unavailable') {
-        $event.status = 'platform-unavailable'
+        $eventRecord.status = 'platform-unavailable'
     }
-    return [pscustomobject][ordered]@{ event = $event; envelope = $envelope; probeContext = $probeContext }
+    return [pscustomobject][ordered]@{ event = $eventRecord; envelope = $envelope; probeContext = $probeContext }
 
     }
     catch {
@@ -8726,14 +8726,14 @@ function New-StandardCoreTrustedFileBinding {
         }
     }
 
-    $matches = @($FrozenFiles | Where-Object {
+    $fileBindings = @($FrozenFiles | Where-Object {
         if ($null -eq $_ -or $_.path -isnot [string] -or $_.sha256 -isnot [string] -or
             -not [IO.Path]::IsPathRooted([string]$_.path)) { return $false }
         $frozenPath = Get-StandardValidationFullPath -Path ([string]$_.path) -Context "$Context frozen file"
         [string]::Equals($frozenPath, $canonicalPath, $comparison)
     })
-    if ($matches.Count -ne 1) { throw "INVALID|$Context trusted -File must have one exact sourceValidation.frozenFiles path binding." }
-    $expectedSha256 = [string]$matches[0].sha256
+    if ($fileBindings.Count -ne 1) { throw "INVALID|$Context trusted -File must have one exact sourceValidation.frozenFiles path binding." }
+    $expectedSha256 = [string]$fileBindings[0].sha256
     Assert-StandardValidationSha256 -Value $expectedSha256 -Context "$Context trusted -File frozen hash"
     if ((Get-StandardValidationFileSha256 -Path $canonicalPath -Context "$Context trusted -File") -cne $expectedSha256) {
         throw "BLOCKED|$Context trusted -File hash differs from sourceValidation.frozenFiles."
@@ -8913,8 +8913,8 @@ function Assert-StandardCoreSourceToolReceipts {
             foreach ($name in $expectedNames) {
                 $binding = $RetainedReceiptMap.bindings[$name]
                 Assert-StandardValidationExactPropertySet -Object $binding -Expected @('path','sha256') -Context 'retained source tool receipt'
-                $matches = @($receipts | Where-Object { [string]$_.path -ceq [string]$binding.path -and [string]$_.sha256 -ceq [string]$binding.sha256 })
-                if ($matches.Count -ne 1 -or -not $seenPaths.Add([string]$binding.path)) { throw 'INVALID|Current source receipt bindings differ from the setup snapshot.' }
+                $matchingReceipts = @($receipts | Where-Object { [string]$_.path -ceq [string]$binding.path -and [string]$_.sha256 -ceq [string]$binding.sha256 })
+                if ($matchingReceipts.Count -ne 1 -or -not $seenPaths.Add([string]$binding.path)) { throw 'INVALID|Current source receipt bindings differ from the setup snapshot.' }
                 $frozenMatches = @($FrozenFiles | Where-Object { [string]$_.path -ceq [string]$binding.path -and [string]$_.sha256 -ceq [string]$binding.sha256 })
                 if ($frozenMatches.Count -ne 1) { throw 'INVALID|Retained source receipt binding is not frozen.' }
                 Assert-StandardValidationCanonicalRootPath -Path ([string]$binding.path) -Context 'retained source tool receipt' | Out-Null
@@ -9014,8 +9014,8 @@ function Assert-StandardCoreSourceToolReceipts {
     $receiptMap = [pscustomobject]@{ schemaVersion = 1; runId = $RunId; receipts = @{}; bindings = @{}; groups = $null }
     foreach ($binding in $receipts) {
         Assert-StandardValidationExactPropertySet -Object $binding -Expected @('path','sha256') -Context 'source tool receipt'
-        $matches = @($FrozenFiles | Where-Object { [string]$_.path -ceq [string]$binding.path -and [string]$_.sha256 -ceq [string]$binding.sha256 })
-        if ($matches.Count -ne 1) { throw 'INVALID|Source tool receipt is not frozen.' }
+        $matchingReceipts = @($FrozenFiles | Where-Object { [string]$_.path -ceq [string]$binding.path -and [string]$_.sha256 -ceq [string]$binding.sha256 })
+        if ($matchingReceipts.Count -ne 1) { throw 'INVALID|Source tool receipt is not frozen.' }
         $receiptSnapshot = Get-StandardValidationJsonSnapshot -Path ([string]$binding.path) -Context 'source resolver receipt'
         if ([string]$receiptSnapshot.sha256 -cne [string]$binding.sha256) { throw 'BLOCKED|Source resolver receipt snapshot differs from its frozen binding.' }
         $receipt = $receiptSnapshot.value
@@ -9301,41 +9301,41 @@ function Assert-StandardCoreSourceCheckReport {
     if (@($source.events).Count -ne $expected.Count) { throw 'FAILED|Source process inventory is incomplete.' }
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     for ($index=0; $index -lt $expected.Count; $index++) {
-        $event = @($source.events)[$index]
-        $eventStatus = [string](Get-StandardValidationProperty -Object $event -Name 'status')
-        $slot=switch ([string]$event.toolId) { 'package-adapter' {'packageAdapter'}; 'skill-validator' {'skillValidator'}; 'skill-tools' {'skillTools'}; 'static-analyzer' {'staticAnalyzer'}; default {throw 'FAILED|Source tool role is unknown.'} }
+        $eventRecord = @($source.events)[$index]
+        $eventStatus = [string](Get-StandardValidationProperty -Object $eventRecord -Name 'status')
+        $slot=switch ([string]$eventRecord.toolId) { 'package-adapter' {'packageAdapter'}; 'skill-validator' {'skillValidator'}; 'skill-tools' {'skillTools'}; 'static-analyzer' {'staticAnalyzer'}; default {throw 'FAILED|Source tool role is unknown.'} }
         $command=Assert-StandardValidationCommandSpec -Spec $adapter.sourceValidation.$slot -Context "source report $slot" -CandidateRoot $Report.artifacts.snapshotRoot -ArtifactsRoot $ArtifactsRoot -TrustedToolRoot (Split-Path -Parent $adapter.sourceValidation.$slot.command) -TrustAnchorRoot (Split-Path -Parent $adapter.sourceValidation.$slot.command) -ExpectedToolName $slot -DevelopmentHarness $true
-        if (-not (Test-StandardValidationSourceEventOutputBinding -Event $event -Report $Report) -or
-            [string]$event.commandSha256 -cne [string]$command.commandSha256 -or
-            @($source.frozenFiles | Where-Object { [string]$_.path -ceq [string]$command.command -and [string]$_.sha256 -ceq [string]$event.commandSha256 }).Count -ne 1) { throw 'FAILED|Source raw event or dispatched command identity does not bind.' }
-        $expectedEventStatus = if ([string]$event.toolId -ceq 'static-analyzer' -and $scannerPlatformUnavailable) { 'platform-unavailable' } else { 'passed' }
-        if ("$($event.stageId)|$($event.toolId)|$($event.skillId)" -cne $expected[$index] -or -not $seen.Add([string]$event.eventId) -or
-            [string]$event.candidateId -cne [string]$source.candidateId -or $eventStatus -cne $expectedEventStatus -or ($expectedEventStatus -cne 'platform-unavailable' -and $event.exitCode -ne 0) -or
-            $event.cleanedUp -isnot [bool] -or -not $event.cleanedUp -or -not (Test-StandardValidationPathWithin -Path $event.outputPath -Root $Report.artifacts.runRoot)) { throw 'FAILED|Source process event has a wrong identity, order, result, or cleanup.' }
-        $rawSnapshot = Get-StandardValidationJsonSnapshot -Path $event.outputPath -Context 'source raw event'
+        if (-not (Test-StandardValidationSourceEventOutputBinding -SourceEvent $eventRecord -Report $Report) -or
+            [string]$eventRecord.commandSha256 -cne [string]$command.commandSha256 -or
+            @($source.frozenFiles | Where-Object { [string]$_.path -ceq [string]$command.command -and [string]$_.sha256 -ceq [string]$eventRecord.commandSha256 }).Count -ne 1) { throw 'FAILED|Source raw event or dispatched command identity does not bind.' }
+        $expectedEventStatus = if ([string]$eventRecord.toolId -ceq 'static-analyzer' -and $scannerPlatformUnavailable) { 'platform-unavailable' } else { 'passed' }
+        if ("$($eventRecord.stageId)|$($eventRecord.toolId)|$($eventRecord.skillId)" -cne $expected[$index] -or -not $seen.Add([string]$eventRecord.eventId) -or
+            [string]$eventRecord.candidateId -cne [string]$source.candidateId -or $eventStatus -cne $expectedEventStatus -or ($expectedEventStatus -cne 'platform-unavailable' -and $eventRecord.exitCode -ne 0) -or
+            $eventRecord.cleanedUp -isnot [bool] -or -not $eventRecord.cleanedUp -or -not (Test-StandardValidationPathWithin -Path $eventRecord.outputPath -Root $Report.artifacts.runRoot)) { throw 'FAILED|Source process event has a wrong identity, order, result, or cleanup.' }
+        $rawSnapshot = Get-StandardValidationJsonSnapshot -Path $eventRecord.outputPath -Context 'source raw event'
         $raw = $rawSnapshot.value
-        foreach ($field in @('eventId','stageId','toolId','skillId','candidateId')) { if ([string]$raw.$field -cne [string]$event.$field) { throw 'FAILED|Source raw event binding changed.' } }
+        foreach ($field in @('eventId','stageId','toolId','skillId','candidateId')) { if ([string]$raw.$field -cne [string]$eventRecord.$field) { throw 'FAILED|Source raw event binding changed.' } }
         if (($expectedEventStatus -cne 'platform-unavailable' -and ($raw.process.exitCode -ne 0 -or [string]$raw.process.status -cne 'passed')) -or $raw.process.cleanedUp -isnot [bool] -or -not $raw.process.cleanedUp -or
-            (Get-StandardValidationOutputHash -Stdout ([string]$raw.stdout) -Stderr ([string]$raw.stderr)) -cne [string]$event.outputSha256) { throw 'FAILED|Source raw output or process result changed.' }
+            (Get-StandardValidationOutputHash -Stdout ([string]$raw.stdout) -Stderr ([string]$raw.stderr)) -cne [string]$eventRecord.outputSha256) { throw 'FAILED|Source raw output or process result changed.' }
         $arguments = @{Stdout=[string]$raw.stdout;ProcessResult=$raw.process;CandidateId=[string]$source.candidateId;Context='source report raw envelope';ExpectedActiveSkills=@($source.activeSkills)}
-        if (-not [string]::IsNullOrWhiteSpace([string]$event.skillId)) {
-            $arguments.SkillId=[string]$event.skillId
+        if (-not [string]::IsNullOrWhiteSpace([string]$eventRecord.skillId)) {
+            $arguments.SkillId=[string]$eventRecord.skillId
             Assert-StandardValidationSafeRelativePath -Value ([string]$source.skillsRoot) -Context 'source report skillsRoot'
-            $root = Join-Path $Report.artifacts.snapshotRoot ($source.skillsRoot + '/' + $event.skillId)
+            $root = Join-Path $Report.artifacts.snapshotRoot ($source.skillsRoot + '/' + $eventRecord.skillId)
             $inventory = Get-StandardValidationInventory -Root $root -Context 'source report skill inventory'
             $arguments.SkillInventorySha256=Get-StandardValidationInventorySha256 -Inventory $inventory
         }
-        if ([string]$event.toolId -ceq 'static-analyzer') {
+        if ([string]$eventRecord.toolId -ceq 'static-analyzer') {
             $arguments.AllowPlatformUnavailable = $true
             $arguments.PlatformUnavailablePolicy = $ValidationSecurityPolicy
             $arguments.HostPlatform = Get-StandardValidationHostPlatform
         }
-        if ([string]$event.toolId -ceq 'static-analyzer') {
+        if ([string]$eventRecord.toolId -ceq 'static-analyzer') {
             try { $rawEnvelope = ([string](Get-StandardValidationProperty -Object $raw -Name 'stdout')) | ConvertFrom-Json }
             catch { throw 'FAILED|SkillSpector raw envelope is not valid JSON.' }
             Assert-StandardValidationSkillSpectorRawEnvelopeBinding -Envelope $rawEnvelope -ExpectedStatus $expectedEventStatus -Evidence (Get-StandardValidationProperty -Object $source -Name 'platformUnavailableEvidence') -Policy $ValidationSecurityPolicy -HostPlatform (Get-StandardValidationHostPlatform)
             if ($expectedEventStatus -ceq 'platform-unavailable') {
-                $arguments.ProbeContext = New-StandardValidationNativeProbeContext -CommandSpec $command -Receipt $finalReceiptMap.receipts['skillspector'] -ReceiptBinding $finalReceiptMap.bindings['skillspector'] -RunId $Report.runId -CandidateId $source.candidateId -EventId $event.eventId -RunRoot $Report.artifacts.runRoot
+                $arguments.ProbeContext = New-StandardValidationNativeProbeContext -CommandSpec $command -Receipt $finalReceiptMap.receipts['skillspector'] -ReceiptBinding $finalReceiptMap.bindings['skillspector'] -RunId $Report.runId -CandidateId $source.candidateId -EventId $eventRecord.eventId -RunRoot $Report.artifacts.runRoot
             }
         }
         $envelope = Assert-StandardValidationToolEnvelope @arguments
@@ -9351,14 +9351,14 @@ function Assert-StandardCoreSourceCheckReport {
                 if ([string]$skill.sourcePath -cne ($source.skillsRoot+'/'+$skill.id)) { throw 'FAILED|Raw package test ownership has a mismatched source path.' }
             }
         }
-        $nativeSkills=if ([string]::IsNullOrWhiteSpace([string]$event.skillId)) {@($source.activeSkills)} else {@([string]$event.skillId)}
+        $nativeSkills=if ([string]::IsNullOrWhiteSpace([string]$eventRecord.skillId)) {@($source.activeSkills)} else {@([string]$eventRecord.skillId)}
         if ($eventStatus -cne 'platform-unavailable') {
-            Assert-StandardCoreNativeReports -Envelope $envelope -ToolId $event.toolId -Skills $nativeSkills -Receipts @($source.toolReceipts) -RunRoot $Report.artifacts.runRoot -ReceiptMap $finalReceiptMap
-            if ([string]$event.toolId -ceq 'static-analyzer') {
+            Assert-StandardCoreNativeReports -Envelope $envelope -ToolId $eventRecord.toolId -Skills $nativeSkills -Receipts @($source.toolReceipts) -RunRoot $Report.artifacts.runRoot -ReceiptMap $finalReceiptMap
+            if ([string]$eventRecord.toolId -ceq 'static-analyzer') {
                 [void](Assert-StandardValidationStaticExceptions -Envelope $envelope -SnapshotRoot $Report.artifacts.snapshotRoot -ActiveSkills @($source.activeSkills) -ScannerVersion ([string]$finalReceiptMap.receipts['skillspector'].resolvedVersion) -Context 'source report findings')
             }
             if ([bool](Assert-StandardValidationFindings -Envelope $envelope -Context 'source report findings') -or
-                ($event.toolId -ceq 'static-analyzer' -and [string]$envelope.analyzerCompleteness -cne 'complete')) { throw 'FAILED|Source report findings or Static coverage did not pass.' }
+                ($eventRecord.toolId -ceq 'static-analyzer' -and [string]$envelope.analyzerCompleteness -cne 'complete')) { throw 'FAILED|Source report findings or Static coverage did not pass.' }
         }
     }
     if (@($Report.checks).Count -ne 2 -or $Report.checks[0].kind -cne 'general' -or $Report.checks[1].kind -cne 'pester') { throw 'FAILED|Source report requires the complete repository checks.' }

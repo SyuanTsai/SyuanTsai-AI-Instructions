@@ -484,13 +484,13 @@ function Get-AiInstructionsCandidatePackage {
 function Resolve-AiInstructionsCandidatePowerShellPath {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)][string] $PSHome,
-        [Parameter(Mandatory = $true)][bool] $IsWindows
+        [Alias('PSHome')][Parameter(Mandatory = $true)][string] $PowerShellHome,
+        [Alias('IsWindows')][Parameter(Mandatory = $true)][bool] $UseWindowsExecutable
     )
 
-    if ([string]::IsNullOrWhiteSpace($PSHome)) { throw 'Candidate installer PSHOME cannot be empty.' }
-    $resolvedPSHome = [IO.Path]::GetFullPath($PSHome)
-    $executableName = if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' }
+    if ([string]::IsNullOrWhiteSpace($PowerShellHome)) { throw 'Candidate installer PSHOME cannot be empty.' }
+    $resolvedPSHome = [IO.Path]::GetFullPath($PowerShellHome)
+    $executableName = if ($UseWindowsExecutable) { 'pwsh.exe' } else { 'pwsh' }
     $powerShellPath = [IO.Path]::GetFullPath((Join-Path $resolvedPSHome $executableName))
     $rootWithSeparator = $resolvedPSHome.TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)) + [IO.Path]::DirectorySeparatorChar
     if (-not $powerShellPath.StartsWith($rootWithSeparator, [StringComparison]::OrdinalIgnoreCase)) {
@@ -512,7 +512,7 @@ function Install-AiInstructionsCandidatePackage {
 
     Assert-AiInstructionsUpdaterRuntimeBaseline
     $installerPath = Join-Path (Join-Path ([string]$Request.Package.SourceRoot) 'scripts') 'install-ai-instructions-bootstrap.ps1'
-    $powerShellPath = Resolve-AiInstructionsCandidatePowerShellPath -PSHome $PSHOME -IsWindows ([bool]$IsWindows)
+    $powerShellPath = Resolve-AiInstructionsCandidatePowerShellPath -PowerShellHome $PSHOME -UseWindowsExecutable ([bool]$IsWindows)
     $arguments = @(
         '-NoProfile','-NonInteractive','-File',$installerPath,
         '-RepositoryRoot',([string]$Request.Package.SourceRoot),

@@ -175,13 +175,13 @@ function Assert-RepoAndUserRootsDistinct {
 
     $repositoryCanonical = Get-CanonicalRepositoryRoot $Repository
     $userCanonical = Get-CanonicalRepositoryRoot $UserHome
-    $isWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
-    $pathComparison = if ($isWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $runningOnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+    $pathComparison = if ($runningOnWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
     if ($repositoryCanonical.Equals($userCanonical,$pathComparison)) {
         throw 'Repository and USER roots must be physically distinct; canonical root alias detected.'
     }
 
-    if (-not $isWindows) {
+    if (-not $runningOnWindows) {
         $repositoryIdentity = Get-UnixPhysicalRootIdentity -CanonicalPath $repositoryCanonical -RootName 'Repository'
         if ($null -eq $repositoryIdentity) { throw 'Repository physical root is missing; migration fails closed.' }
         $userIdentity = Get-UnixPhysicalRootIdentity -CanonicalPath $userCanonical -RootName 'USER'

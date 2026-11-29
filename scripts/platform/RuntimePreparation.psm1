@@ -252,9 +252,9 @@ function Get-PlatformPreparationProperty {
     param([Parameter(Mandatory = $true)] $Value, [Parameter(Mandatory = $true)][string] $Name)
     if ($null -eq $Value) { return $null }
     if ($Value -is [Collections.IDictionary]) {
-        $matches = @($Value.Keys | Where-Object { [StringComparer]::OrdinalIgnoreCase.Equals([string]$_,$Name) })
-        if ($matches.Count -gt 1) { throw [IO.InvalidDataException]::new("Property '$Name' is ambiguous by case.") }
-        if ($matches.Count -eq 1) { return $Value[$matches[0]] }
+        $matchingKeys = @($Value.Keys | Where-Object { [StringComparer]::OrdinalIgnoreCase.Equals([string]$_,$Name) })
+        if ($matchingKeys.Count -gt 1) { throw [IO.InvalidDataException]::new("Property '$Name' is ambiguous by case.") }
+        if ($matchingKeys.Count -eq 1) { return $Value[$matchingKeys[0]] }
         return $null
     }
     $properties = @($Value.PSObject.Properties | Where-Object { [StringComparer]::OrdinalIgnoreCase.Equals([string]$_.Name,$Name) })
@@ -461,9 +461,9 @@ function Get-PlatformPowerShellAsset {
         if ($null -eq $keyedAsset) { $keyedAsset = Get-PlatformPreparationProperty $assetsValue "$Platform-$Architecture" }
         if ($null -ne $keyedAsset) { $assets = @($keyedAsset) }
     }
-    $matches = @($assets | Where-Object { [string](Get-PlatformPreparationProperty $_ 'name') -ceq $expectedName })
-    if ($matches.Count -ne 1) { throw (New-PlatformPreparationFailure 'powershell-runtime' $Platform "Policy must bind exactly one official asset '$expectedName'.") }
-    $policyHash = [string](Get-PlatformPreparationProperty $matches[0] 'sha256')
+    $matchingAssets = @($assets | Where-Object { [string](Get-PlatformPreparationProperty $_ 'name') -ceq $expectedName })
+    if ($matchingAssets.Count -ne 1) { throw (New-PlatformPreparationFailure 'powershell-runtime' $Platform "Policy must bind exactly one official asset '$expectedName'.") }
+    $policyHash = [string](Get-PlatformPreparationProperty $matchingAssets[0] 'sha256')
     $metadataHash = $null
     if ($null -ne $ReleaseMetadata) {
         $metadataAssets = @(Get-PlatformPreparationProperty $ReleaseMetadata 'assets')
@@ -739,9 +739,9 @@ function Import-VerifiedPesterResolverModule {
         'Get-ApprovedPesterPayloadSha256','Assert-ApprovedPesterManifest'
     )
     $definitions = foreach ($name in $required) {
-        $matches = @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name })
-        if ($matches.Count -ne 1) { throw (New-PlatformPreparationFailure 'pester-module' $Platform "The verified resolver must define '$name' exactly once.") }
-        $matches[0].Extent.Text
+        $functionDefinitions = @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name })
+        if ($functionDefinitions.Count -ne 1) { throw (New-PlatformPreparationFailure 'pester-module' $Platform "The verified resolver must define '$name' exactly once.") }
+        $functionDefinitions[0].Extent.Text
     }
     $body = "Set-StrictMode -Version Latest`n" + ($definitions -join "`n") + "`nExport-ModuleMember -Function Get-DirectoryClosureIdentity,Get-ApprovedPesterPayloadSha256,Assert-ApprovedPesterManifest"
     $module = New-Module -Name ('PlatformPesterResolver-' + [guid]::NewGuid().ToString('N')) -ScriptBlock ([scriptblock]::Create($body))

@@ -45,14 +45,14 @@ function Set-SafeZipEntryNameByte {
     $markerByteIndex = [System.Text.Encoding]::UTF8.GetByteCount($EntryName.Substring(0, $markerIndex))
     $replacementCount = 0
     for ($offset = 0; $offset -le ($bytes.Length - $needle.Length); $offset++) {
-        $matches = $true
+        $nameMatches = $true
         for ($index = 0; $index -lt $needle.Length; $index++) {
             if ($bytes[$offset + $index] -ne $needle[$index]) {
-                $matches = $false
+                $nameMatches = $false
                 break
             }
         }
-        if ($matches) {
+        if ($nameMatches) {
             $bytes[$offset + $markerByteIndex] = $Replacement
             $replacementCount++
             $offset += $needle.Length - 1

@@ -552,8 +552,8 @@ jobs:
                   Join-Path $artifactDirectory $declaredPath
                 }
                 if (-not (Test-Path -LiteralPath $downloadedPath -PathType Leaf)) {
-                  $matches = @(Get-ChildItem -LiteralPath $artifactDirectory -Recurse -File -Filter ([IO.Path]::GetFileName($declaredPath)))
-                  if ($matches.Count -eq 1) { $downloadedPath = $matches[0].FullName }
+                  $matchingFiles = @(Get-ChildItem -LiteralPath $artifactDirectory -Recurse -File -Filter ([IO.Path]::GetFileName($declaredPath)))
+                  if ($matchingFiles.Count -eq 1) { $downloadedPath = $matchingFiles[0].FullName }
                 }
                 if (-not (Test-Path -LiteralPath $downloadedPath -PathType Leaf)) {
                   $failures.Add("$platform evidence '$evidenceName' is missing.")

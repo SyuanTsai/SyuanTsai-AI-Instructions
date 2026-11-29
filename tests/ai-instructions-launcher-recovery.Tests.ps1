@@ -21,8 +21,8 @@ function New-LauncherRecoverySourceArchive {
             foreach($file in @($files|Sort-Object FullName)){
                 $relative=$file.FullName.Substring($SourceRoot.Length).TrimStart([char[]]@('\','/')).Replace('\','/')
                 $entry=$archive.CreateEntry("candidate-root/$relative")
-                $input=[IO.File]::OpenRead($file.FullName);$output=$entry.Open()
-                try{$input.CopyTo($output)}finally{$output.Dispose();$input.Dispose()}
+                $sourceStream=[IO.File]::OpenRead($file.FullName);$output=$entry.Open()
+                try{$sourceStream.CopyTo($output)}finally{$output.Dispose();$sourceStream.Dispose()}
             }
         }finally{$archive.Dispose()}
     }finally{$stream.Dispose()}

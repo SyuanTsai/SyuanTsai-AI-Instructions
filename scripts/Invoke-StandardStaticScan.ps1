@@ -285,7 +285,7 @@ try {
             $reportStream=[IO.File]::Open($reportFull,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
             try{$reportStream.Write($nativeBytes,0,$nativeBytes.Length);$reportStream.Flush()}finally{$reportStream.Dispose()}
             $result=Get-Content -LiteralPath $reportFull -Raw | ConvertFrom-Json
-            $profile=[ordered]@{
+            $analysisProfile=[ordered]@{
                 schemaVersion=1;profile='none';parserCorrection='none';approvedSourceId=$receiptApprovedSourceId
                 signed=$false;authorizationGranted=$false;sourceRevision=$SourceRevision;candidateIdentity=$CandidateIdentity
                 officialScannerVersion=[string]$approvedEntry.version;officialScannerReleaseCommit=[string]$approvedEntry.releaseCommit
@@ -295,7 +295,7 @@ try {
                 actualCompleteness=$result.analysis_completeness;applicabilityStatus='not-verified';executionProvenanceStatus='not-verified'
                 authorizedOperations=@();releaseEligible=$false
             }
-            $profileBytes=[Text.UTF8Encoding]::new($false).GetBytes(($profile | ConvertTo-Json -Depth 12)+"`n")
+            $profileBytes=[Text.UTF8Encoding]::new($false).GetBytes(($analysisProfile | ConvertTo-Json -Depth 12)+"`n")
             $profileStream=[IO.File]::Open($profileRecord,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
             try{$profileStream.Write($profileBytes,0,$profileBytes.Length);$profileStream.Flush()}finally{$profileStream.Dispose()}
         }

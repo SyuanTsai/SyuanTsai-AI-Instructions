@@ -4402,9 +4402,9 @@ exec __REAL_GIT__ "$@"
         if([string]::IsNullOrWhiteSpace([string]$EvidencePath)){$EvidencePath=$Path}
         $receipt=[pscustomobject]@{os=$Os;runtime=[pscustomobject]@{powerShellExecutablePath=$Path};capabilities=@([pscustomobject]@{name='powershell-runtime';status=$Status;evidence=@("Physical pwsh identity and version probe passed: $EvidencePath")})}
         [byte[]]$bytes=[Text.UTF8Encoding]::new($false).GetBytes($Template)
-        $error=Get-RuntimeContractError {Get-AiInstructionsBootstrapSectionBytes -TemplateBytes $bytes -CapabilityReceipt $receipt|Out-Null}
-        $error|Should Match 'bootstrap|placeholder|absolute|capability|verify'
-        $error|Should Match "ai-instructions-refusal-code=$Code"
+        $refusalError=Get-RuntimeContractError {Get-AiInstructionsBootstrapSectionBytes -TemplateBytes $bytes -CapabilityReceipt $receipt|Out-Null}
+        $refusalError|Should Match 'bootstrap|placeholder|absolute|capability|verify'
+        $refusalError|Should Match "ai-instructions-refusal-code=$Code"
     }
 
     # Scenario: The verified Unix pwsh receipt changes to a different canonical physical path.

@@ -117,11 +117,11 @@ Describe 'Human-approved exact static exceptions' {
         $report.sourceValidation.contentSha256=$contentHash
         $candidateId=Get-StandardValidationTextSha256 -Value "$($report.candidate.sourceRevision)`n$contentHash`n$($report.adapter.sha256)`n$($report.runId)"
         $report.sourceValidation.candidateId=$candidateId
-        foreach ($event in $report.sourceValidation.events) {
-            $event.candidateId=$candidateId
-            $raw=Get-Content -Raw -Encoding UTF8 $event.outputPath | ConvertFrom-Json
+        foreach ($eventRecord in $report.sourceValidation.events) {
+            $eventRecord.candidateId=$candidateId
+            $raw=Get-Content -Raw -Encoding UTF8 $eventRecord.outputPath | ConvertFrom-Json
             $raw.candidateId=$candidateId
-            Write-SourceGateFixtureJson $event.outputPath $raw
+            Write-SourceGateFixtureJson $eventRecord.outputPath $raw
         }
         for ($index=0; $index -lt $report.sourceValidation.events.Count; $index++) {
             Set-SourceGateEnvelope $report $index { param($value) $value.candidateIdentity=$candidateId }

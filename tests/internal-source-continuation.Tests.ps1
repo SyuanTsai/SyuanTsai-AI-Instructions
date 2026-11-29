@@ -247,16 +247,16 @@ Describe 'Internal source continuation policy' {
             param($Fixture)
             # Synthetic fixture helper: synchronize actual native-report bytes only;
             # never update expected authority or imply execution provenance.
-            $event = $Fixture.Report.stages[3].events[0]
-            $raw = Get-Content -LiteralPath $event.outputPath -Raw | ConvertFrom-Json
+            $eventRecord = $Fixture.Report.stages[3].events[0]
+            $raw = Get-Content -LiteralPath $eventRecord.outputPath -Raw | ConvertFrom-Json
             $envelope = $raw.process.stdout | ConvertFrom-Json
             foreach ($native in $envelope.nativeReports) {
                 $native.sha256 = Get-StandardValidationFileSha256 -Path $native.path -Context 'synthetic scanner binding'
             }
             $raw.stdout = $envelope | ConvertTo-Json -Depth 20 -Compress
             $raw.process.stdout = $raw.stdout
-            Write-ContinuationJson $event.outputPath $raw
-            $event.outputSha256 = Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr $raw.stderr
+            Write-ContinuationJson $eventRecord.outputPath $raw
+            $eventRecord.outputSha256 = Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr $raw.stderr
         }
 
         function Invoke-ContinuationFixture {
@@ -690,8 +690,8 @@ Describe 'Internal source continuation policy' {
                 }
                 Assert-Continuation ([bool](Assert-StandardValidationInternalContinuationRepositoryTestEvidence @parameters)) 'Consistent raw envelopes must pass the technical consistency check.'
                 $record = $fixture.RepositoryTests.events[0]
-                $event = $record.event
-                $raw = Get-Content $event.outputPath -Raw | ConvertFrom-Json
+                $eventRecord = $record.event
+                $raw = Get-Content $eventRecord.outputPath -Raw | ConvertFrom-Json
                 $envelope = $raw.process.stdout | ConvertFrom-Json
                 switch ($drift) {
                     'missing' { $envelope.PSObject.Properties.Remove($field) }
@@ -700,9 +700,9 @@ Describe 'Internal source continuation policy' {
                 }
                 $raw.stdout = $envelope | ConvertTo-Json -Depth 15 -Compress
                 $raw.process.stdout = $raw.stdout
-                Write-ContinuationJson $event.outputPath $raw
-                $event.outputSha256 = Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr $raw.stderr
-                $record.outputSha256 = $event.outputSha256
+                Write-ContinuationJson $eventRecord.outputPath $raw
+                $eventRecord.outputSha256 = Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr $raw.stderr
+                $record.outputSha256 = $eventRecord.outputSha256
                 $failure = $null
                 try { [void](Assert-StandardValidationInternalContinuationRepositoryTestEvidence @parameters) }
                 catch { $failure = $_.Exception.Message }
@@ -817,14 +817,14 @@ Describe 'Internal source continuation policy' {
             $fixture.Scanner.terminal_events = @($fixture.Scanner.planned_targets)
             if ($drift -ceq 'duplicate-terminal') { $fixture.Scanner.terminal_events += $fixture.Scanner.terminal_events[0] }
             Write-ContinuationJson $fixture.ScannerReportPath $fixture.Scanner
-            $event = $fixture.Report.stages[3].events[0]
-            $raw = Get-Content -Raw -LiteralPath $event.outputPath | ConvertFrom-Json
+            $eventRecord = $fixture.Report.stages[3].events[0]
+            $raw = Get-Content -Raw -LiteralPath $eventRecord.outputPath | ConvertFrom-Json
             $envelope = $raw.process.stdout | ConvertFrom-Json
             $envelope.nativeReports[0].sha256 = Get-StandardValidationFileSha256 -Path $fixture.ScannerReportPath -Context 'caller rewritten scanner'
             $raw.stdout = $envelope | ConvertTo-Json -Depth 20 -Compress
             $raw.process.stdout = $raw.stdout
-            Write-ContinuationJson $event.outputPath $raw
-            $event.outputSha256 = Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr $raw.stderr
+            Write-ContinuationJson $eventRecord.outputPath $raw
+            $eventRecord.outputSha256 = Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr $raw.stderr
 
             $decision = Invoke-ContinuationFixture -Fixture $fixture
 

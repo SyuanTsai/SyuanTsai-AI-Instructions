@@ -170,11 +170,11 @@ function Copy-GateTrustedFile([string]$Source,[string]$Destination) {
     [IO.File]::Copy($Source,$Destination,$false)
     if((Get-GateSha256 $Source)-cne(Get-GateSha256 $Destination)){Throw-GateResult FAILED 'Trusted runtime file copy changed bytes.'}
 }
-function Write-GateBoundaryEvent([string]$Event) {
+function Write-GateBoundaryEvent([string]$BoundaryName) {
     $path=[string]$env:CONSUMER_GATE_EVENT_LOG_PATH
     if([string]::IsNullOrWhiteSpace($path)){return}
     $full=[IO.Path]::GetFullPath($path)
-    [IO.File]::AppendAllText($full,"$Event`n",[Text.UTF8Encoding]::new($false))
+    [IO.File]::AppendAllText($full,"$BoundaryName`n",[Text.UTF8Encoding]::new($false))
 }
 function Get-GateReleaseAssetName([string]$Version,[string]$Platform) {
     $architecture=[Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant()
@@ -792,9 +792,9 @@ function Get-GateManifestEntry([string]$AuthorityRoot,[string]$RepositoryId) {
         @($manifest.repositories.repository | Select-Object -Unique).Count -ne 5) {
         Throw-GateResult INVALID 'Legacy migration manifest inventory is invalid.'
     }
-    $matches = @($manifest.repositories | Where-Object { [string]$_.id -ceq $RepositoryId })
-    if ($matches.Count -ne 1) { Throw-GateResult INVALID 'repositoryId has no unique legacy manifest entry.' }
-    $entry = $matches[0]
+    $repositoryEntries = @($manifest.repositories | Where-Object { [string]$_.id -ceq $RepositoryId })
+    if ($repositoryEntries.Count -ne 1) { Throw-GateResult INVALID 'repositoryId has no unique legacy manifest entry.' }
+    $entry = $repositoryEntries[0]
     $required = @('id','repository','status','inventoryCommit','inventoryTree','requiredRepositoryChecks','files')
     $allowed = @($required + @('additionalScope','prerequisites','literalReferenceExemptions'))
     $actual = @($entry.PSObject.Properties.Name)
@@ -1510,12 +1510,12 @@ function Get-GateTransitionExpectations([object[]]$Exceptions,[object[]]$Fingerp
     $used=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $expectations=[Collections.Generic.List[object]]::new()
     foreach($exception in $Exceptions){
-        $matches=@($Fingerprints|Where-Object{
+        $matchingFingerprints=@($Fingerprints|Where-Object{
             [string]$_.skillId-ceq[string]$exception.skillId-and[string]$_.ruleId-ceq[string]$exception.ruleId-and
             [string]$_.file-ceq[string]$exception.file-and[string]$_.hash-ceq[string]$exception.fingerprint})
-        if($matches.Count-ne1){Throw-GateResult BLOCKED `
+        if($matchingFingerprints.Count-ne1){Throw-GateResult BLOCKED `
             "SkillSpector scanner-transition exception '$($exception.exceptionId)' does not match exactly one candidate baseline fingerprint."}
-        $match=$matches[0]
+        $match=$matchingFingerprints[0]
         $identity=Join-GateJsonIdentity 'x' @([string]$match.skillId,[string]$match.ruleId,[string]$match.file,[string]$match.hash,[string]$match.reason)
         if(-not$used.Add($identity)){Throw-GateResult BLOCKED `
             "SkillSpector scanner-transition fingerprint '$($match.hash)' is paired more than once."}
@@ -1708,13 +1708,13 @@ function Assert-GateTransitionSuppressedFindings([object[]]$Expectations,$Suppre
     if($SuppressedFindings-isnot[array]-or$SuppressedFindings.Count-ne$Expectations.Count){Throw-GateResult BLOCKED `
         'SkillSpector scanner transition did not use every candidate baseline fingerprint exactly once in this run.'}
     foreach($expectation in $Expectations){
-        $matches=@($SuppressedFindings|Where-Object{
+        $matchingFindings=@($SuppressedFindings|Where-Object{
             [string]$_.skillId-ceq$expectation.skillId-and[string]$_.ruleId-ceq$expectation.ruleId-and
             [string]$_.file-ceq$expectation.file-and[string]$_.suppressionReason-ceq$expectation.reason-and
             (ConvertTo-GateCanonicalSeverity $_.severity 'SkillSpector scanner-transition suppressed finding')-ceq$expectation.severity})
-        if($matches.Count-ne1){Throw-GateResult BLOCKED `
+        if($matchingFindings.Count-ne1){Throw-GateResult BLOCKED `
             "SkillSpector scanner-transition fingerprint '$($expectation.hash)' was not used exactly once with its approved severity in this run."}
-        $line=$matches[0].line
+        $line=$matchingFindings[0].line
         if(($line-isnot[int]-and$line-isnot[long])-or[long]$line-ne[long]$expectation.startLine){Throw-GateResult BLOCKED `
             "SkillSpector scanner-transition exception '$($expectation.exceptionId)' suppressed finding line does not match startLine."
         }

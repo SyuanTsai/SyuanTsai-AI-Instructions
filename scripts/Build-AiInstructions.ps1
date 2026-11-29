@@ -302,17 +302,17 @@ foreach ($output in $outputs) {
     $targetPath = Resolve-RepositoryPath -Root $root -RelativePath ([string]$output.RelativePath)
     $expectedText = ([string]$output.Text).TrimEnd([char[]]@("`r", "`n")) + "`n"
     $expectedBytes = $script:Utf8NoBom.GetBytes($expectedText)
-    $matches = $false
+    $bytesMatch = $false
     if (Test-Path -LiteralPath $targetPath -PathType Leaf) {
         $actualBytes = [System.IO.File]::ReadAllBytes($targetPath)
-        $matches = $actualBytes.Length -eq $expectedBytes.Length
-        if ($matches) {
+        $bytesMatch = $actualBytes.Length -eq $expectedBytes.Length
+        if ($bytesMatch) {
             for ($index = 0; $index -lt $expectedBytes.Length; $index++) {
-                if ($actualBytes[$index] -ne $expectedBytes[$index]) { $matches = $false; break }
+                if ($actualBytes[$index] -ne $expectedBytes[$index]) { $bytesMatch = $false; break }
             }
         }
     }
-    if (-not $matches) {
+    if (-not $bytesMatch) {
         $drift.Add([string]$output.RelativePath)
         if (-not $Check) {
             $directory = Split-Path -Parent $targetPath

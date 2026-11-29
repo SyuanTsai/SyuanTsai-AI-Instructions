@@ -848,7 +848,7 @@ Describe 'source conformance projection' {
 
         function New-SourceProjectionRepositoryTestRecord {
             param(
-                [Parameter(Mandatory = $true)] $Event,
+                [Parameter(Mandatory = $true)] $SourceEvent,
                 [Parameter(Mandatory = $true)][string] $ToolId,
                 [Parameter(Mandatory = $true)][array] $Inventory,
                 [Parameter(Mandatory = $true)] $TestResult,
@@ -859,23 +859,23 @@ Describe 'source conformance projection' {
                 schemaVersion = 1
                 status = 'passed'
                 decision = 'PASS'
-                candidateIdentity = [string]$Event.candidateId
+                candidateIdentity = [string]$SourceEvent.candidateId
                 testInventory = @($Inventory)
                 testResult = $TestResult
                 domainAdapterResult = $domainResult
             }
             $stdout = $envelope | ConvertTo-Json -Depth 20 -Compress
-            $rawOutput = Get-Content -Raw -Encoding UTF8 -LiteralPath $Event.outputPath | ConvertFrom-Json
+            $rawOutput = Get-Content -Raw -Encoding UTF8 -LiteralPath $SourceEvent.outputPath | ConvertFrom-Json
             $rawOutput.process.stdout = $stdout
             $rawOutput.stdout = $stdout
-            [IO.File]::WriteAllText($Event.outputPath, ($rawOutput | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding($false)))
-            $Event.outputSha256 = Get-StandardValidationOutputHash -Stdout $stdout -Stderr ''
+            [IO.File]::WriteAllText($SourceEvent.outputPath, ($rawOutput | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding($false)))
+            $SourceEvent.outputSha256 = Get-StandardValidationOutputHash -Stdout $stdout -Stderr ''
             return [pscustomobject][ordered]@{
                 toolRole = if ($Kind -ceq 'pester') { 'pester' } else { 'domain' }
                 toolId = $ToolId
-                eventId = [string]$Event.eventId
-                candidateId = [string]$Event.candidateId
-                outputSha256 = [string]$Event.outputSha256
+                eventId = [string]$SourceEvent.eventId
+                candidateId = [string]$SourceEvent.candidateId
+                outputSha256 = [string]$SourceEvent.outputSha256
                 testInventory = @($Inventory)
                 testResult = $TestResult
                 domainAdapterResult = $domainResult
@@ -917,9 +917,9 @@ Describe 'source conformance projection' {
                 stages = $stages
             }
             $tests = @(
-                (New-SourceProjectionRepositoryTestRecord -Event $generalEvent -ToolId 'general.dispatch' -Inventory @('tests/general.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS' }) -Kind general)
-                (New-SourceProjectionRepositoryTestRecord -Event $pesterWindowsEvent -ToolId 'windows-pester' -Inventory @('tests/windows.alpha.Tests.ps1', 'tests/windows.beta.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS'; total = 3; passed = 2; skipped = 1 }))
-                (New-SourceProjectionRepositoryTestRecord -Event $pesterLinuxEvent -ToolId 'linux.pester' -Inventory @('tests/linux.alpha.Tests.ps1', 'tests/linux.beta.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS'; total = 4; passed = 3; skipped = 1 }))
+                (New-SourceProjectionRepositoryTestRecord -SourceEvent $generalEvent -ToolId 'general.dispatch' -Inventory @('tests/general.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS' }) -Kind general)
+                (New-SourceProjectionRepositoryTestRecord -SourceEvent $pesterWindowsEvent -ToolId 'windows-pester' -Inventory @('tests/windows.alpha.Tests.ps1', 'tests/windows.beta.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS'; total = 3; passed = 2; skipped = 1 }))
+                (New-SourceProjectionRepositoryTestRecord -SourceEvent $pesterLinuxEvent -ToolId 'linux.pester' -Inventory @('tests/linux.alpha.Tests.ps1', 'tests/linux.beta.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS'; total = 4; passed = 3; skipped = 1 }))
             )
             $dispatches = @(
                 [pscustomobject]@{ id = 'general.dispatch'; kind = 'general' },
@@ -1006,11 +1006,11 @@ Describe 'source conformance projection' {
         # Scenario: A general dispatch reports counts while an actual Pester dispatch reports none.
         # Purpose: A different dispatch must not conceal an unexecuted Pester suite.
         $case = New-SourceProjectionInput
-        $case.tests[0] = New-SourceProjectionRepositoryTestRecord -Event $case.report.stages[4].events[0] -ToolId 'general.dispatch' -Inventory @('tests/general.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS'; total = 1; passed = 1; skipped = 0 }) -Kind general
-        $case.tests[1] = New-SourceProjectionRepositoryTestRecord -Event $case.report.stages[4].events[1] -ToolId 'windows-pester' -Inventory @('tests/windows.alpha.Tests.ps1', 'tests/windows.beta.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS' })
+        $case.tests[0] = New-SourceProjectionRepositoryTestRecord -SourceEvent $case.report.stages[4].events[0] -ToolId 'general.dispatch' -Inventory @('tests/general.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS'; total = 1; passed = 1; skipped = 0 }) -Kind general
+        $case.tests[1] = New-SourceProjectionRepositoryTestRecord -SourceEvent $case.report.stages[4].events[1] -ToolId 'windows-pester' -Inventory @('tests/windows.alpha.Tests.ps1', 'tests/windows.beta.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS' })
         Assert-SourceProjectionFailure $case 'pester-execution-counts-invalid'
         $case = New-SourceProjectionInput
-        $case.tests[1] = New-SourceProjectionRepositoryTestRecord -Event $case.report.stages[4].events[1] -ToolId 'windows-pester' -Inventory @('tests/windows.alpha.Tests.ps1', 'tests/windows.beta.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS' })
+        $case.tests[1] = New-SourceProjectionRepositoryTestRecord -SourceEvent $case.report.stages[4].events[1] -ToolId 'windows-pester' -Inventory @('tests/windows.alpha.Tests.ps1', 'tests/windows.beta.Tests.ps1') -TestResult ([ordered]@{ status = 'passed'; decision = 'PASS' })
         Assert-SourceProjectionFailure $case 'pester-execution-counts-invalid'
         $case = New-SourceProjectionInput; $case.dispatches[1].kind = 'unknown'
         Assert-SourceProjectionFailure $case 'repository-test-dispatch-kind-invalid'
@@ -1141,15 +1141,15 @@ Describe 'source conformance projection' {
         Assert-SourceProjectionEqual $projection.scannerCoverageComplete $false 'The source projection must not claim complete scanner coverage.'
         if ($projection.failureReasons -notcontains 'source-stage-4-platform-unavailable-evidence-invalid') { throw 'Projection must reject an exception without runner observations.' }
         foreach ($mutation in @('passed', 'different-evidence')) {
-            $event = $sourceInput.report.stages[3].events[0]
-            $raw = Get-Content -Raw -Encoding UTF8 $event.outputPath | ConvertFrom-Json
+            $eventRecord = $sourceInput.report.stages[3].events[0]
+            $raw = Get-Content -Raw -Encoding UTF8 $eventRecord.outputPath | ConvertFrom-Json
             $rawEnvelope = $toolEnvelope | ConvertTo-Json -Depth 10 | ConvertFrom-Json
             if ($mutation -eq 'passed') { $rawEnvelope.status = 'passed'; $rawEnvelope.decision = 'PASS' }
             else { $rawEnvelope.platformUnavailableEvidence.rawResult = 'different raw evidence' }
             $raw.stdout = $rawEnvelope | ConvertTo-Json -Depth 10 -Compress
             $raw.process.stdout = $raw.stdout
-            $event.outputSha256 = Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr $raw.stderr
-            [IO.File]::WriteAllText($event.outputPath, ($raw | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding($false)))
+            $eventRecord.outputSha256 = Get-StandardValidationOutputHash -Stdout $raw.stdout -Stderr $raw.stderr
+            [IO.File]::WriteAllText($eventRecord.outputPath, ($raw | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding($false)))
             $mismatch = New-StandardValidationSourceConformanceResult -Report $sourceInput.report -ExpectedSourceRevision ('a' * 40) -RepositoryTestEvidence $sourceInput.tests -RepositoryTestDispatches $sourceInput.dispatches -Policy $policy -HostPlatform linux
             Assert-SourceProjectionEqual $mismatch.status 'failed' 'Raw/report mismatch must fail source projection.'
             if ($mismatch.failureReasons -notcontains 'skillspector-static-raw-envelope-mismatch') { throw 'Projection must identify the raw envelope mismatch.' }

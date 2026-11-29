@@ -57,14 +57,14 @@ if ($ExpectedRepositoryId -lt 1 -or $ExpectedWorkflowId -lt 1 -or
     $ExpectedAuthorityRevision -cnotmatch '^[0-9a-f]{40}$' -or $ExpectedTestIds.Count -eq 0) {
     throw 'BLOCKED|Protected issuer parameters are invalid.'
 }
-$event = Read-MaintenanceInjectedJson $EventPath 'Saved workflow event'
+$workflowEvent = Read-MaintenanceInjectedJson $EventPath 'Saved workflow event'
 $run = Read-MaintenanceInjectedJson $RunMetadataPath 'Saved run metadata'
 $pr = Read-MaintenanceInjectedJson $PullRequestMetadataPath 'Saved PR metadata'
 $listing = Read-MaintenanceInjectedJson $ArtifactsMetadataPath 'Saved artifact metadata'
 
-Assert-MaintenanceEqual (Get-MaintenanceRequiredProperty $event 'action' 'event') 'completed' 'event action'
-Assert-MaintenanceRepository (Get-MaintenanceRequiredProperty $event 'repository' 'event') 'event repository'
-$eventRun = Get-MaintenanceRequiredProperty $event 'workflow_run' 'event'
+Assert-MaintenanceEqual (Get-MaintenanceRequiredProperty $workflowEvent 'action' 'event') 'completed' 'event action'
+Assert-MaintenanceRepository (Get-MaintenanceRequiredProperty $workflowEvent 'repository' 'event') 'event repository'
+$eventRun = Get-MaintenanceRequiredProperty $workflowEvent 'workflow_run' 'event'
 Assert-MaintenanceEqual (Get-MaintenanceRequiredProperty $eventRun 'id' 'event run') (Get-MaintenanceRequiredProperty $run 'id' 'run') 'run id'
 Assert-MaintenanceEqual (Get-MaintenanceRequiredProperty $eventRun 'run_attempt' 'event run') (Get-MaintenanceRequiredProperty $run 'run_attempt' 'run') 'run attempt'
 Assert-MaintenanceEqual (Get-MaintenanceRequiredProperty $eventRun 'head_sha' 'event run') (Get-MaintenanceRequiredProperty $run 'head_sha' 'run') 'run head SHA'
@@ -97,9 +97,9 @@ foreach ($snapshot in @(
     [pscustomobject]@{ value = $run; context = 'run' }
 )) {
     $links = @(Get-MaintenanceRequiredProperty $snapshot.value 'pull_requests' $snapshot.context)
-    $matches = @($links | Where-Object { [string]$_.number -ceq [string]$prNumber })
-    if ($matches.Count -ne 1) { throw "BLOCKED|$($snapshot.context) is not uniquely linked to the PR." }
-    $frozenHead = Get-MaintenanceRequiredProperty $matches[0] 'head' "$($snapshot.context) PR linkage"
+    $matchingPullRequests = @($links | Where-Object { [string]$_.number -ceq [string]$prNumber })
+    if ($matchingPullRequests.Count -ne 1) { throw "BLOCKED|$($snapshot.context) is not uniquely linked to the PR." }
+    $frozenHead = Get-MaintenanceRequiredProperty $matchingPullRequests[0] 'head' "$($snapshot.context) PR linkage"
     Assert-MaintenanceEqual (Get-MaintenanceRequiredProperty $frozenHead 'sha' "$($snapshot.context) PR head") $candidateRevision "$($snapshot.context) frozen PR head SHA"
     $frozenRepository = Get-MaintenanceRequiredProperty $frozenHead 'repo' "$($snapshot.context) PR head"
     Assert-MaintenanceEqual (Get-MaintenanceRequiredProperty $frozenRepository 'id' "$($snapshot.context) PR head repository") (Get-MaintenanceRequiredProperty $headRepo 'id' 'PR head repository') "$($snapshot.context) frozen PR head repository id"

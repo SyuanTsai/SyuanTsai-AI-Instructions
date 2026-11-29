@@ -35,10 +35,10 @@ function New-InstallerSourceArchive {
                     $relativePath = if($file.FullName.StartsWith($sourceRootPath + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){$file.FullName.Substring($sourceRootPath.Length).TrimStart([char[]]@('\','/')).Replace('\','/')}else{'instructions/common/bootstrap-section.md'}
                     $entry = $archive.CreateEntry("candidate-root/$relativePath")
                     $entry.LastWriteTime=[DateTimeOffset]::new(2000,1,1,0,0,0,[TimeSpan]::Zero)
-                    $input = [System.IO.File]::OpenRead($file.FullName)
+                    $sourceStream = [System.IO.File]::OpenRead($file.FullName)
                     $output = $entry.Open()
-                    try { $input.CopyTo($output) }
-                    finally { $output.Dispose(); $input.Dispose() }
+                    try { $sourceStream.CopyTo($output) }
+                    finally { $output.Dispose(); $sourceStream.Dispose() }
                 }
             }
         }

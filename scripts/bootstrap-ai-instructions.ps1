@@ -2029,9 +2029,9 @@ function Get-ClaudeProjectOwnedWorktreeRoots {
                 elseif ($candidate.schemaVersion -in @(2,3)) { Assert-ManagedManifest -Manifest $candidate }
                 elseif ($candidate.schemaVersion -eq 1) { Assert-LegacyManagedManifestV1 -Manifest $candidate }
                 else { throw "unsupported schemaVersion '$($candidate.schemaVersion)'." }
-                $matches = @($candidate.files | Where-Object { [string]$_.targetPath -ceq 'CLAUDE.md' })
-                if ($matches.Count -gt 1) { throw 'duplicate CLAUDE.md ownership entries.' }
-                if ($matches.Count -eq 1) { $managedEntry = $matches[0] }
+                $managedEntries = @($candidate.files | Where-Object { [string]$_.targetPath -ceq 'CLAUDE.md' })
+                if ($managedEntries.Count -gt 1) { throw 'duplicate CLAUDE.md ownership entries.' }
+                if ($managedEntries.Count -eq 1) { $managedEntry = $managedEntries[0] }
             }
             catch {
                 if ($Strict) { throw "Invalid linked worktree manifest '$manifestPath': $($_.Exception.Message)" }
@@ -3042,9 +3042,9 @@ function Get-TargetMutationFileState {
         [Parameter(Mandatory = $true)][string] $RelativePath
     )
 
-    $matches = @($Snapshot.FileStates | Where-Object { [string]$_.RelativePath -ceq $RelativePath })
-    if ($matches.Count -ne 1) { throw "Target mutation snapshot does not contain exactly one state for: $RelativePath" }
-    return $matches[0]
+    $fileStates = @($Snapshot.FileStates | Where-Object { [string]$_.RelativePath -ceq $RelativePath })
+    if ($fileStates.Count -ne 1) { throw "Target mutation snapshot does not contain exactly one state for: $RelativePath" }
+    return $fileStates[0]
 }
 
 function Test-TargetMutationBytesEqual {
@@ -3828,7 +3828,7 @@ function Assert-RepositoryTransactionScopeBinding {
         $objectFormat=((Invoke-Git -Repository $Repository -Arguments @('rev-parse','--show-object-format'))|Select-Object -First 1).Trim()
         $rootLease=Open-PlatformDirectory -Root $Repository -RootOnly
         try{$repositoryRootIdentity=ConvertTo-ProjectPublicationIdentity $rootLease.Observation}finally{$rootLease.Dispose()}
-        $matches=(Test-ProjectPublicationPathEqual -Left $activeGitDirectory -Right $GitDirectory)-and
+        $bindingsMatch=(Test-ProjectPublicationPathEqual -Left $activeGitDirectory -Right $GitDirectory)-and
             (Test-ProjectPublicationPathEqual -Left ([string]$Journal.scope.repositoryRoot) -Right $Repository)-and
             (Test-RepositoryTransactionIdentityEqual -Actual $repositoryRootIdentity -Expected $Journal.scope.repositoryRootIdentity)-and
             (Test-ProjectPublicationPathEqual -Left ([string]$Journal.scope.commonGitDirectory) -Right $commonGitDirectory)-and
@@ -3836,7 +3836,7 @@ function Assert-RepositoryTransactionScopeBinding {
             (Test-ProjectPublicationPathEqual -Left ([string]$Journal.scope.indexPath) -Right $indexPath)-and
             [string]$Journal.scope.objectFormat-ceq$objectFormat-and
             [string]$Journal.platform.os-ceq(Get-RepositoryTransactionPlatform)
-        if(-not$matches){throw 'one or more repository scope bindings changed'}
+        if(-not$bindingsMatch){throw 'one or more repository scope bindings changed'}
     }
     catch{
         if((Get-AiInstructionsRefusalCode $_)-ceq'interrupted-install'){throw}
@@ -5439,14 +5439,14 @@ function Get-RepositoryTransactionDirectoryAnchorState {
 function Get-RepositoryGitRefState {
     param([Parameter(Mandatory=$true)][string]$Repository,[Parameter(Mandatory=$true)][string]$Reference)
     $lines=@(Invoke-Git -Repository $Repository -Arguments @('for-each-ref','--format=%(refname)%09%(objectname)','--',$Reference)|Where-Object{-not[string]::IsNullOrWhiteSpace([string]$_)})
-    $matches=@($lines|ForEach-Object{
+    $refRecords=@($lines|ForEach-Object{
         $match=[regex]::Match(([string]$_).Trim(),'^(?<Reference>[^\t]+)\t(?<ObjectId>[0-9a-fA-F]+)$')
         if(-not$match.Success){throw "git for-each-ref returned an invalid ref state record for ${Reference}: $_"}
         if($match.Groups['Reference'].Value-ceq$Reference){$match.Groups['ObjectId'].Value.ToLowerInvariant()}
     })
-    if($matches.Count-eq0){return [pscustomobject][ordered]@{exists=$false;objectId=$null}}
-    if($matches.Count-ne1){throw "git for-each-ref returned multiple state records for $Reference."}
-    return [pscustomobject][ordered]@{exists=$true;objectId=[string]$matches[0]}
+    if($refRecords.Count-eq0){return [pscustomobject][ordered]@{exists=$false;objectId=$null}}
+    if($refRecords.Count-ne1){throw "git for-each-ref returned multiple state records for $Reference."}
+    return [pscustomobject][ordered]@{exists=$true;objectId=[string]$refRecords[0]}
 }
 
 function Get-RepositoryTransactionGitRefState {
@@ -5615,8 +5615,8 @@ function Complete-RepositoryIndexLockRollForward {
     try{Move-Item -LiteralPath $decision.LockPath -Destination $decision.IndexPath -Force}
     catch{throw (New-RepositoryIndexLockRefusal -Reason "The residual Git index.lock could not be rolled forward to the Git index: $($_.Exception.Message)" -LockPath $decision.LockPath)}
     $readback=Get-RepositoryTransactionIndexState $Journal
-    if($null-ne$decision.Destination){$matches=Test-RepositoryTransactionIndexStateEqual $readback $decision.Destination}else{$matches=[string]$readback.sha256-ceq[string]$decision.DestinationSha256}
-    if(-not$matches){throw (New-RepositoryIndexLockRefusal -Reason 'The Git index readback differs from the journaled lock destination after roll-forward.' -LockPath $decision.LockPath)}
+    if($null-ne$decision.Destination){$readbackMatches=Test-RepositoryTransactionIndexStateEqual $readback $decision.Destination}else{$readbackMatches=[string]$readback.sha256-ceq[string]$decision.DestinationSha256}
+    if(-not$readbackMatches){throw (New-RepositoryIndexLockRefusal -Reason 'The Git index readback differs from the journaled lock destination after roll-forward.' -LockPath $decision.LockPath)}
     return $decision
 }
 
@@ -6015,9 +6015,9 @@ function Assert-RepositoryTransactionTerminalManifestClosure {
             continue
         }
         if($targetOperations.Count-ne0){throw (New-AiInstructionsRefusalException -Code 'interrupted-install' -Message "Repository transaction terminal closure gate found ambiguous operation authority for '$targetPath'; transaction evidence was retained.")}
-        $matches=@($retainedRecords|Where-Object{[string]$_.targetPath-ceq$targetPath})
-        if($matches.Count-ne1){throw (New-AiInstructionsRefusalException -Code 'interrupted-install' -Message "Repository transaction terminal closure gate found missing or ambiguous retained authority for '$targetPath'; transaction evidence was retained.")}
-        $expected=[pscustomobject][ordered]@{exists=$true;sha256=[string]$matches[0].sha256;length=[int64]$matches[0].length;identity=$matches[0].identity;unobservable=$null}
+        $retainedEntries=@($retainedRecords|Where-Object{[string]$_.targetPath-ceq$targetPath})
+        if($retainedEntries.Count-ne1){throw (New-AiInstructionsRefusalException -Code 'interrupted-install' -Message "Repository transaction terminal closure gate found missing or ambiguous retained authority for '$targetPath'; transaction evidence was retained.")}
+        $expected=[pscustomobject][ordered]@{exists=$true;sha256=[string]$retainedEntries[0].sha256;length=[int64]$retainedEntries[0].length;identity=$retainedEntries[0].identity;unobservable=$null}
         $actual=Get-ProjectPublicationPathObservation -Repository ([string]$journal.scope.repositoryRoot) -RelativePath $targetPath
         if(-not(Test-ProjectPublicationPathObservationEqual -Actual $actual -Expected $expected)){throw (New-AiInstructionsRefusalException -Code 'interrupted-install' -Message "Repository transaction terminal closure gate found retained path drift at '$targetPath'; transaction evidence was retained.")}
         [void]$usedRetained.Add($targetPath)
