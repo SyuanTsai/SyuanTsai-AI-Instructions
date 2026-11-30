@@ -3228,6 +3228,8 @@ if($LASTEXITCODE-ne0){throw 'Fixture git commit failed.'}
             [pscustomobject]@{Name='position';Tokens=@('general');Exit=1},
             [pscustomobject]@{Name='missing-mode';Tokens=@('-PesterVersion','6.2.0');Exit=1},
             [pscustomobject]@{Name='invalid-mode';Tokens=@('-Mode','other');Exit=1},
+            [pscustomobject]@{Name='unbound-worker';Tokens=@('-Mode','pester-file','-PesterReceiptSha256',$validHash,
+                    '-PesterManifestSha256',$validHash,'-PesterVersion','6.2.0');Exit=1},
             [pscustomobject]@{Name='invalid-receipt-hash';Tokens=@('-Mode','general','-PesterReceiptSha256',('A'*64));Exit=1},
             [pscustomobject]@{Name='invalid-manifest-hash';Tokens=@('-Mode','general','-PesterManifestSha256','abc');Exit=1},
             [pscustomobject]@{Name='invalid-version';Tokens=@('-Mode','general','-PesterVersion','6.2');Exit=1},
@@ -3239,6 +3241,7 @@ if($LASTEXITCODE-ne0){throw 'Fixture git commit failed.'}
             $result=Invoke-ArgumentFixture $case.Tokens
             if($result.ExitCode-ne$case.Exit){throw "$($case.Name) expected $($case.Exit), got $($result.ExitCode): $($result.Error)"}
             $result.ExitCode|Should Be $case.Exit
+            if($case.Name-ceq'unbound-worker'){$result.Error|Should Match 'Pester worker is not bound by its coordinator'}
         }
         $source=Get-Content -Raw -Encoding UTF8 $trusted;$tokens=$null;$errors=$null
         $ast=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
@@ -3685,8 +3688,9 @@ if($DefineFunctionsOnly){return}
         $repositoryCheck=Get-Content -Raw -Encoding UTF8 (Join-Path $script:RepositoryRoot 'scripts/consumer/Invoke-ConsumerRepositoryCheck.ps1')
         $requiredDiscoveryBindings = @(
             'New-PesterConfiguration',
-            "Get-ChildItem -LiteralPath `$testRoot -Recurse -File -Filter '*.Tests.ps1'",
-            '$configuration.Run.Path = $testRoot', 'caseDiscoveryCount', 'caseExecutionCount',
+            'Get-ChildItem -LiteralPath $testRoot -Force -Recurse -File',
+            "-ilike '*.Tests.ps1'",
+            '$configuration.Run.Path = $testPath', 'caseDiscoveryCount', 'caseExecutionCount',
             'containerFileInventory', 'discoveredCaseFileInventory',
             'Pester did not report a complete unskipped pass',
             'Pester case, container, or test-file identity is incomplete',
@@ -3695,27 +3699,56 @@ if($DefineFunctionsOnly){return}
         foreach ($required in $requiredDiscoveryBindings) {
             $repositoryCheck | Should Match ([regex]::Escape($required))
         }
-        $repositoryCheck|Should Match 'Sort-Object -Unique'
+        $repositoryCheck|Should Match 'SetEquals'
         $repositoryCheck | Should Match 'identitySet\.Count'
     }
 
-    # Scenario: 已驗證的 Pester 測試替身回傳完整、不完整、重複、略過、未執行、空白與失敗的清冊。
-    # Purpose: 驗證包裝程式檢查 Pester 模組內容與案例身分，並為零筆探索或執行結果保留失敗清冊。
+    # Windows 的實際模組由本機整合測試提供，既有 Pester 4 回歸不需額外下載。
+    $realPesterCases = if ($IsWindows -and $env:SYP730_PESTER_620_MANIFEST) {
+        @{ scenario = 'real-hidden' }
+        @{ scenario = 'real-cross-file-discovery' }
+        @{ scenario = 'real-data-driven' }
+    }
+
+    # Scenario: 以完整探索與逐檔執行驗證正常、獨佔、不一致及逾時的案例清冊。
+    # Purpose: 驗證所有 worker 通過仍須比對基準，並在不完整或逾時後保留失敗清冊。
     It 'InterT56_executes_verified_pester_closure_and_complete_discovery_<scenario>' -TestCases @(
         @{ scenario = 'success-file' }
         @{ scenario = 'success-runner' }
+        @{ scenario = 'parallel' }
+        @{ scenario = 'exclusive' }
+        @{ scenario = 'baseline-drift' }
+        @{ scenario = 'baseline-error' }
+        @{ scenario = 'baseline-file-drift' }
         @{ scenario = 'tampered' }
         @{ scenario = 'duplicatepath' }
         @{ scenario = 'partial' }
-        @{ scenario = 'duplicate' }
+        @{ scenario = 'duplicate-discovery' }
+        @{ scenario = 'duplicate-execution' }
+        @{ scenario = 'different-identities' }
+        @{ scenario = 'missing-discovered-file' }
         @{ scenario = 'skipped' }
         @{ scenario = 'notrun' }
         @{ scenario = 'empty' }
         @{ scenario = 'failed' }
+        @{ scenario = 'missing-result' }
+        @{ scenario = 'malformed-result' }
+        @{ scenario = 'wrong-container' }
+        @{ scenario = 'nonzero' }
+        @{ scenario = 'timeout' }
+        @{ scenario = 'inherited-pipe' }
+        @{ scenario = 'cleanup-budget' }
+        @{ scenario = 'deadline-at-completion' }
+        @{ scenario = 'deadline-after-loop' }
+        @{ scenario = 'output-quota' }
+        @{ scenario = 'hard-linked-result' }
+        @{ scenario = 'snapshot-changed' }
+        @{ scenario = 'closure-changed' }
+        $realPesterCases
     ) {
         param($scenario)
         $coreRunId = '1234567890abcdef1234567890abcdef'
-        if ($scenario -eq 'success-runner') {
+        if ($scenario -in @('success-runner','cleanup-budget')) {
             Remove-Variable StandardValidationPlatformBinding -Scope Script -ErrorAction SilentlyContinue
             . (Join-Path $script:RepositoryRoot 'scripts/Invoke-StandardValidation.ps1') `
                 -CandidateRoot $TestDrive -AdapterPath 'unused' -ArtifactsRoot $TestDrive `
@@ -3743,26 +3776,192 @@ if($DefineFunctionsOnly){return}
             "Describe 'fixture' { It 'passes' { 1 | Should -Be 1 } }`n",
             [Text.UTF8Encoding]::new($false)
         )
-        if ($scenario -eq 'partial') {
+        if ($scenario -in @('partial','failed')) {
             [IO.File]::WriteAllText(
                 (Join-Path $candidate 'tests/Unreported.Tests.ps1'),
                 "Describe 'unreported' { It 'passes' { 1 | Should -Be 1 } }`n",
                 [Text.UTF8Encoding]::new($false)
             )
         }
+        if ($scenario -in @('exclusive','cleanup-budget')) {
+            [void][IO.Directory]::CreateDirectory((Join-Path $workRoot 'worker-markers'))
+            [IO.File]::WriteAllText((Join-Path $candidate 'tests/A.Tests.ps1'), ('#' * 1200))
+            $middle = if ($scenario -eq 'exclusive') { "#PeStEr:No-PaRaLlEl`n" } else { '' }
+            [IO.File]::WriteAllText((Join-Path $candidate 'tests/B.Tests.ps1'), $middle + ('#' * 800))
+        }
+        if ($scenario -eq 'real-hidden') {
+            [IO.File]::SetAttributes((Join-Path $candidate 'tests/Fixture.Tests.ps1'),[IO.FileAttributes]::Hidden)
+        }
+        if ($scenario -eq 'real-cross-file-discovery') {
+            [IO.File]::WriteAllText((Join-Path $candidate 'tests/A.Tests.ps1'), @'
+$env:SYP730_FIXTURE_DISCOVERY_STATE = [string]$PID
+Describe 'source' { It 'passes' { 1 | Should -Be 1 } }
+'@)
+            [IO.File]::AppendAllText((Join-Path $candidate 'tests/Fixture.Tests.ps1'), @'
+if ($env:SYP730_FIXTURE_DISCOVERY_STATE) {
+    Describe 'dependent' { It 'is visible only in full discovery' { 1 | Should -Be 1 } }
+}
+'@)
+        }
+        if ($scenario -eq 'real-data-driven') {
+            [IO.File]::WriteAllText((Join-Path $candidate 'tests/Fixture.Tests.ps1'), @'
+Describe 'parent <group>' -ForEach @(@{group='G'}) {
+    It 'case <group> <value>' -ForEach @(@{value='X'},@{value='Y'}) { 1 | Should -Be 1 }
+    It 'inherits <group> <_.group>' { 1 | Should -Be 1 }
+}
+'@)
+        }
+        if ($scenario -eq 'parallel') {
+            $hiddenDirectory = Join-Path $candidate 'tests/.hidden'
+            [void][IO.Directory]::CreateDirectory($hiddenDirectory)
+            foreach ($name in @('.hidden/Example.Tests.ps1','B.Tests.ps1','Foo.tests.ps1','D.Tests.ps1','e.Tests.ps1')) {
+                [IO.File]::WriteAllText((Join-Path $candidate "tests/$name"), "# $name`n")
+            }
+            if ($IsWindows) {
+                [IO.File]::SetAttributes($hiddenDirectory,[IO.FileAttributes]::Hidden)
+                [IO.File]::SetAttributes((Join-Path $candidate 'tests/e.Tests.ps1'),[IO.FileAttributes]::Hidden)
+            }
+            [IO.File]::AppendAllText((Join-Path $candidate 'tests/B.Tests.ps1'), ('#' * 500))
+            [IO.File]::AppendAllText((Join-Path $candidate 'tests/D.Tests.ps1'), ('#' * 300))
+            [void][IO.Directory]::CreateDirectory((Join-Path $workRoot 'worker-markers'))
+        }
+        if ($scenario -in @('duplicate-discovery','duplicate-execution','different-identities',
+                'missing-discovered-file','deadline-at-completion','deadline-after-loop','hard-linked-result','inherited-pipe','cleanup-budget')) {
+            $trustedCopy = Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1'
+            $sourceText = [IO.File]::ReadAllText($trustedCopy)
+            $injection = switch ($scenario) {
+                'duplicate-discovery' { '$workerResult.discoveryCases[1] = $workerResult.discoveryCases[0]' }
+                'duplicate-execution' { '$workerResult.executionCases[1] = $workerResult.executionCases[0]' }
+                'different-identities' {
+                    '$workerResult.executionCases[1] = $workerResult.executionCases[1].PSObject.Copy(); ' +
+                    '$workerResult.executionCases[1].expandedPath = ''fixture/other''; ' +
+                    '$workerResult.executionCases[1].identity = Get-ConsumerPesterIdentity $File $workerResult.executionCases[1].sourceStartOffset ''fixture/other'''
+                }
+                'missing-discovered-file' { '[void]$discoveredFiles.Remove($testFiles[0])' }
+                'deadline-at-completion' { '$Deadline = [DateTimeOffset]::MinValue' }
+                'deadline-after-loop' { '$Deadline = [DateTimeOffset]::MinValue' }
+                'hard-linked-result' { '$null = New-Item -ItemType HardLink -Path (Join-Path $workRoot ''linked-result.json'') -Target $ResultPath' }
+                'inherited-pipe' { '[Console]::Error.WriteLine("fixture-cleanup-attempt parent-exited=$($worker.process.HasExited)")' }
+                # 三個實際 worker 逾時，讓擷取工作維持待處理，重現管線未及關閉的等待成本。
+                'cleanup-budget' { '$worker.stdout.pending = [Threading.Tasks.TaskCompletionSource[int]]::new().Task' }
+            }
+            $anchor = switch ($scenario) {
+                'missing-discovered-file' { 'if (' + "`n" + '        $workerResultCount -ne $testFiles.Count -or' }
+                'deadline-at-completion' { '[Console]::Error.Write($worker.stderr.text.ToString())' }
+                'deadline-after-loop' { 'if (-not $endsWithNewline) { [Console]::Out.WriteLine() }' }
+                'hard-linked-result' { 'try { $stream.Write($bytes); $stream.Flush($true) } finally { $stream.Dispose() }' }
+                'inherited-pipe' { '$worker.process.Kill($true)' }
+                'cleanup-budget' { 'Start-ConsumerPesterWorker $worker $powerShell $scriptPath' }
+                default { 'Assert-ConsumerPesterWorkerDirectory ([IO.Path]::GetDirectoryName($ResultPath)) $runRoot' + "`n" + '    $bytes =' }
+            }
+            $sourceText = $sourceText.Replace("`r`n","`n")
+            if (-not $sourceText.Contains($anchor)) { throw "找不到測試注入位置：$scenario" }
+            $replacement = if ($scenario -in @('deadline-at-completion','deadline-after-loop','hard-linked-result','cleanup-budget')) {
+                "$anchor`n    $injection"
+            } else { "$injection`n    $anchor" }
+            [IO.File]::WriteAllText($trustedCopy,$sourceText.Replace($anchor,$replacement))
+        }
         $module = @'
 function New-PesterConfiguration {
     [pscustomobject]@{
-        Run = [pscustomobject]@{ Path=$null; PassThru=$false; RepoRoot=$null }
+        Run = [pscustomobject]@{ Path=$null; PassThru=$false; RepoRoot=$null; SkipRun=$false }
         Output = [pscustomobject]@{ Verbosity=$null }
         TestRegistry = [pscustomobject]@{ Enabled=$true }
     }
 }
 function Invoke-Pester {
     param($Configuration)
-    $file = Get-ChildItem -LiteralPath $Configuration.Run.Path -Filter '*.Tests.ps1' | Sort-Object Name | Select-Object -First 1
+    if (-not $Configuration.Run.PassThru -or $Configuration.Output.Verbosity -cne 'None' -or
+        $Configuration.TestRegistry.Enabled -or $Configuration.Run.RepoRoot -cne (Get-Location).Path) {
+        throw 'Unexpected Pester configuration.'
+    }
+    $scenario = [string]$env:STANDARD_VALIDATION_FIXTURE_PESTER_SCENARIO
+    $path = [WildcardPattern]::Unescape($Configuration.Run.Path)
+    if ($Configuration.Run.SkipRun) {
+        if ($path -cne (Join-Path $Configuration.Run.RepoRoot 'tests')) { throw 'Expected complete tests tree.' }
+        if ($scenario -eq 'baseline-error') { throw 'fixture discovery failed' }
+        $files = @(Get-ChildItem -LiteralPath $path -Force -Recurse -File | Where-Object Name -ILike '*.Tests.ps1')
+        if ($scenario -eq 'baseline-file-drift') { $files = @() }
+        $tests = @(foreach ($entry in $files) {
+            $block = (Get-Command $entry.FullName -CommandType ExternalScript).ScriptBlock
+            $paths = switch ($scenario) {
+                'baseline-drift' { 'fixture/baseline-only'; ('x' * 300) }
+                { $_ -in @('duplicate-discovery','duplicate-execution','different-identities') } { 'fixture/passes'; 'fixture/second' }
+                'failed' { if ($entry.Name -ceq 'Fixture.Tests.ps1') { 'fixture/failed-case' } else { 'fixture/passes' } }
+                default { 'fixture/passes' }
+            }
+            foreach ($expanded in $paths) {
+                [pscustomobject]@{ ScriptBlock=$block; ExpandedPath=$expanded; Result='NotRun'; Executed=$false }
+            }
+        })
+        return [pscustomobject]@{
+            Result='NotRun'; Tests=$tests; TotalCount=$tests.Count; FailedCount=0; FailedBlocksCount=0; FailedContainersCount=0
+            Containers=@($files | ForEach-Object { [pscustomobject]@{ Name=$_.FullName } })
+        }
+    }
+    $file = Get-Item -LiteralPath $path -Force
+    if ($file.PSIsContainer) { throw 'Expected one test file per worker.' }
     $block = (Get-Command $file.FullName -CommandType ExternalScript).ScriptBlock
-    $scenario = [string]$env:FAKE_PESTER_SCENARIO
+    if ($scenario -eq 'parallel') {
+        if ($env:FIXTURE_PARALLEL_TOKEN -or $env:FIXTURE_PARALLEL_SECRET -or $env:FIXTURE_PARALLEL_PASSWORD -or
+            $env:FIXTURE_PARALLEL_PRIVATE_KEY) { throw 'Worker inherited a credential variable.' }
+        if ((git config --get maintenance.auto) -cne 'false' -or (git config --get gc.autoDetach) -cne 'false') {
+            throw 'Worker did not inherit git configuration.'
+        }
+        $start = [Diagnostics.Stopwatch]::GetTimestamp()
+        $markerRoot = Join-Path (Get-Location).Path '../../worker-markers'
+        [IO.File]::WriteAllText((Join-Path $markerRoot "$PID.started"),'')
+        $barrier = [Diagnostics.Stopwatch]::StartNew()
+        while ([IO.Directory]::GetFiles($markerRoot,'*.started').Length -lt 3) {
+            if ($barrier.Elapsed.TotalSeconds -ge 15) { throw '未有三個 worker 同時在途。' }
+            Start-Sleep -Milliseconds 20
+        }
+        $end = [Diagnostics.Stopwatch]::GetTimestamp()
+        $relative = [IO.Path]::GetRelativePath((Join-Path $Configuration.Run.RepoRoot 'tests'),$file.FullName).Replace('\','/')
+        [Console]::Out.WriteLine("$relative|$PID|$start|$end")
+        [Console]::Error.WriteLine("fixture-stderr $relative")
+    }
+    if ($scenario -eq 'exclusive') {
+        $markerRoot = Join-Path (Get-Location).Path '../../worker-markers'
+        $start = [Diagnostics.Stopwatch]::GetTimestamp()
+        [IO.File]::WriteAllText((Join-Path $markerRoot "$($file.Name).started"),'')
+        if ($file.Name -ceq 'A.Tests.ps1') {
+            # 等待其他 worker 嘗試起跑，讓少了獨佔限制的版本穩定暴露重疊。
+            $barrier = [Diagnostics.Stopwatch]::StartNew()
+            while ([IO.Directory]::GetFiles($markerRoot,'*.started').Length -lt 2 -and $barrier.Elapsed.TotalSeconds -lt 3) {
+                Start-Sleep -Milliseconds 20
+            }
+        }
+        Start-Sleep -Milliseconds 300
+        $end = [Diagnostics.Stopwatch]::GetTimestamp()
+        [Console]::Out.WriteLine("$($file.Name)|$PID|$start|$end")
+    }
+    if ($scenario -eq 'missing-result') { [Environment]::Exit(0) }
+    if ($scenario -eq 'nonzero') { [Environment]::Exit(17) }
+    if ($scenario -eq 'timeout') { Start-Sleep -Seconds 30 }
+    if ($scenario -eq 'cleanup-budget') {
+        $markerRoot = Join-Path (Get-Location).Path '../../worker-markers'
+        [IO.File]::WriteAllText((Join-Path $markerRoot "$($file.Name).started"),'')
+        Start-Sleep -Seconds 30
+    }
+    if ($scenario -eq 'inherited-pipe') {
+        $childStart = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+        $childStart.UseShellExecute = $false
+        $childStart.CreateNoWindow = $true
+        $childStart.RedirectStandardInput = $true
+        foreach ($argument in @('-NoProfile','-NonInteractive','-Command',
+                '[Console]::Out.WriteLine(''descendant-holds-pipe''); Start-Sleep -Seconds 20')) {
+            $childStart.ArgumentList.Add($argument)
+        }
+        $child = [Diagnostics.Process]::Start($childStart)
+        try { $child.StandardInput.Dispose() } finally { $child.Dispose() }
+        # 讓直接子行程先退出，只留下持有輸出管線的後代。
+        [Environment]::Exit(0)
+    }
+    if ($scenario -eq 'output-quota') { [Console]::Out.Write('x' * (1MB + 1)) }
+    if ($scenario -eq 'snapshot-changed') { [IO.File]::AppendAllText($file.FullName, "`n# changed") }
+    if ($scenario -eq 'closure-changed') { [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'lib/helper.ps1'), '# changed') }
+    if ($scenario -eq 'failed' -and $file.Name -cne 'Fixture.Tests.ps1') { $scenario = 'passing-file' }
     $resultName = switch ($scenario) {
         'skipped' { 'Skipped' }
         'notrun' { 'NotRun' }
@@ -3773,16 +3972,25 @@ function Invoke-Pester {
     $expandedPath = if ($scenario -eq 'failed') { 'fixture/failed-case' } else { 'fixture/passes' }
     $test = [pscustomobject]@{ ScriptBlock=$block; ExpandedPath=$expandedPath; Result=$resultName; Executed=$executed }
     $tests = @(switch ($scenario) {
-        'duplicate' { $test; $test }
+        { $_ -in @('duplicate-discovery','duplicate-execution','different-identities') } {
+            $test
+            [pscustomobject]@{ ScriptBlock=$block; ExpandedPath='fixture/second'; Result='Passed'; Executed=$true }
+        }
         'empty' {}
+        'partial' { if ($file.Name -cne 'Unreported.Tests.ps1') { $test } }
         default { $test }
     })
     $total = $tests.Count
+    $containers = switch ($scenario) {
+        'wrong-container' { [pscustomobject]@{ Name=(Join-Path $file.DirectoryName 'Other.Tests.ps1') } }
+        'partial' { if ($file.Name -cne 'Unreported.Tests.ps1') { [pscustomobject]@{ Name=$file.FullName } } }
+        default { [pscustomobject]@{ Name=$file.FullName } }
+    }
     [pscustomobject]@{
         Result = if ($scenario -in @('skipped','notrun','empty','failed')) { 'Failed' } else { 'Passed' }
         Tests = $tests
-        Containers = @([pscustomobject]@{ Name=$file.FullName })
-        TotalCount = $total
+        Containers = @($containers | Where-Object { $null -ne $_ })
+        TotalCount = if ($scenario -eq 'malformed-result') { [string]$total } else { $total }
         PassedCount = if ($resultName -eq 'Passed') { $total } else { 0 }
         FailedCount = if ($resultName -eq 'Failed') { $total } else { 0 }
         SkippedCount = if ($resultName -eq 'Skipped') { $total } else { 0 }
@@ -3796,21 +4004,29 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
 '@
         $modulePath = Join-Path $installRoot 'Pester.psm1'
         $manifestPath = Join-Path $installRoot 'Pester.psd1'
-        [IO.File]::WriteAllText($modulePath,$module,[Text.UTF8Encoding]::new($false))
-        [IO.File]::WriteAllText(
-            $manifestPath,
-            "@{ RootModule='Pester.psm1'; ModuleVersion='6.2.0'; FunctionsToExport=@('New-PesterConfiguration','Invoke-Pester') }",
-            [Text.UTF8Encoding]::new($false)
-        )
-        foreach ($relative in @('bin/runner.ps1','lib/helper.ps1','en-US/about.txt','Dependencies/dependency.ps1')) {
-            $path = Join-Path $installRoot $relative
-            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
-            [IO.File]::WriteAllText($path,"fixture $relative`n",[Text.UTF8Encoding]::new($false))
+        if ($scenario -like 'real-*') {
+            $realManifest = Get-Item -LiteralPath $env:SYP730_PESTER_620_MANIFEST
+            $manifestData = Import-PowerShellDataFile -LiteralPath $realManifest.FullName
+            if ($realManifest.Name -cne 'Pester.psd1' -or [string]$manifestData.ModuleVersion -cne '6.2.0') {
+                throw '整合測試需要真實的 Pester 6.2.0 模組。'
+            }
+            Get-ChildItem -LiteralPath $realManifest.DirectoryName -Force | Copy-Item -Destination $installRoot -Recurse
+        } else {
+            [IO.File]::WriteAllText($modulePath,$module,[Text.UTF8Encoding]::new($false))
+            [IO.File]::WriteAllText(
+                $manifestPath,
+                "@{ RootModule='Pester.psm1'; ModuleVersion='6.2.0'; FunctionsToExport=@('New-PesterConfiguration','Invoke-Pester') }",
+                [Text.UTF8Encoding]::new($false)
+            )
+            foreach ($relative in @('bin/runner.ps1','lib/helper.ps1','en-US/about.txt','Dependencies/dependency.ps1')) {
+                $path = Join-Path $installRoot $relative
+                [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+                [IO.File]::WriteAllText($path,"fixture $relative`n",[Text.UTF8Encoding]::new($false))
+            }
         }
-        $closure = @('Pester.psd1','Pester.psm1','bin/runner.ps1','lib/helper.ps1','en-US/about.txt',
-            'Dependencies/dependency.ps1') | ForEach-Object {
-            [ordered]@{ path=$_
-             sha256=(Get-FileHash (Join-Path $installRoot $_) -Algorithm SHA256).Hash.ToLowerInvariant() }
+        $closure = Get-ChildItem -LiteralPath $installRoot -Force -Recurse -File | ForEach-Object {
+            [ordered]@{ path=[IO.Path]::GetRelativePath($installRoot,$_.FullName).Replace('\','/')
+             sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
         }
         $ordinalClosure=[Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
         foreach($entry in $closure){$ordinalClosure.Add([string]$entry.path,$entry)}
@@ -3837,43 +4053,128 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
         if ($scenario -eq 'tampered') {
             [IO.File]::AppendAllText($modulePath, "`n# tampered", [Text.UTF8Encoding]::new($false))
         }
-        $oldScenario = $env:FAKE_PESTER_SCENARIO
+        $oldScenario = $env:STANDARD_VALIDATION_FIXTURE_PESTER_SCENARIO
         $oldRunId = $env:STANDARD_VALIDATION_CORE_RUN_ID
         $oldCheckId = $env:STANDARD_VALIDATION_CORE_CHECK_ID
         $oldSkills = $env:STANDARD_VALIDATION_CORE_SKILLS
+        $oldDeadline = $env:STANDARD_VALIDATION_CORE_PESTER_DEADLINE_UTC
+        $fixtureCredentialNames = @('FIXTURE_PARALLEL_TOKEN','FIXTURE_PARALLEL_SECRET','FIXTURE_PARALLEL_PASSWORD','FIXTURE_PARALLEL_PRIVATE_KEY')
+        $oldFixtureCredentials = @{}
         try {
-            $env:FAKE_PESTER_SCENARIO = $scenario
+            foreach ($name in $fixtureCredentialNames) {
+                $oldFixtureCredentials[$name] = [Environment]::GetEnvironmentVariable($name)
+                [Environment]::SetEnvironmentVariable($name,'fixture-value')
+            }
+            $env:STANDARD_VALIDATION_FIXTURE_PESTER_SCENARIO = $scenario
             $env:STANDARD_VALIDATION_CORE_RUN_ID = $coreRunId
             $env:STANDARD_VALIDATION_CORE_CHECK_ID = 'fixture-pester'
             $env:STANDARD_VALIDATION_CORE_SKILLS = 'fixture'
+            if ($scenario -eq 'timeout') {
+                $env:STANDARD_VALIDATION_CORE_PESTER_DEADLINE_UTC = [DateTimeOffset]::UtcNow.AddSeconds(4).ToString('o')
+            }
+            if ($scenario -eq 'inherited-pipe') {
+                $inheritedPipeTimer = [Diagnostics.Stopwatch]::StartNew()
+                $env:STANDARD_VALIDATION_CORE_PESTER_DEADLINE_UTC = [DateTimeOffset]::UtcNow.AddSeconds(6).ToString('o')
+            }
             Push-Location $candidate
             try {
                 $trustedCheck=Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1'
                 $checkTokens=@('-Mode','pester','-PesterReceiptSha256',$receiptSha,'-PesterManifestSha256',$manifestSha,
                     '-PesterVersion','6.2.0')
-                if($scenario-ceq'success-runner'){
+                if ($scenario -in @('success-runner','cleanup-budget')) {
+                    $processTimeout = if ($scenario -eq 'cleanup-budget') { 10 } else { 60 }
+                    $checkEnvironment = @{
+                        STANDARD_VALIDATION_CORE_RUN_ID=$coreRunId
+                        STANDARD_VALIDATION_CORE_CHECK_ID='fixture-pester'
+                        STANDARD_VALIDATION_CORE_SKILLS='fixture'
+                    }
+                    if ($scenario -eq 'cleanup-budget') {
+                        $checkEnvironment.STANDARD_VALIDATION_CORE_PESTER_DEADLINE_UTC = [DateTimeOffset]::UtcNow.AddSeconds(9).ToString('o')
+                        $checkEnvironment.STANDARD_VALIDATION_FIXTURE_PESTER_SCENARIO = $scenario
+                    }
                     $processResult=Invoke-StandardValidationProcess -Command $trustedCheck -Arguments $checkTokens `
-                        -WorkingDirectory $candidate -TimeoutSeconds 60 -Environment @{
-                            STANDARD_VALIDATION_CORE_RUN_ID=$coreRunId
-                            STANDARD_VALIDATION_CORE_CHECK_ID='fixture-pester'
-                            STANDARD_VALIDATION_CORE_SKILLS='fixture'
-                        }
+                        -WorkingDirectory $candidate -TimeoutSeconds $processTimeout -Environment $checkEnvironment
                     $output=@($processResult.stdout,$processResult.stderr)
                     $exitCode=[int]$processResult.exitCode
                 }else{
                     $output=@(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $trustedCheck @checkTokens 2>&1)
                     $exitCode = $LASTEXITCODE
                 }
+                if ($scenario -eq 'inherited-pipe') { $inheritedPipeTimer.Stop() }
             }
             finally { Pop-Location }
         }
         finally {
-            $env:FAKE_PESTER_SCENARIO = $oldScenario
+            $env:STANDARD_VALIDATION_FIXTURE_PESTER_SCENARIO = $oldScenario
             $env:STANDARD_VALIDATION_CORE_RUN_ID = $oldRunId
             $env:STANDARD_VALIDATION_CORE_CHECK_ID = $oldCheckId
             $env:STANDARD_VALIDATION_CORE_SKILLS = $oldSkills
+            $env:STANDARD_VALIDATION_CORE_PESTER_DEADLINE_UTC = $oldDeadline
+            foreach ($name in $fixtureCredentialNames) { [Environment]::SetEnvironmentVariable($name,$oldFixtureCredentials[$name]) }
         }
-        if ($scenario -like 'success-*') {
+        if ($scenario -eq 'parallel') {
+            if ($exitCode -ne 0) { throw ($output -join "`n") }
+            $ledger = Get-Content -Raw (Join-Path $workRoot "$coreRunId/repository-pester-case-inventory-v1.json") | ConvertFrom-Json
+            $files = @('.hidden/Example.Tests.ps1','B.Tests.ps1','D.Tests.ps1','Fixture.Tests.ps1','Foo.tests.ps1','e.Tests.ps1')
+            $ledger.complete | Should -Be $true
+            ($ledger.testFileInventory -join '|') | Should -BeExactly ($files -join '|')
+            ($ledger.containerFileInventory -join '|') | Should -BeExactly ($files -join '|')
+            ($ledger.discoveredCaseFileInventory -join '|') | Should -BeExactly ($files -join '|')
+            $expectedIdentities = foreach ($file in $files) {
+                $testPath = Join-Path $candidate "tests/$file"
+                $extent = (Get-Command $testPath -CommandType ExternalScript).ScriptBlock.Ast.Extent
+                $tuple = ConvertTo-Json -InputObject @($file.ToUpperInvariant(),$extent.StartOffset,'fixture/passes') -Compress
+                [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($tuple))
+            }
+            $ledger.caseDiscoveryCount | Should -Be 6
+            $ledger.caseExecutionCount | Should -Be 6
+            $ledger.reportedCounts.Passed | Should -Be 6
+            ($ledger.discoveryCases.identity -join '|') | Should -BeExactly ($expectedIdentities -join '|')
+            ($ledger.executionCases.identity -join '|') | Should -BeExactly ($expectedIdentities -join '|')
+            $workerLines = @($output | Where-Object { [string]$_ -match '^.+\.Tests\.ps1\|\d+\|\d+\|\d+$' })
+            $workerLines.Count | Should -Be 6
+            @($workerLines | ForEach-Object { ($_ -split '\|')[1] } | Sort-Object -Unique).Count | Should -Be 6
+            $events = foreach ($line in $workerLines) {
+                $parts = $line -split '\|'
+                [pscustomobject]@{ Time=[long]$parts[2]; Delta=1; File=$parts[0] }
+                [pscustomobject]@{ Time=[long]$parts[3]; Delta=-1; File=$parts[0] }
+            }
+            $running = 0
+            $peak = 0
+            foreach ($workerEvent in ($events | Sort-Object Time,Delta)) {
+                $running += $workerEvent.Delta
+                $peak = [Math]::Max($peak,$running)
+            }
+            $peak | Should -Be ([Math]::Min(3,$files.Count))
+            $initialFiles = @($events | Where-Object Delta -eq 1 | Sort-Object Time | Select-Object -First 3 -ExpandProperty File)
+            $initialFiles | Should -Contain 'B.Tests.ps1'
+            $initialFiles | Should -Contain 'Fixture.Tests.ps1'
+            $initialFiles | Should -Contain 'D.Tests.ps1'
+            foreach ($file in $files) { ($output -join "`n") | Should -Match ([regex]::Escape("fixture-stderr $file")) }
+            ($output -join "`n") | Should -Match '"passed":6'
+        }
+        elseif ($scenario -eq 'real-data-driven') {
+            if ($exitCode -ne 0) { throw ($output -join "`n") }
+            $ledger = Get-Content -Raw (Join-Path $workRoot "$coreRunId/repository-pester-case-inventory-v1.json") | ConvertFrom-Json
+            $ledger.complete | Should -Be $true
+            $ledger.caseExecutionCount | Should -Be 3
+            $ledger.executionCases.expandedPath | Should -Contain 'parent G.case G X'
+            $ledger.executionCases.expandedPath | Should -Contain 'parent G.case G Y'
+            $ledger.executionCases.expandedPath | Should -Contain 'parent G.inherits G G'
+        }
+        elseif ($scenario -eq 'exclusive') {
+            if ($exitCode -ne 0) { throw ($output -join "`n") }
+            $workerLines = @($output | Where-Object { [string]$_ -match '^.+\.Tests\.ps1\|\d+\|\d+\|\d+$' })
+            $workerLines.Count | Should -Be 3
+            $intervals = @{}
+            foreach ($line in $workerLines) {
+                $parts = $line -split '\|'
+                $intervals[$parts[0]] = @{ start = [long]$parts[2]; end = [long]$parts[3] }
+            }
+            ($intervals['A.Tests.ps1'].end -le $intervals['B.Tests.ps1'].start) | Should -Be $true
+            ($intervals['B.Tests.ps1'].end -le $intervals['Fixture.Tests.ps1'].start) | Should -Be $true
+        }
+        elseif ($scenario -like 'success-*') {
             if($exitCode-ne0){throw "Scenario $scenario expected exit code 0, got $exitCode. output=$($output-join[Environment]::NewLine)"}
             $exitCode | Should -Be 0
             ($output -join "`n") | Should -Match '"passed":1'
@@ -3899,7 +4200,7 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
                 [Text.UTF8Encoding]::new($false))
             Remove-Item -LiteralPath (Join-Path $workRoot "$coreRunId/repository-pester-case-inventory-v1.json")
             try {
-                $env:FAKE_PESTER_SCENARIO = $scenario
+                $env:STANDARD_VALIDATION_FIXTURE_PESTER_SCENARIO = $scenario
                 $env:STANDARD_VALIDATION_CORE_RUN_ID = $coreRunId
                 $env:STANDARD_VALIDATION_CORE_CHECK_ID = 'fixture-pester'
                 $env:STANDARD_VALIDATION_CORE_SKILLS = 'fixture'
@@ -3912,7 +4213,7 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
                     $mutantExitCode=$LASTEXITCODE
                 }finally{Pop-Location}
             }finally{
-                $env:FAKE_PESTER_SCENARIO = $oldScenario
+                $env:STANDARD_VALIDATION_FIXTURE_PESTER_SCENARIO = $oldScenario
                 $env:STANDARD_VALIDATION_CORE_RUN_ID = $oldRunId
                 $env:STANDARD_VALIDATION_CORE_CHECK_ID = $oldCheckId
                 $env:STANDARD_VALIDATION_CORE_SKILLS = $oldSkills
@@ -3921,6 +4222,9 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
             ($mutantOutput-join"`n")|Should -Match 'Verified Pester closure identity changed'
         }
         else {
+            if ($scenario -eq 'cleanup-budget' -and $exitCode -ne 1) {
+                throw "清理預算測試未正常結束。status=$($processResult.status) exitCode=$exitCode output=$($output -join ' ')"
+            }
             $exitCode | Should -Be 1
             $outputText = $output -join "`n"
             $outputText | Should -Not -Match 'Cannot overwrite variable'
@@ -3937,12 +4241,73 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
             if ($scenario -in @('skipped','notrun','empty','failed')) {
                 $outputText | Should -Match ([regex]::Escape('Pester did not report a complete unskipped pass.'))
             }
-            if ($scenario -in @('partial','duplicate')) {
+            if ($scenario -in @('partial','wrong-container')) {
                 $outputText | Should -Match ([regex]::Escape('Pester case, container, or test-file identity is incomplete.'))
             }
             if ($scenario -eq 'failed') {
                 $outputText | Should -Match ([regex]::Escape('fixture/failed-case'))
             }
+            if ($scenario -notin @('tampered','duplicatepath')) {
+                $ledger = Get-Content -Raw (Join-Path $workRoot "$coreRunId/repository-pester-case-inventory-v1.json") | ConvertFrom-Json
+                $ledger.terminalStatus | Should -BeExactly 'failed'
+                $ledger.complete | Should -Be $false
+            }
+            if ($scenario -eq 'missing-result') { $outputText | Should -Match 'Pester worker result.*missing or invalid' }
+            if ($scenario -eq 'malformed-result') { $outputText | Should -Match 'Worker result count is invalid: TotalCount' }
+            if ($scenario -eq 'nonzero') { $outputText | Should -Match 'Pester worker.*exit code 17' }
+            if ($scenario -eq 'timeout') { $outputText | Should -Match 'Pester workers exceeded the repository-pester deadline' }
+            if ($scenario -eq 'cleanup-budget') {
+                @(Get-ChildItem -LiteralPath (Join-Path $workRoot 'worker-markers')).Count | Should -Be 3
+                $processResult.status | Should -BeExactly 'failed'
+                $ledger.errors | Should -Contain 'Pester workers exceeded the repository-pester deadline.'
+                @($ledger.errors | Where-Object { $_ -match '^Pester worker output pipes did not close' }).Count | Should -Be 3
+            }
+            if ($scenario -eq 'baseline-drift') {
+                $ledger.caseExecutionCount | Should -Be 1
+                ($ledger.errors -join "`n") | Should -Match 'missing=2.*fixture/baseline-only.*extra=1.*fixture/passes'
+                ($ledger.errors -join "`n") | Should -Not -Match ('x' * 200)
+            }
+            if ($scenario -eq 'baseline-error') { ($ledger.errors -join "`n") | Should -Match 'baseline.*fixture discovery failed' }
+            if ($scenario -eq 'baseline-file-drift') { ($ledger.errors -join "`n") | Should -Match 'baseline.*file inventory' }
+            if ($scenario -eq 'real-hidden') {
+                ($ledger.errors -join "`n") | Should -Match "Pester worker 'Fixture.Tests.ps1' failed with exit code [1-9]"
+                $ledger.testFileInventory | Should -Contain 'Fixture.Tests.ps1'
+                $outputText | Should -Not -Match 'Pester worker test path is invalid'
+            }
+            if ($scenario -eq 'real-cross-file-discovery') {
+                $ledger.caseExecutionCount | Should -Be 2
+                ($ledger.errors -join "`n") | Should -Match 'missing=1.*dependent.is visible only in full discovery.*extra=0'
+            }
+            if ($scenario -eq 'inherited-pipe') {
+                $outputText | Should -Match 'descendant-holds-pipe'
+                $outputText | Should -Match 'fixture-cleanup-attempt parent-exited=True'
+                $ledger.errors | Should -Contain 'Pester workers exceeded the repository-pester deadline.'
+                $inheritedPipeTimer.Elapsed.TotalSeconds | Should -BeLessThan 18
+                $ledger.caseExecutionCount | Should -Be 0
+            }
+            if ($scenario -in @('deadline-at-completion','deadline-after-loop')) {
+                $ledger.errors | Should -Contain 'Pester workers exceeded the repository-pester deadline.'
+                $ledger.caseExecutionCount | Should -Be ([int]($scenario -eq 'deadline-after-loop'))
+            }
+            if ($scenario -eq 'output-quota') { $outputText | Should -Match 'Pester worker output quota exceeded' }
+            if ($scenario -eq 'hard-linked-result') { $outputText | Should -Match 'Worker result must be a regular file' }
+            $expectedIdentityError = switch ($scenario) {
+                'duplicate-discovery' { 'Pester discovery case identity contains duplicates.' }
+                'duplicate-execution' { 'Pester execution case identity contains duplicates.' }
+                'different-identities' { 'Pester discovery and execution case identities differ.' }
+                'missing-discovered-file' { 'Pester discovered case file inventory is incomplete.' }
+            }
+            if ($expectedIdentityError) {
+                if ($scenario -eq 'duplicate-discovery') {
+                    $ledger.errors.Count | Should -Be 2
+                    $ledger.errors[0] | Should -BeExactly $expectedIdentityError
+                    $ledger.errors[1] | Should -Match 'missing=1.*fixture/second.*extra=0.*duplicate entries=1'
+                } else {
+                    ($ledger.errors -join '|') | Should -BeExactly $expectedIdentityError
+                }
+            }
+            if ($scenario -eq 'snapshot-changed') { $outputText | Should -Match 'candidate snapshot' }
+            if ($scenario -eq 'closure-changed') { $outputText | Should -Match 'Verified Pester closure bytes changed' }
         }
     }
 

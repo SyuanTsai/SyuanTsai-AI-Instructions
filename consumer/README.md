@@ -8,6 +8,14 @@ The formal workflow uses `pull_request_target` so a pull request cannot replace 
 
 Remote App, environment, Actions event-policy, and ruleset settings are user-controlled prerequisites. Repository files alone do not establish remote merge enforcement, and no repository may claim enforcement until the App checks and ruleset source restrictions described below are active.
 
+## Pester worker trust boundary
+
+The `repository-pester` check inventories the full `tests` tree, including hidden files and directories, and matches `*.Tests.ps1` case-insensitively on every platform. Core independently checks the three file inventories against the candidate snapshot.
+
+Before starting workers, the coordinator runs discovery across the full tree in one process. It compares the resulting case identities with the merged worker inventory and fails the gate when discovery fails or the inventories differ. Files containing `#pester:no-parallel` run alone. The marker is case-insensitive.
+
+Workers and the coordinator run under the same runner account. Core records `same-account-adversarial-writer-out-of-scope` in `processOwnership`. A same-account process can replace a worker result or temporarily alter candidate files. The coordinator validates results read from a single open stream and rejects reparse points and links reported by the filesystem provider. Comparing snapshot hashes before and after the run detects persistent changes. On Unix the provider checks link metadata by path, so the checks can race with a same-account writer. The coordinator attempts to kill each worker tree and uses one shared deadline to wait for worker exit and inherited pipes. The outer Core supervisor owns the process tree if a worker exits before its descendants.
+
 ## Temporary `@skill-tools/core` Windows path patch
 
 The resolver applies a narrowly pinned patch to `@skill-tools/core` 0.2.2 after npm installation. That release compares resolved Windows paths against a literal `/` suffix, so it drops every `SKILL.md` file reference on Windows. Without the patch, Progressive Disclosure scores 8/15 on Windows instead of 15/15, and the `file-reference-exists` rule incorrectly accepts missing references on Windows.

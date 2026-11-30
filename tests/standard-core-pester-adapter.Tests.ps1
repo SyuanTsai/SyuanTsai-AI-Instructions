@@ -461,6 +461,36 @@ catch {
     }
 
     Context 'Pure test-file selection' {
+        # Scenario: 快照含有隱藏目錄、隱藏測試檔及混合大小寫副檔名。
+        # Purpose: Core 獨立核對協調者的三份清冊，缺檔、重複路徑或大小寫不同一律失敗。
+        It 'UnitT05_rechecks_hidden_and_mixed_case_consumer_test_file_inventories' {
+            $runnerPath = Join-Path $script:RepositoryRoot 'scripts/Invoke-StandardValidation.ps1'
+            $tokens = $null
+            $parseErrors = $null
+            $runnerAst = [Management.Automation.Language.Parser]::ParseFile($runnerPath,[ref]$tokens,[ref]$parseErrors)
+            $parseErrors.Count | Should -Be 0
+            $inventoryAssertion = $runnerAst.Find({param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -ceq 'Assert-StandardCorePesterTestFileInventory'
+            },$true)
+            . ([scriptblock]::Create($inventoryAssertion.Extent.Text))
+            $files = @('.hidden/Example.Tests.ps1','.Secret.Tests.ps1','Foo.tests.ps1')
+            $snapshotInventory = @($files | ForEach-Object { @{path="tests/$_"} }) +
+                @(@{path='tests/TestSupport.ps1'},@{path='scripts/Outside.Tests.ps1'})
+            $inventories = @('testFileInventory','containerFileInventory','discoveredCaseFileInventory')
+            $cases = [pscustomobject]@{testFileInventory=$files; containerFileInventory=$files; discoveredCaseFileInventory=$files}
+            { Assert-StandardCorePesterTestFileInventory $cases $snapshotInventory } | Should -Not -Throw
+            foreach ($field in $inventories) {
+                foreach ($wrongInventory in @(@($files[0],$files[1]),@($files[0],$files[0],$files[2]),
+                        @($files[0],$files[1],'Foo.Tests.ps1'))) {
+                    $cases.$field = $wrongInventory
+                    { Assert-StandardCorePesterTestFileInventory $cases $snapshotInventory } |
+                        Should -Throw 'FAILED|Source Pester complete test-file inventory differs.'
+                }
+                $cases.$field = $files
+            }
+        }
+
         # Scenario: A discovered inventory contains files in an order different from the requested subset.
         # Purpose: Keep exact selection stable, preserve a one-item array, and retain full discovery for an empty selection.
         It 'UnitT10_selects_exact_discovered_names_in_stable_order' {

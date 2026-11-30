@@ -11,14 +11,37 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-function Read-ConsumerJson([string]$Path) {
-    $bytes = [IO.File]::ReadAllBytes($Path)
+function Assert-ConsumerJsonKeys([Text.Json.JsonElement]$Object) {
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($property in $Object.EnumerateObject()) {
+        if (-not $seen.Add($property.Name)) { throw 'Consumer JSON has duplicate keys.' }
+    }
+}
+
+function Read-ConsumerJson([string]$Path, [switch]$WorkerResult) {
+    if ($WorkerResult) {
+        # 先排除已知的連結，再用同一個已開啟的串流擷取結果。Windows 開啟期間禁止寫入及替換。
+        Assert-ConsumerPesterResultFile $Path
+        $stream = [IO.FileStream]::new($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        try {
+            Assert-ConsumerPesterResultFile $Path
+            $bytes = [byte[]]::new([int]$stream.Length)
+            $stream.ReadExactly($bytes,0,$bytes.Length)
+            if ($stream.ReadByte() -ne -1) { throw 'Worker result changed length while being read.' }
+        } finally { $stream.Dispose() }
+    } else { $bytes = [IO.File]::ReadAllBytes($Path) }
     if ($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191) { throw 'Consumer JSON must not contain a UTF-8 BOM.' }
     $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
     $document = [Text.Json.JsonDocument]::Parse($text)
     try {
-        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($property in $document.RootElement.EnumerateObject()) { if (-not $seen.Add($property.Name)) { throw 'Consumer JSON has duplicate keys.' } }
+        Assert-ConsumerJsonKeys $document.RootElement
+        if ($WorkerResult) {
+            foreach ($property in $document.RootElement.EnumerateObject()) {
+                if ($property.Name -cnotin @('discoveryCases','executionCases') -or
+                    $property.Value.ValueKind -ne [Text.Json.JsonValueKind]::Array) { continue }
+                foreach ($case in $property.Value.EnumerateArray()) { Assert-ConsumerJsonKeys $case }
+            }
+        }
     } finally { $document.Dispose() }
     $text | ConvertFrom-Json -Depth 50 -ErrorAction Stop
 }
@@ -120,8 +143,12 @@ function Get-ConsumerSnapshotRows([string]$Root) {
     sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}})
     @($rows|Sort-Object -Property path -CaseSensitive)
 }
-function New-ConsumerPesterCase($Test,[string]$TestRoot,[string[]]$TestFiles) {
-    if($Test.ScriptBlock-isnot[scriptblock]-or[string]::IsNullOrWhiteSpace([string]$Test.ExpandedPath)){throw `
+function Get-ConsumerPesterIdentity([string]$File, [int]$Offset, [string]$ExpandedPath) {
+    $tuple = ConvertTo-Json -InputObject ([object[]]@($File.ToUpperInvariant(),$Offset,$ExpandedPath)) -Depth 3 -Compress
+    [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($tuple))
+}
+function New-ConsumerPesterCase($Test,[string]$TestRoot,[string[]]$TestFiles,[string]$ExpandedPath=$Test.ExpandedPath) {
+    if($Test.ScriptBlock-isnot[scriptblock]-or[string]::IsNullOrWhiteSpace($ExpandedPath)){throw `
         'Pester case has no source block or expanded identity.'}
     $extent=$Test.ScriptBlock.Ast.Extent
     $full=[IO.Path]::GetFullPath([string]$extent.File)
@@ -133,19 +160,395 @@ function New-ConsumerPesterCase($Test,[string]$TestRoot,[string[]]$TestFiles) {
         $TestFiles -cnotcontains $relative -or $extent.StartOffset -lt 0 -or
         [string]$Test.Result -cnotin @('Passed','Failed','Skipped','Inconclusive','NotRun')
     ) { throw 'Pester case source or result is outside the complete suite.' }
-    $tuple=ConvertTo-Json -InputObject ([object[]]@($relative.ToUpperInvariant(),[int]$extent.StartOffset,[string]$Test.ExpandedPath))-Depth 3 -Compress
-    [pscustomobject]@{identity=[Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($tuple))
+    [pscustomobject]@{identity=Get-ConsumerPesterIdentity $relative $extent.StartOffset $ExpandedPath
     sourceFile=$relative
     sourceStartOffset=[int]$extent.StartOffset
     sourceStartLine=[int]$extent.StartLineNumber
-    expandedPath=[string]$Test.ExpandedPath
+    expandedPath=$ExpandedPath
     result=[string]$Test.Result
     identityError=$null}
 }
 
+$pesterCountFields = @('TotalCount','PassedCount','FailedCount','SkippedCount','InconclusiveCount','NotRunCount',
+    'FailedBlocksCount','FailedContainersCount')
+
+function Assert-ConsumerPesterWorkerDirectory([string]$Directory, [string]$RunRoot) {
+    if ([IO.Path]::GetDirectoryName($Directory) -cne $RunRoot -or
+        [IO.Path]::GetFileName($Directory) -cnotmatch '^repository-pester-workers-[0-9a-f]{32}$') {
+        throw 'Pester worker results are outside the run-owned directory.'
+    }
+    $item = Get-Item -LiteralPath $Directory -Force
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Pester worker result directory is invalid.'
+    }
+}
+
+function Invoke-VerifiedConsumerPester([string]$Path, [string]$Manifest, [switch]$DiscoveryOnly) {
+    Import-Module -Name $Manifest -Force -ErrorAction Stop
+    $loadedPester = Get-Module Pester | Select-Object -First 1
+    if ($null -eq $loadedPester -or [string]$loadedPester.Version -cne $PesterVersion) {
+        throw 'Verified runtime did not load Pester 6.2.0.'
+    }
+    $configuration = New-PesterConfiguration
+    # Pester 將 Run.Path 當成萬用字元路徑，需跳脫實際檔名中的特殊字元。
+    $testPath = [WildcardPattern]::Escape($Path)
+    $configuration.Run.Path = $testPath
+    $configuration.Run.SkipRun = [bool]$DiscoveryOnly
+    $configuration.Run.PassThru = $true
+    $configuration.Run.RepoRoot = $candidateRoot
+    $configuration.Output.Verbosity = 'None'
+    $configuration.TestRegistry.Enabled = $false
+    Invoke-Pester -Configuration $configuration
+}
+
+function Get-ConsumerPesterContainerFiles($Result, [string]$TestRoot) {
+    foreach ($container in $Result.Containers) {
+        $name = if ($null -ne $container.PSObject.Properties['Name']) { [string]$container.Name } else { [string]$container.Item }
+        [IO.Path]::GetRelativePath($TestRoot,[IO.Path]::GetFullPath($name)).Replace('\','/')
+    }
+}
+
+function Get-ConsumerPesterDiscoveryExpandedPath($Test, [Management.Automation.PSModuleInfo]$PesterModule) {
+    if ($Test.ExpandedPath -notlike '*<*') { return $Test.ExpandedPath }
+    # Pester 6.2.0 的 SkipRun 保留名稱樣板。沿用同版 Pester 為未執行案例提供的名稱展開，
+    # 並帶入探索時已存在的父層資料。只有執行階段才提供的值仍會在後續身分比對中驗證。
+    $PesterModule.Invoke({
+        param($DiscoveredTest)
+        $expander = {
+            param($NodeName, $NodeData)
+            Expand-NameForSkippedTest -Name $NodeName -Data $NodeData -FormatNicelyForTemplate ${function:Format-NicelyForTemplate}
+        }
+        $parts = [Collections.Generic.List[string]]::new()
+        $node = $DiscoveredTest
+        while ($null -ne $node -and -not ($node -is [Pester.Block] -and $node.IsRoot)) {
+            $name = $node.Name
+            if ($name -like '*<*') {
+                $dataContext = @{}
+                $ancestor = $node
+                while ($null -ne $ancestor) {
+                    if ($null -ne $ancestor.Data -or $ancestor.GroupId) {
+                        Add-DataToContext -Destination $dataContext -Data $ancestor.Data
+                    }
+                    $ancestor = if ($ancestor -is [Pester.Test]) { $ancestor.Block } else { $ancestor.Parent }
+                }
+                $variables = [Collections.Generic.List[Management.Automation.PSVariable]]::new()
+                foreach ($binding in $dataContext.GetEnumerator()) {
+                    if ($binding.Key -cne '_') {
+                        $variables.Add([Management.Automation.PSVariable]::new($binding.Key,$binding.Value))
+                    }
+                }
+                $name = [string]$expander.InvokeWithContext($null,$variables,@($name,$dataContext['_']))[0]
+            }
+            $parts.Add($name)
+            $node = if ($node -is [Pester.Test]) { $node.Block } else { $node.Parent }
+        }
+        $parts.Reverse()
+        $parts -join '.'
+    }, $Test)
+}
+
+function Get-ConsumerPesterDiscoveryBaseline([string]$Manifest, [string[]]$TestFiles) {
+    $environmentBefore = [Environment]::GetEnvironmentVariables('Process')
+    Push-Location -LiteralPath $candidateRoot
+    try {
+        $result = Invoke-VerifiedConsumerPester $testRoot $Manifest -DiscoveryOnly
+        if ($result.Result -ceq 'Failed' -or $result.FailedCount -ne 0 -or $result.FailedBlocksCount -ne 0 -or
+            $result.FailedContainersCount -ne 0) { throw 'Pester reported discovery failures.' }
+        $expectedFiles = [Collections.Generic.HashSet[string]]::new($TestFiles,[StringComparer]::Ordinal)
+        $containers = @(Get-ConsumerPesterContainerFiles $result $testRoot)
+        $caseFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $cases = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        $module = Get-Module Pester | Select-Object -First 1
+        foreach ($test in $result.Tests) {
+            $expandedPath = Get-ConsumerPesterDiscoveryExpandedPath $test $module
+            $case = New-ConsumerPesterCase $test $testRoot $TestFiles $expandedPath
+            if (-not $cases.TryAdd($case.identity,$case.expandedPath)) { throw 'Duplicate case identity in full discovery.' }
+            [void]$caseFiles.Add($case.sourceFile)
+        }
+    } finally {
+        # 完整探索會執行檔案的頂層程式碼。逐檔 worker 需從同一份原始環境各自開始。
+        foreach ($name in [Environment]::GetEnvironmentVariables('Process').Keys) {
+            if (-not $environmentBefore.Contains($name)) { [Environment]::SetEnvironmentVariable($name,$null,'Process') }
+        }
+        foreach ($name in $environmentBefore.Keys) {
+            if ([Environment]::GetEnvironmentVariable($name,'Process') -cne $environmentBefore[$name]) {
+                [Environment]::SetEnvironmentVariable($name,$environmentBefore[$name],'Process')
+            }
+        }
+        Pop-Location
+    }
+    if ($containers.Count -ne $TestFiles.Count -or -not $expectedFiles.SetEquals([string[]]$containers) -or
+        -not $caseFiles.SetEquals($expectedFiles)) { throw 'Full discovery file inventory differs from the complete tests tree.' }
+    if ($cases.Count -ne $result.TotalCount) { throw 'Full discovery case count differs from Pester totals.' }
+    ,$cases
+}
+
+function Get-ConsumerPesterIdentityDifference($Baseline, $Discovery, $DiscoverySet) {
+    $missing = 0
+    $extra = 0
+    $missingExamples = [Collections.Generic.List[string]]::new()
+    $extraExamples = [Collections.Generic.List[string]]::new()
+    foreach ($entry in $Baseline.GetEnumerator()) {
+        if ($DiscoverySet.Contains($entry.Key)) { continue }
+        $missing++
+        if ($missingExamples.Count -lt 3) { $missingExamples.Add($entry.Value.Substring(0,[Math]::Min(120,$entry.Value.Length))) }
+    }
+    $extraIdentities = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($case in $Discovery) {
+        if ($Baseline.ContainsKey($case.identity) -or -not $extraIdentities.Add($case.identity)) { continue }
+        $extra++
+        if ($extraExamples.Count -lt 3) {
+            $extraExamples.Add($case.expandedPath.Substring(0,[Math]::Min(120,$case.expandedPath.Length)))
+        }
+    }
+    $missingPaths = ConvertTo-Json -InputObject $missingExamples.ToArray() -Compress
+    $extraPaths = ConvertTo-Json -InputObject $extraExamples.ToArray() -Compress
+    $duplicates = $Discovery.Count - $DiscoverySet.Count
+    "Pester worker discovery differs from full baseline: missing=$missing $missingPaths; extra=$extra $extraPaths; duplicate entries=$duplicates."
+}
+
+function Invoke-ConsumerPesterFile([string]$File, [string]$ResultPath, [string]$Manifest) {
+    Assert-ConsumerPesterWorkerDirectory ([IO.Path]::GetDirectoryName($ResultPath)) $runRoot
+    if ([IO.Path]::GetFileName($ResultPath) -cnotmatch '^worker-[0-9a-f]{32}\.json$') { throw 'Pester worker result path is invalid.' }
+    $testPath = [IO.Path]::GetFullPath((Join-Path $testRoot $File))
+    if (-not (Test-Within $testPath $testRoot) -or $File -inotlike '*.Tests.ps1' -or
+        [IO.Path]::GetRelativePath($testRoot,$testPath).Replace('\','/') -cne $File -or
+        -not (Test-Path -LiteralPath $testPath -PathType Leaf)) { throw 'Pester worker test path is invalid.' }
+
+    $result = Invoke-VerifiedConsumerPester $testPath $Manifest
+    $discovery = [Collections.Generic.List[object]]::new()
+    $execution = [Collections.Generic.List[object]]::new()
+    foreach ($test in $result.Tests) {
+        $case = New-ConsumerPesterCase $test $testRoot @($File)
+        $discovery.Add($case)
+        if ($test.Executed) { $execution.Add($case) }
+    }
+    $workerResult = [ordered]@{
+        testFile = $File
+        Result = [string]$result.Result
+        discoveryCases = $discovery.ToArray()
+        executionCases = $execution.ToArray()
+        containerFiles = @(Get-ConsumerPesterContainerFiles $result $testRoot)
+    }
+    foreach ($field in $pesterCountFields) { $workerResult[$field] = $result.$field }
+    Assert-ConsumerPesterWorkerDirectory ([IO.Path]::GetDirectoryName($ResultPath)) $runRoot
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($workerResult | ConvertTo-Json -Depth 10 -Compress) + "`n")
+    $stream = [IO.FileStream]::new($ResultPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try { $stream.Write($bytes); $stream.Flush($true) } finally { $stream.Dispose() }
+}
+
+function Assert-ConsumerPesterResultFile([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType) {
+        throw 'Worker result must be a regular file.'
+    }
+}
+
+function Read-ConsumerPesterWorkerResult($Job) {
+    $result = Read-ConsumerJson $Job.resultPath -WorkerResult
+    $fields = @('testFile','Result','discoveryCases','executionCases','containerFiles') + $pesterCountFields
+    if (@($result.PSObject.Properties.Name).Count -ne $fields.Count -or
+        @($fields | Where-Object { $_ -cnotin $result.PSObject.Properties.Name }).Count -ne 0 -or
+        $result.testFile -isnot [string] -or $result.testFile -cne $Job.file -or
+        $result.Result -isnot [string] -or $result.Result -cnotin @('Passed','Failed','Skipped','Inconclusive','NotRun')) {
+        throw 'Worker result has an invalid file binding or result.'
+    }
+    foreach ($field in $pesterCountFields) {
+        $count = $result.$field
+        if (($count -isnot [int] -and $count -isnot [long]) -or $count -lt 0 -or $count -gt [int]::MaxValue) {
+            throw "Worker result count is invalid: $field."
+        }
+    }
+    if ($result.containerFiles -isnot [array] -or @($result.containerFiles | Where-Object { $_ -isnot [string] }).Count -ne 0) {
+        throw 'Worker container inventory is malformed.'
+    }
+    $caseFields = @('identity','sourceFile','sourceStartOffset','sourceStartLine','expandedPath','result','identityError')
+    foreach ($field in @('discoveryCases','executionCases')) {
+        if ($result.$field -isnot [array]) { throw "Worker case inventory is malformed: $field." }
+        foreach ($case in $result.$field) {
+            if ($null -eq $case -or @($case.PSObject.Properties.Name).Count -ne $caseFields.Count -or
+                @($caseFields | Where-Object { $_ -cnotin $case.PSObject.Properties.Name }).Count -ne 0 -or
+                $case.sourceFile -isnot [string] -or $case.sourceFile -cne $Job.file -or
+                ($case.sourceStartOffset -isnot [int] -and $case.sourceStartOffset -isnot [long]) -or
+                $case.sourceStartOffset -lt 0 -or $case.sourceStartOffset -gt [int]::MaxValue -or
+                ($case.sourceStartLine -isnot [int] -and $case.sourceStartLine -isnot [long]) -or
+                $case.sourceStartLine -lt 1 -or $case.sourceStartLine -gt [int]::MaxValue -or
+                $case.expandedPath -isnot [string] -or [string]::IsNullOrWhiteSpace($case.expandedPath) -or
+                $case.result -isnot [string] -or $case.result -cnotin @('Passed','Failed','Skipped','Inconclusive','NotRun') -or
+                $null -ne $case.identityError -or $case.identity -isnot [string] -or
+                $case.identity -cne (Get-ConsumerPesterIdentity $case.sourceFile $case.sourceStartOffset $case.expandedPath)) {
+                throw "Worker case record is invalid: $field."
+            }
+        }
+    }
+    $result
+}
+
+function New-ConsumerPesterCapture([IO.StreamReader]$Reader) {
+    $buffer = [char[]]::new(8192)
+    [pscustomobject]@{
+        reader = $Reader
+        buffer = $buffer
+        text = [Text.StringBuilder]::new()
+        pending = $Reader.ReadAsync($buffer,0,$buffer.Length)
+    }
+}
+
+function Update-ConsumerPesterCapture($Capture, [int]$Limit) {
+    while ($null -ne $Capture.pending -and $Capture.pending.IsCompleted) {
+        $length = $Capture.pending.GetAwaiter().GetResult()
+        if ($length -eq 0) { $Capture.pending = $null; break }
+        if ($Capture.text.Length + $length -gt $Limit) { throw 'Pester worker output quota exceeded.' }
+        [void]$Capture.text.Append($Capture.buffer,0,$length)
+        $Capture.pending = $Capture.reader.ReadAsync($Capture.buffer,0,$Capture.buffer.Length)
+    }
+}
+
+function Start-ConsumerPesterWorker($Job, [string]$PowerShell, [string]$ScriptPath) {
+    $start = [Diagnostics.ProcessStartInfo]::new($PowerShell)
+    $start.WorkingDirectory = $candidateRoot
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    foreach ($argument in @('-NoProfile','-NonInteractive','-File',$ScriptPath,'-Mode','pester-file',
+            '-PesterReceiptSha256',$PesterReceiptSha256,'-PesterManifestSha256',$PesterManifestSha256,
+            '-PesterVersion',$PesterVersion)) {
+        $start.ArgumentList.Add($argument)
+    }
+    foreach ($name in @($start.Environment.Keys)) {
+        if ($name -match '(?i)(TOKEN|SECRET|PASSWORD|PRIVATE_KEY)') { [void]$start.Environment.Remove($name) }
+    }
+    $start.Environment['STANDARD_VALIDATION_PESTER_WORKER_FILE'] = $Job.file
+    $start.Environment['STANDARD_VALIDATION_PESTER_WORKER_RESULT'] = $Job.resultPath
+    try { $Job.process = [Diagnostics.Process]::Start($start) } finally { $start.Environment.Clear() }
+    $Job.stdout = New-ConsumerPesterCapture $Job.process.StandardOutput
+    $Job.stderr = New-ConsumerPesterCapture $Job.process.StandardError
+}
+
+function Close-ConsumerPesterWorker($Worker) {
+    try { $Worker.process.StandardOutput.Dispose() }
+    finally {
+        try { $Worker.process.StandardError.Dispose() }
+        finally {
+            $Worker.process.Dispose()
+            $Worker.process = $null
+        }
+    }
+}
+
+function Invoke-ConsumerPesterWorkers([object[]]$Jobs, [DateTimeOffset]$Deadline, [int]$OutputLimit,
+    [Collections.Generic.List[string]]$Errors) {
+    $queue = @($Jobs | Sort-Object -Property @{Expression='size';Descending=$true},ordinal)
+    $parallelism = [Math]::Min(3,$Jobs.Count)
+    $powerShell = (Get-Process -Id $PID).Path
+    $scriptPath = $PSCommandPath
+    $active = [Collections.Generic.List[object]]::new()
+    $next = 0
+    $endsWithNewline = $true
+    $deadlineError = 'Pester workers exceeded the repository-pester deadline.'
+    try {
+        :workerLoop while ($next -lt $queue.Count -or $active.Count -gt 0) {
+            if ([DateTimeOffset]::UtcNow -ge $Deadline) { break }
+            while ($active.Count -lt $parallelism -and $next -lt $queue.Count -and [DateTimeOffset]::UtcNow -lt $Deadline) {
+                $worker = $queue[$next]
+                if ($active.Count -gt 0 -and ($worker.exclusive -or $active[0].exclusive)) { break }
+                $next++
+                $active.Add($worker)
+                Start-ConsumerPesterWorker $worker $powerShell $scriptPath
+            }
+            foreach ($worker in $active.ToArray()) {
+                Update-ConsumerPesterCapture $worker.stdout $OutputLimit
+                Update-ConsumerPesterCapture $worker.stderr $OutputLimit
+                if (-not $worker.process.HasExited -or $null -ne $worker.stdout.pending -or $null -ne $worker.stderr.pending) { continue }
+                $stdout = $worker.stdout.text.ToString()
+                if ($stdout.Length -gt 0) {
+                    [Console]::Out.Write($stdout)
+                    $endsWithNewline = $stdout.EndsWith("`n")
+                }
+                [Console]::Error.Write($worker.stderr.text.ToString())
+                $worker.exitCode = $worker.process.ExitCode
+                Close-ConsumerPesterWorker $worker
+                if ([DateTimeOffset]::UtcNow -ge $Deadline) { break workerLoop }
+                $worker.finished = $true
+                $worker.stdout = $null
+                $worker.stderr = $null
+                [void]$active.Remove($worker)
+            }
+            if ($active.Count -gt 0 -and ($active.Count -ge $parallelism -or $next -eq $queue.Count -or
+                $active[0].exclusive -or $queue[$next].exclusive)) {
+                Start-Sleep -Milliseconds 20
+            }
+        }
+    } catch {
+        $Errors.Add("Pester worker could not run: $($_.Exception.Message)")
+    } finally {
+        # 先向所有 worker 送出停止，再共用一次等待時間，保留寫出失敗清冊的時間。
+        $cleanupTimer = [Diagnostics.Stopwatch]::StartNew()
+        $cleanupLimitMilliseconds = 500
+        foreach ($worker in $active) {
+            if ($null -eq $worker.process) { continue }
+            try {
+                # 直接子行程可能已退出，但其後代仍可能持有管線。錯誤路徑仍嘗試停止整棵行程樹。
+                $worker.process.Kill($true)
+            } catch {
+                $Errors.Add("Pester worker cleanup failed for '$($worker.file)': $($_.Exception.Message)")
+            }
+        }
+        foreach ($worker in $active) {
+            if ($null -eq $worker.process) { continue }
+            try {
+                $remaining = [Math]::Max(0, $cleanupLimitMilliseconds - $cleanupTimer.ElapsedMilliseconds)
+                if (-not $worker.process.WaitForExit([int]$remaining)) { $Errors.Add("Pester worker did not stop: $($worker.file).") }
+                $captures = @($worker.stdout,$worker.stderr | Where-Object { $null -ne $_ })
+                do {
+                    foreach ($capture in $captures) {
+                        try { Update-ConsumerPesterCapture $capture $OutputLimit }
+                        catch {
+                            $Errors.Add("Pester worker output cleanup failed for '$($worker.file)': $($_.Exception.Message)")
+                            $capture.pending = $null
+                        }
+                    }
+                    $captures = @($captures | Where-Object { $null -ne $_.pending })
+                    $remaining = $cleanupLimitMilliseconds - $cleanupTimer.ElapsedMilliseconds
+                    if ($captures.Count -gt 0 -and $remaining -gt 0) { Start-Sleep -Milliseconds ([Math]::Min(10,$remaining)) }
+                } while ($captures.Count -gt 0 -and $cleanupTimer.ElapsedMilliseconds -lt $cleanupLimitMilliseconds)
+                if ($captures.Count -gt 0) {
+                    $Errors.Add("Pester worker output pipes did not close: $($worker.file).")
+                }
+            } catch {
+                $Errors.Add("Pester worker cleanup failed for '$($worker.file)': $($_.Exception.Message)")
+            } finally {
+                try {
+                    if ($null -ne $worker.stdout) { [Console]::Out.Write($worker.stdout.text.ToString()) }
+                    if ($null -ne $worker.stderr) { [Console]::Error.Write($worker.stderr.text.ToString()) }
+                } finally {
+                    try { Close-ConsumerPesterWorker $worker }
+                    catch { $Errors.Add("Pester worker resource disposal failed for '$($worker.file)': $($_.Exception.Message)") }
+                }
+            }
+        }
+    }
+    if (-not $endsWithNewline) { [Console]::Out.WriteLine() }
+    if ([DateTimeOffset]::UtcNow -ge $Deadline) { $Errors.Add($deadlineError) }
+}
+
 try {
-    if ([string]::IsNullOrWhiteSpace($Mode) -or $Mode -notin @('general','pester')) {
+    if ([string]::IsNullOrWhiteSpace($Mode) -or $Mode -notin @('general','pester','pester-file')) {
         throw 'Repository check Mode must be general or pester.'
+    }
+    $Mode=$Mode.ToLowerInvariant()
+    if ($Mode -ceq 'pester-file') {
+        $workerFile = $env:STANDARD_VALIDATION_PESTER_WORKER_FILE
+        $workerResultPath = $env:STANDARD_VALIDATION_PESTER_WORKER_RESULT
+        if ([string]::IsNullOrWhiteSpace($workerFile) -or [string]::IsNullOrWhiteSpace($workerResultPath)) {
+            throw 'Pester worker is not bound by its coordinator.'
+        }
+        # 啟動測試前，移除只供協調者與 worker 交換的路徑。
+        [Environment]::SetEnvironmentVariable('STANDARD_VALIDATION_PESTER_WORKER_FILE',$null,'Process')
+        [Environment]::SetEnvironmentVariable('STANDARD_VALIDATION_PESTER_WORKER_RESULT',$null,'Process')
     }
     foreach ($name in @('PesterReceiptSha256','PesterManifestSha256')) {
         $value=[string](Get-Variable -Name $name -ValueOnly)
@@ -156,8 +559,7 @@ try {
     if ($PSBoundParameters.ContainsKey('PesterVersion') -and $PesterVersion -cne '6.2.0') {
         throw 'Repository check PesterVersion must be 6.2.0.'
     }
-    $Mode=$Mode.ToLowerInvariant()
-    if($Mode-ceq'pester'){
+    if($Mode -cin @('pester','pester-file')){
         foreach($name in @('PesterReceiptSha256','PesterManifestSha256','PesterVersion')){
             if([string]::IsNullOrWhiteSpace([string](Get-Variable -Name $name -ValueOnly))){
                 throw "Repository check $name is required when Mode is pester."
@@ -171,7 +573,7 @@ try {
     foreach ($name in [Environment]::GetEnvironmentVariables('Process').Keys) {
         if ([string]$name -match '(?i)(TOKEN|SECRET|PASSWORD|PRIVATE_KEY)') { [Environment]::SetEnvironmentVariable([string]$name, $null, 'Process') }
     }
-    Add-ConsumerGitConfiguration
+    if ($Mode -cne 'pester-file') { Add-ConsumerGitConfiguration }
     $candidateRoot = [IO.Path]::GetFullPath((Get-Location).Path)
     $config = Read-ConsumerJson (Join-Path $candidateRoot 'config/consumer-gate.json')
     $activeSkills=@([string]$env:STANDARD_VALIDATION_CORE_SKILLS -split ';'|Where-Object{-not[string]::IsNullOrWhiteSpace([string]$_)})
@@ -244,56 +646,162 @@ try {
     if ($pesterChecks.Count -ne 1) { throw 'Pester repository check must be declared exactly once.' }
     $runtimeRoot = Split-Path -Parent $PSScriptRoot
     $workRoot=Split-Path -Parent $runtimeRoot
+    $runRoot=Split-Path -Parent $candidateRoot
+    $runId=[string]$env:STANDARD_VALIDATION_CORE_RUN_ID
+    if ([IO.Path]::GetFileName($runRoot) -cne $runId -or [IO.Path]::GetFileName($candidateRoot) -cne 'candidate') {
+        throw 'Pester case inventory is outside the canonical run root.'
+    }
     if ($PesterVersion -cne '6.2.0') { throw 'Verified Pester version differs from setup.' }
     $pesterManifest=Assert-PesterClosure $workRoot $PesterReceiptSha256 $PesterManifestSha256 $PesterVersion
     if(@(Get-Module Pester).Count-ne0){throw 'Verified Pester must not already be loaded.'}
-    Import-Module -Name $pesterManifest -Force -ErrorAction Stop
-    $loadedPester = Get-Module Pester | Select-Object -First 1
-    if ($null -eq $loadedPester -or [string]$loadedPester.Version -cne $PesterVersion) { throw 'Verified runtime did not load Pester 6.2.0.' }
     if ($pesterChecks.Count -ne 1 -or [string]$pesterChecks[0].path -cne 'tests') { throw 'Pester check must declare the complete tests path exactly once.' }
-    $configuration = New-PesterConfiguration
     $testRoot=Join-Path $candidateRoot 'tests'
     if(-not(Test-Path -LiteralPath $testRoot -PathType Container)){throw 'Complete tests tree is missing.'}
-    $testFiles=@(Get-ChildItem -LiteralPath $testRoot -Recurse -File -Filter '*.Tests.ps1' |
-            ForEach-Object { [IO.Path]::GetRelativePath($testRoot,$_.FullName).Replace('\','/') } |
-            Sort-Object -CaseSensitive)
+    if ($Mode -ceq 'pester-file') {
+        Invoke-ConsumerPesterFile $workerFile $workerResultPath $pesterManifest
+        exit 0
+    }
+
+    $deadline = [DateTimeOffset]::MaxValue
+    if ($env:STANDARD_VALIDATION_CORE_PESTER_DEADLINE_UTC) {
+        $deadline = [DateTimeOffset]::ParseExact($env:STANDARD_VALIDATION_CORE_PESTER_DEADLINE_UTC,'o',
+            [Globalization.CultureInfo]::InvariantCulture)
+    }
+    $closureShaBefore = (Read-ConsumerJson (Join-Path $workRoot 'source-tools/receipt-pester.json')).installedClosureSha256
+    $testEntries = Get-ChildItem -LiteralPath $testRoot -Force -Recurse -File | Where-Object { $_.Name -ilike '*.Tests.ps1' }
+    $filesByName = [Collections.Generic.SortedDictionary[string,IO.FileInfo]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $testEntries) {
+        $filesByName.Add([IO.Path]::GetRelativePath($testRoot,$entry.FullName).Replace('\','/'),$entry)
+    }
+    $testFiles = @($filesByName.Keys)
     if($testFiles.Count-lt1){throw 'Complete tests tree contains no Pester test file.'}
+    # Core 的 processOwnership 將同帳號的惡意寫入者排除於信任邊界之外。
+    # 批次前後雜湊只能偵測持續的變更，無法證明每個 worker 讀到相同快照，也無法認證其結果檔。
     $beforeSnapshot=Get-ConsumerSnapshotRows $candidateRoot
     $beforeSnapshotSha=Get-ConsumerTextSha256 (ConvertTo-Json -InputObject $beforeSnapshot -Depth 3 -Compress)
-    $configuration.Run.Path = $testRoot
-    $configuration.Run.PassThru = $true
-    $configuration.Run.RepoRoot = $candidateRoot
-    $configuration.Output.Verbosity = 'None'
-    $configuration.TestRegistry.Enabled = $false
-    $result = Invoke-Pester -Configuration $configuration
-    $discovery=@($result.Tests|ForEach-Object{New-ConsumerPesterCase $_ $testRoot $testFiles})
-    $execution=@($result.Tests|Where-Object{[bool]$_.Executed}|ForEach-Object{New-ConsumerPesterCase $_ $testRoot $testFiles})
-    $containerFiles=@($result.Containers|ForEach-Object{$name=if($null-ne$_.PSObject.Properties['Name']){[string]$_.Name}else{[string]$_.Item}
-    [IO.Path]::GetRelativePath($testRoot,[IO.Path]::GetFullPath($name)).Replace('\','/')}|Sort-Object -Unique -CaseSensitive)
-    $discoveredFiles=@($discovery | ForEach-Object { $_.sourceFile } | Sort-Object -Unique -CaseSensitive)
-    $identities=@($execution | ForEach-Object { $_.identity })
-    $identitySet=@($identities|Select-Object -Unique)
-    $afterManifest=Assert-PesterClosure $workRoot $PesterReceiptSha256 $PesterManifestSha256 $PesterVersion
-    $afterSnapshot=Get-ConsumerSnapshotRows $candidateRoot
-    $afterSnapshotSha=Get-ConsumerTextSha256 (ConvertTo-Json -InputObject $afterSnapshot -Depth 3 -Compress)
     $errors=[Collections.Generic.List[string]]::new()
-    if($afterManifest-cne$pesterManifest-or$afterSnapshotSha-cne$beforeSnapshotSha){$errors.Add('Pester changed its verified closure or candidate snapshot.')}
+    $baseline = $null
+    try { $baseline = Get-ConsumerPesterDiscoveryBaseline $pesterManifest $testFiles }
+    catch { $errors.Add("Pester full discovery baseline failed: $($_.Exception.Message)") }
+    $workerDirectory = Join-Path $runRoot ('repository-pester-workers-' + [guid]::NewGuid().ToString('N'))
+    $jobs = @(for ($index = 0; $index -lt $testFiles.Count; $index++) {
+        $file = $testFiles[$index]
+        [pscustomobject]@{
+            file = $file
+            size = $filesByName[$file].Length
+            ordinal = $index
+            exclusive = $false
+            # 路徑只透過 worker 的環境傳遞，測試不必知道結果檔名。
+            resultPath = Join-Path $workerDirectory ('worker-' + [guid]::NewGuid().ToString('N') + '.json')
+            process = $null
+            stdout = $null
+            stderr = $null
+            finished = $false
+            exitCode = $null
+        }
+    })
+    $workerDirectoryValid = $false
+    try {
+        foreach ($job in $jobs) {
+            $contents = [IO.File]::ReadAllText($filesByName[$job.file].FullName)
+            $job.exclusive = $contents.IndexOf('#pester:no-parallel',[StringComparison]::OrdinalIgnoreCase) -ge 0
+        }
+        $null = New-Item -Path $workerDirectory -ItemType Directory
+        Assert-ConsumerPesterWorkerDirectory $workerDirectory $runRoot
+        Invoke-ConsumerPesterWorkers $jobs $deadline 1MB $errors
+        Assert-ConsumerPesterWorkerDirectory $workerDirectory $runRoot
+        $workerDirectoryValid = $true
+        $resultNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($job in $jobs) { [void]$resultNames.Add([IO.Path]::GetFileName($job.resultPath)) }
+        $actualNames = @(Get-ChildItem -LiteralPath $workerDirectory -Force | ForEach-Object { $_.Name })
+        if (-not $resultNames.SetEquals([string[]]$actualNames)) {
+            $errors.Add('Pester worker result file inventory is incomplete or contains extra files.')
+        }
+    } catch {
+        $errors.Add("Pester worker result directory could not be validated: $($_.Exception.Message)")
+    }
+
+    $closureShaAfter = $null
+    try {
+        $afterManifest = Assert-PesterClosure $workRoot $PesterReceiptSha256 $PesterManifestSha256 $PesterVersion
+        $closureShaAfter = (Read-ConsumerJson (Join-Path $workRoot 'source-tools/receipt-pester.json')).installedClosureSha256
+        if ($afterManifest -cne $pesterManifest -or $closureShaAfter -cne $closureShaBefore) {
+            $errors.Add('Pester changed its verified closure.')
+        }
+    } catch { $errors.Add("Pester changed its verified closure: $($_.Exception.Message)") }
+    try {
+        $afterSnapshot = Get-ConsumerSnapshotRows $candidateRoot
+        $afterSnapshotSha = Get-ConsumerTextSha256 (ConvertTo-Json -InputObject $afterSnapshot -Depth 3 -Compress)
+        if ($afterSnapshotSha -cne $beforeSnapshotSha) { $errors.Add('Pester changed its candidate snapshot.') }
+    } catch { $errors.Add("Pester candidate snapshot could not be validated: $($_.Exception.Message)") }
+
+    $result = [ordered]@{}
+    foreach ($field in $pesterCountFields) { $result[$field] = 0L }
+    $discovery = [Collections.Generic.List[object]]::new()
+    $execution = [Collections.Generic.List[object]]::new()
+    $containerFiles = [Collections.Generic.List[string]]::new()
+    $discoverySet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $identitySet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $discoveredFiles = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    $workerResultCount = 0
+    # jobs 依檔名的 ordinal 順序建立。依此合併，與 worker 的完成順序無關。
+    foreach ($job in $jobs) {
+        if (-not $job.finished) { continue }
+        if ($job.exitCode -ne 0) {
+            $errors.Add("Pester worker '$($job.file)' failed with exit code $($job.exitCode).")
+            continue
+        }
+        if (-not $workerDirectoryValid) { continue }
+        try { $workerResult = Read-ConsumerPesterWorkerResult $job }
+        catch {
+            $errors.Add("Pester worker result for '$($job.file)' is missing or invalid: $($_.Exception.Message)")
+            continue
+        }
+        $workerResultCount++
+        foreach ($field in $pesterCountFields) { $result[$field] += $workerResult.$field }
+        $containerFiles.AddRange([string[]]$workerResult.containerFiles)
+        foreach ($case in $workerResult.discoveryCases) {
+            $discovery.Add($case)
+            [void]$discoverySet.Add($case.identity)
+            [void]$discoveredFiles.Add($case.sourceFile)
+        }
+        foreach ($case in $workerResult.executionCases) {
+            $execution.Add($case)
+            [void]$identitySet.Add($case.identity)
+        }
+        if (
+            $workerResult.Result -cne 'Passed' -or $workerResult.TotalCount -lt 1 -or
+            $workerResult.PassedCount -ne $workerResult.TotalCount -or $workerResult.FailedCount -ne 0 -or
+            $workerResult.SkippedCount -ne 0 -or $workerResult.InconclusiveCount -ne 0 -or $workerResult.NotRunCount -ne 0 -or
+            $workerResult.FailedBlocksCount -ne 0 -or $workerResult.FailedContainersCount -ne 0 -or
+            @($workerResult.discoveryCases | Where-Object result -CNE 'Passed').Count -ne 0 -or
+            @($workerResult.executionCases | Where-Object result -CNE 'Passed').Count -ne 0
+        ) { $errors.Add("Pester did not report a complete unskipped pass. File: $($job.file)") }
+        if ($workerResult.containerFiles.Count -ne 1 -or $workerResult.containerFiles[0] -cne $job.file -or
+            $workerResult.discoveryCases.Count -ne $workerResult.TotalCount -or
+            $workerResult.executionCases.Count -ne $workerResult.TotalCount) {
+            $errors.Add("Pester case, container, or test-file identity is incomplete. File: $($job.file)")
+        }
+    }
     if (
-        [string]$result.Result -cne 'Passed' -or $result.TotalCount -lt 1 -or $result.PassedCount -ne $result.TotalCount -or
-        $result.FailedCount -ne 0 -or $result.SkippedCount -ne 0 -or $result.InconclusiveCount -ne 0 -or
-        $result.NotRunCount -ne 0 -or $result.FailedBlocksCount -ne 0 -or $result.FailedContainersCount -ne 0
-    ) { $errors.Add('Pester did not report a complete unskipped pass.') }
-    if (
+        $workerResultCount -ne $testFiles.Count -or
         $discovery.Count -ne $result.TotalCount -or $execution.Count -ne $result.TotalCount -or
-        $identitySet.Count -ne $identities.Count -or ($testFiles -join ';') -cne ($containerFiles -join ';') -or
-        ($testFiles -join ';') -cne ($discoveredFiles -join ';')
+        $containerFiles.Count -ne $testFiles.Count
     ) { $errors.Add('Pester case, container, or test-file identity is incomplete.') }
-    $runRoot=Split-Path -Parent $candidateRoot
-    $runId=[string]$env:STANDARD_VALIDATION_CORE_RUN_ID
-    if (
-        [IO.Path]::GetFileName($runRoot) -cne $runId -or
-        [IO.Path]::GetFileName($candidateRoot) -cne 'candidate'
-    ) { $errors.Add('Pester case inventory is outside the canonical run root.') }
+    $duplicateDiscovery = $discoverySet.Count -ne $discovery.Count
+    $duplicateExecution = $identitySet.Count -ne $execution.Count
+    if ($duplicateDiscovery) { $errors.Add('Pester discovery case identity contains duplicates.') }
+    if ($duplicateExecution) { $errors.Add('Pester execution case identity contains duplicates.') }
+    if (-not $duplicateDiscovery -and -not $duplicateExecution -and -not $discoverySet.SetEquals($identitySet)) {
+        $errors.Add('Pester discovery and execution case identities differ.')
+    }
+    if ($null -ne $baseline -and ($duplicateDiscovery -or -not $discoverySet.SetEquals($baseline.Keys))) {
+        $errors.Add((Get-ConsumerPesterIdentityDifference $baseline $discovery $discoverySet))
+    }
+    if (-not $discoveredFiles.SetEquals([string[]]$testFiles)) {
+        $errors.Add('Pester discovered case file inventory is incomplete.')
+    }
+    $identities = @($execution | ForEach-Object { $_.identity })
     $ledger=[ordered]@{
         schemaVersion=1
         report='standard-core-pester-case-inventory-v1'
@@ -301,36 +809,36 @@ try {
         candidateSnapshotIdentity=[ordered]@{coreRunId=$runId
         root=$candidateRoot}
         candidateSnapshotSha256=$beforeSnapshotSha
-        pesterModule=[ordered]@{version=[string]$loadedPester.Version
+        pesterModule=[ordered]@{version=$PesterVersion
         manifestPath=$pesterManifest
         moduleRoot=Split-Path -Parent $pesterManifest
         lockPath=Join-Path $workRoot 'source-tools/receipt-pester.json'
         lockSha256=$PesterReceiptSha256
-        closureSha256Before=(Read-ConsumerJson (Join-Path $workRoot 'source-tools/receipt-pester.json')).installedClosureSha256
-        closureSha256After=(Read-ConsumerJson (Join-Path $workRoot 'source-tools/receipt-pester.json')).installedClosureSha256}
+        closureSha256Before=$closureShaBefore
+        closureSha256After=$closureShaAfter}
         runPath='tests'
         runScope='complete-unfiltered-tests-tree'
         testFileInventory=$testFiles
-        containerFileInventory=$containerFiles
-        discoveredCaseFileInventory=$discoveredFiles
+        containerFileInventory=$containerFiles.ToArray()
+        discoveredCaseFileInventory=@($discoveredFiles)
         caseDiscoveryCount=$discovery.Count
         caseExecutionCount=$execution.Count
-        containerCount=@($result.Containers).Count
-        failedBlockCount=[int]$result.FailedBlocksCount
-        failedContainerCount=[int]$result.FailedContainersCount
+        containerCount=$containerFiles.Count
+        failedBlockCount=$result.FailedBlocksCount
+        failedContainerCount=$result.FailedContainersCount
         terminalStatus=if($errors.Count-eq0){'complete'}else{'failed'}
-        reportedCounts=[ordered]@{Passed=[int]$result.PassedCount
-        Failed=[int]$result.FailedCount
-        Skipped=[int]$result.SkippedCount
-        Inconclusive=[int]$result.InconclusiveCount
-        NotRun=[int]$result.NotRunCount}
+        reportedCounts=[ordered]@{Passed=$result.PassedCount
+        Failed=$result.FailedCount
+        Skipped=$result.SkippedCount
+        Inconclusive=$result.InconclusiveCount
+        NotRun=$result.NotRunCount}
         shardIdentity='core-full'
         shardCaseIdentities=$identities
         shardUnion=[ordered]@{discoveryCount=$discovery.Count
         executionUnionCount=$identitySet.Count
         complete=($errors.Count-eq0)}
-        discoveryCases=$discovery
-        executionCases=$execution
+        discoveryCases=$discovery.ToArray()
+        executionCases=$execution.ToArray()
         complete=($errors.Count-eq0)
         errors=@($errors)
     }
@@ -342,10 +850,10 @@ try {
     $summary = [ordered]@{
         schemaVersion = 1
         report = 'standard-core-pester-result-v1'
-        total = [int]$result.TotalCount
-        passed = [int]$result.PassedCount
-        failed = [int]$result.FailedCount
-        skipped = [int]$result.SkippedCount
+        total = $result.TotalCount
+        passed = $result.PassedCount
+        failed = $result.FailedCount
+        skipped = $result.SkippedCount
     }
     if ($errors.Count -ne 0) {
         foreach ($message in $errors) { [Console]::Error.WriteLine($message) }

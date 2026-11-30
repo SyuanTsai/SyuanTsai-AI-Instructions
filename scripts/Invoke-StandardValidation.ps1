@@ -9236,6 +9236,23 @@ function Invoke-StandardCoreSourceTools {
     return $sourceResult
 }
 
+function Assert-StandardCorePesterTestFileInventory($Cases, [object[]]$SnapshotInventory) {
+    # 快照已遞迴列舉隱藏項目。副檔名比對比照 consumer 協調者，在所有平台忽略大小寫。
+    $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $SnapshotInventory) {
+        $path = [string]$entry.path
+        if ($path -clike 'tests/*' -and $path -ilike '*.Tests.ps1') {
+            [void]$expected.Add($path.Substring(6))
+        }
+    }
+    foreach ($field in @('testFileInventory','containerFileInventory','discoveredCaseFileInventory')) {
+        $actual = @($Cases.$field)
+        if ($expected.Count -eq 0 -or $actual.Count -ne $expected.Count -or -not $expected.SetEquals([string[]]$actual)) {
+            throw 'FAILED|Source Pester complete test-file inventory differs.'
+        }
+    }
+}
+
 # Wall time covers the full report reader; observer counters include successful SHA and JSON snapshot operations only, excluding direct ReadAllText calls.
 function Assert-StandardCoreSourceCheckReport {
     param($Report, [string] $ExpectedSourceRevision, [string] $ExpectedBaseRevision,
@@ -9438,10 +9455,7 @@ function Assert-StandardCoreSourceCheckReport {
     }
     if (($identitySets[0] -join ';') -cne ($identitySets[1] -join ';') -or
         (@($cases.shardCaseIdentities | Sort-Object) -join ';') -cne ($identitySets[0] -join ';')) { throw 'FAILED|Source Pester case identity union is incomplete.' }
-    $testFiles=@($testInventory | Where-Object { [string]$_.path -clike 'tests/*.Tests.ps1' } | ForEach-Object { ([string]$_.path).Substring(6) } | Sort-Object)
-    foreach ($field in @('testFileInventory','containerFileInventory','discoveredCaseFileInventory')) {
-        if (@($testFiles).Count -eq 0 -or (@($cases.$field | Sort-Object) -join ';') -cne ($testFiles -join ';')) { throw 'FAILED|Source Pester complete test-file inventory differs.' }
-    }
+    Assert-StandardCorePesterTestFileInventory $cases $testInventory
     $svReportState = 'completed'
     return $true
     }
@@ -9804,6 +9818,14 @@ function Invoke-StandardCoreValidationRun {
                 CancellationPath = $CancellationPath
                 CoreLifecycleOnly = $true
                 EmitSupervisorProgress = ([string]$check.kind -ceq 'pester')
+            }
+            if ($processArguments.EmitSupervisorProgress -and $null -ne $check._trustedFileBinding -and
+                [string]$check.id -ceq 'repository-pester' -and
+                [IO.Path]::GetFileName([string]$check._trustedFileBinding.path) -ceq 'Invoke-ConsumerRepositoryCheck.ps1') {
+                # 沿用 Core 的時限，預留一小段時間讓 Pester 協調者停止子行程並寫出失敗清冊。
+                $pesterCleanupSeconds = [Math]::Min(10, $TimeoutSeconds / 10.0)
+                $processArguments.Environment.STANDARD_VALIDATION_CORE_PESTER_DEADLINE_UTC =
+                    [DateTimeOffset]::UtcNow.AddSeconds($TimeoutSeconds - $pesterCleanupSeconds).ToString('o')
             }
             if ($null -ne $check._trustedFileBinding) { $processArguments.TrustedFileBinding = $check._trustedFileBinding }
             $processResult = Invoke-StandardValidationProcess @processArguments

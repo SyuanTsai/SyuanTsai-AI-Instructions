@@ -1846,6 +1846,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "tests/Compare-ConsumerPesterIdentity.ps1",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "tests/Invoke-ConsumerRepinProbe.ps1",
       "license": "Apache-2.0"
     },
