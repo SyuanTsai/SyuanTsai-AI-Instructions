@@ -167,6 +167,7 @@ Describe 'AI instructions writer and reader gate' {
         (Get-P9bRepoSnapshot $target)|Should Be $before
     }
 
+
     # Scenario: A customized v2 entry or staged v3 entry is retained byte-for-byte during its one legacy-to-v4 conversion.
     # Purpose: Record an explicit legacy retention sentinel instead of attributing unrendered bytes to the current renderer.
     It 'InterT123_marks_retained_<Case>_legacy_instruction_with_unrendered_sentinel' -TestCases @(
@@ -521,6 +522,160 @@ exit /b %errorlevel%
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($linkedClaude))|Should Be $linkedClaudeBytes
         }
         finally{& git -C $target worktree remove --force $linkedRoot|Out-Null}
+    }
+
+    # Scenario: A legacy manifest names a retired Skill with or without a replacement in USER.
+    # Purpose: Exercise full bootstrap retirement, customized preservation and refusal before mutation.
+    It 'InterT133_reconciles_retired_legacy_Skill_inventory_for_<Case>' -TestCases @(
+        @{Case='pristine'; Expected='retire'}
+        @{Case='licensed-v3'; Expected='retire'}
+        @{Case='licensed-v2'; Expected='retire'}
+        @{Case='pure-retirement'; Expected='retire'}
+        @{Case='incomplete-license'; Expected='refuse'}
+        @{Case='customized'; Expected='preserve'}
+        @{Case='locally-missing'; Expected='preserve'}
+        @{Case='directory-missing'; Expected='preserve'}
+        @{Case='extra-on-disk'; Expected='refuse'}
+        @{Case='old-still-in-user'; Expected='refuse'}
+        @{Case='unknown'; Expected='refuse'}
+        @{Case='forged'; Expected='refuse'}
+        @{Case='replacement-unavailable'; Expected='refuse'}
+    ) {
+        param($Case,$Expected)
+        $root=Join-Path $script:ExternalRoot "retire-$Case"
+        New-Item -ItemType Directory -Path $root|Out-Null
+        $source=New-P9bInstructionArchive -WorkingRoot (Join-Path $root 'source') -ArchivePath (Join-Path $root 'source.zip')
+        $target=Join-Path $root 'target'
+        New-P9bTargetRepository $target
+        $scripts=Join-Path $root 'scripts'
+        Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'scripts') -Destination $scripts -Recurse
+
+        $userHome=Join-Path $root 'p9b-user'
+        $repository='https://example.com/test-skills.git'
+        $oldCommit='a'*40
+        $newCommit='b'*40
+        $legacyId=if($Case -ceq 'unknown'){'unknown-skill'}else{'legacy-skill'}
+        $legacyRoot=".agents/skills/$legacyId"
+        $relativeFiles=@('SKILL.md','agents/openai.yaml')
+        $schemaVersion=2
+        $actualSourceRoot=$legacyRoot
+        if($Case -in @('licensed-v3','licensed-v2','incomplete-license')){
+            if($Case -cne 'licensed-v2'){$schemaVersion=3}
+            $actualSourceRoot="skills/$legacyId"
+            $relativeFiles=@(".ai-instructions-licenses/$oldCommit/delivery.json")+$relativeFiles
+        }
+        $manifestSourceRoot=if($schemaVersion -eq 3){$actualSourceRoot}else{$legacyRoot}
+        $oldFiles=@(foreach($relative in $relativeFiles){
+            $path="$legacyRoot/$relative"
+            $full=Join-Path $target $path
+            New-Item -ItemType Directory -Path (Split-Path -Parent $full) -Force|Out-Null
+            [IO.File]::WriteAllText($full,"test Skill $relative")
+            [ordered]@{
+                artifactType='skill'; artifactId=$legacyId; sourceId='test-skills'; sourceRepository=$repository
+                sourceRef='main'; sourceCommit=$oldCommit; sourceVersion='main@aaaaaaaa'
+                sourcePath="$manifestSourceRoot/$relative"; targetPath=$path; sha256=(Get-FileHash -LiteralPath $full).Hash.ToLowerInvariant()
+            }
+        })
+        Add-Content -LiteralPath (Join-Path $target '.git/info/exclude') -Value @('/.agents/skills/','/.codex/')
+        $payload=@($oldFiles|Where-Object targetPath -NotLike '*/.ai-instructions-licenses/*')
+        $digest={
+            param($files)
+            $inventory=($files|ForEach-Object{
+                $relative=([string]$_.targetPath).Substring($legacyRoot.Length+1)
+                "$actualSourceRoot/$relative`t$($_.sha256)`n"
+            }) -join ''
+            $sha=[Security.Cryptography.SHA256]::Create()
+            try { ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($inventory)))).Replace('-','').ToLowerInvariant() }
+            finally { $sha.Dispose() }
+        }
+        $contentHash=& $digest $payload
+        $retirement=[ordered]@{
+            id='legacy-skill'; replacementId='new-skill'; sourceId='test-skills'; sourceRepository=$repository
+            sourceRef='main'; sourceCommit=$oldCommit; sourcePath=$actualSourceRoot
+            contentSha256=$contentHash; publishedInventorySha256=''
+        }
+        if($Case -in @('pure-retirement','old-still-in-user')){$retirement.replacementId=''}
+        if($oldFiles.Count -gt $payload.Count){$retirement.publishedInventorySha256=& $digest $oldFiles}
+        if($Case -ceq 'incomplete-license'){
+            Remove-Item -LiteralPath (Join-Path $target $oldFiles[0].targetPath)
+            $oldFiles=$payload
+        }
+        $retirementJson=$retirement|ConvertTo-Json -Compress
+        Add-Content -LiteralPath (Join-Path $scripts 'repo-shared-skills-migration.psm1') -Value (
+            '$script:RepoSkillRetirements = @(' + "'$retirementJson'" + ' | ConvertFrom-Json)'
+        )
+
+        $newPath='.agents/skills/new-skill/SKILL.md'
+        $newFull=Join-Path $userHome $newPath
+        New-Item -ItemType Directory -Path (Split-Path -Parent $newFull) -Force|Out-Null
+        [IO.File]::WriteAllText($newFull,'test replacement')
+        [IO.File]::WriteAllText((Join-Path $userHome '.agents/update-agent-environment.lock'),'')
+        $newFile=[ordered]@{
+            skillId='new-skill'; sourceId='test-skills'; sourceRepository=$repository; sourceRef='main'
+            sourceCommit=$newCommit; sourceVersion='main@bbbbbbbb'; sourcePath=$newPath; targetPath=$newPath
+            sha256=(Get-FileHash -LiteralPath $newFull).Hash.ToLowerInvariant()
+        }
+        $context=New-P9bBootstrapContext -Root $root -SkillProvenance @([ordered]@{
+            id='new-skill'; sourceId='test-skills'; sourceRepository=$repository; sourceRef='main'
+            sourceCommit=$newCommit; sourceVersion='main@bbbbbbbb'; files=@([ordered]@{targetPath=$newPath;sha256=$newFile.sha256})
+        })
+        $catalogId=(Get-Content -Raw -LiteralPath $context.ProvenancePath|ConvertFrom-Json).catalogId
+        Set-P9bJson -Path (Join-Path $userHome '.agents/catalog-skills.manifest.json') -Document ([ordered]@{
+            schemaVersion=1; catalogRepository='https://example.com/ai-instructions.git'; catalogCommit=('c'*40)
+            catalogId=$catalogId; lockSha256=$context.LockSha256; files=@($newFile)
+        })
+        if($Case -ceq 'old-still-in-user'){
+            $userManifestPath=Join-Path $userHome '.agents/catalog-skills.manifest.json'
+            $userManifest=Get-Content -Raw -LiteralPath $userManifestPath|ConvertFrom-Json
+            $userManifest.files=@(foreach($entry in $oldFiles){
+                $copy=[ordered]@{skillId=$legacyId}
+                foreach($key in $entry.Keys){if($key -notin @('artifactType','artifactId')){$copy[$key]=$entry[$key]}}
+                $copy
+            })
+            Set-P9bJson -Path $userManifestPath -Document $userManifest
+        }
+        $oldFile=Join-Path $target "$legacyRoot/agents/openai.yaml"
+        if($Case -in @('locally-missing','directory-missing')){Remove-Item -LiteralPath $oldFile}
+        if($Case -ceq 'directory-missing'){
+            [IO.File]::Delete((Join-Path $target "$legacyRoot/SKILL.md"))
+            [IO.Directory]::Delete((Join-Path $target "$legacyRoot/agents"))
+            [IO.Directory]::Delete((Join-Path $target $legacyRoot))
+        }
+        if($Case -ceq 'extra-on-disk'){[IO.File]::WriteAllText((Join-Path $target "$legacyRoot/unknown.txt"),'Local file')}
+        if($Case -in @('customized','forged')){
+            [IO.File]::AppendAllText($oldFile,'local customization')
+            if($Case -ceq 'forged'){$oldFiles[1].sha256=(Get-FileHash -LiteralPath $oldFile).Hash.ToLowerInvariant()}
+        }
+        if($Case -ceq 'replacement-unavailable'){[IO.File]::AppendAllText($newFull,'USER customization')}
+        $manifestPath=Join-Path $target '.codex/ai-instructions.manifest.json'
+        Set-P9bJson -Path $manifestPath -Document ([ordered]@{
+            schemaVersion=$schemaVersion; catalogId=$catalogId; lockSha256=('e'*64); files=$oldFiles
+        })
+        $before=Get-P9bRepoSnapshot $target
+        $oldBytes=if(Test-Path -LiteralPath $oldFile){[Convert]::ToBase64String([IO.File]::ReadAllBytes($oldFile))}
+
+        $result=Invoke-P9bRepoBootstrap -Context $context -ArchivePath $source.ArchivePath -TargetRoot $target -BootstrapPath (Join-Path $scripts 'bootstrap-ai-instructions.ps1')
+        if($Expected -ceq 'refuse'){
+            $result.ExitCode|Should Not Be 0
+            (Get-AiInstructionsRefusalCode $result.Output)|Should Be closure-invalid
+            (Get-P9bRepoSnapshot $target)|Should Be $before
+            if($Case -ceq 'old-still-in-user'){$result.Output|Should Match 'Retired Skill is still managed in USER'}
+            return
+        }
+        if($result.ExitCode -ne 0){throw "Retired Skill bootstrap failed: $($result.Output)"}
+        $manifest=Get-Content -Raw -LiteralPath $manifestPath|ConvertFrom-Json
+        [int]$manifest.schemaVersion|Should Be 4
+        @($manifest.files|Where-Object artifactType -eq 'skill').Count|Should Be 0
+        Test-Path -LiteralPath (Join-Path $target $newPath)|Should Be $false
+        if($Expected -ceq 'preserve'){
+            $result.Output|Should Match 'Customized REPO Skill is protected'
+            if($null -ne $oldBytes){[Convert]::ToBase64String([IO.File]::ReadAllBytes($oldFile))|Should Be $oldBytes}
+            else {Test-Path -LiteralPath $oldFile|Should Be $false}
+            Test-Path -LiteralPath (Join-Path $target "$legacyRoot/SKILL.md")|Should Be ($Case -cne 'directory-missing')
+        }
+        else{
+            foreach($relative in $relativeFiles){Test-Path -LiteralPath (Join-Path $target "$legacyRoot/$relative")|Should Be $false}
+        }
     }
 
     # Scenario: A verified project Skill version removes one managed resource while retaining the rest of the same projection/Skill group.
