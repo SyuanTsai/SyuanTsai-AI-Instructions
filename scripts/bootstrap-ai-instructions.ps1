@@ -6803,14 +6803,17 @@ try {
     $migrationById = @{}
     foreach ($skill in $skillMigration) {
         $migrationById[[string]$skill.id] = $skill
-        $disposition = if ($skill.removable) { 'retire verified ignored/untracked copy' } else { "preserve: $($skill.reason)" }
+        $disposition = if ($skill.removable) { 'retire verified ignored/untracked copy' }
+        elseif ($repoManifestWriter -ceq 'v4' -and $skill.relinquish) { "preserve and relinquish retired ownership: $($skill.reason)" }
+        else { "preserve: $($skill.reason)" }
         Write-Output "Skill migration $($skill.id): $disposition"
     }
     if ($repoManifestWriter -ceq 'v4' -and $manifestExists -and $manifestSchemaVersion -in @(2,3)) {
         $retainedHistoricalSkillPaths = New-Object System.Collections.Generic.List[string]
         foreach ($historicalSkillPath in @($manifestEntriesByTarget.Keys | Where-Object { $_ -like '.agents/skills/*' } | Sort-Object)) {
             $historicalSkillId = ([string]$historicalSkillPath).Split('/')[2]
-            if (-not $migrationById.ContainsKey($historicalSkillId) -or -not [bool]$migrationById[$historicalSkillId].removable) {
+            if (-not $migrationById.ContainsKey($historicalSkillId) -or
+                -not ($migrationById[$historicalSkillId].removable -or $migrationById[$historicalSkillId].relinquish)) {
                 $retainedHistoricalSkillPaths.Add([string]$historicalSkillPath)
             }
         }
@@ -7127,9 +7130,13 @@ try {
             $id = $managedTargetPath.Split('/')[2]
             if ($migrationById.ContainsKey($id) -and $migrationById[$id].removable) {
                 Assert-RepoSharedSkillsMigrationEvidence -Repository $targetRootPath -Skill $migrationById[$id] -GitExecutable $GitExecutable
-                Remove-TargetMutationFile -Snapshot $mutationSnapshot -RelativePath $managedTargetPath
+                Remove-TargetMutationFile -Snapshot $mutationSnapshot -RelativePath $managedTargetPath -ExpectedSha256 ([string]$managedEntry.sha256)
                 $removedPaths.Add($managedTargetPath)
                 if ($FailureAfterSkillRemovalCount -gt 0 -and @($removedPaths | Where-Object { $_ -like '.agents/skills/*' }).Count -eq $FailureAfterSkillRemovalCount) { throw 'Injected Skill migration failure.' }
+                continue
+            }
+            if ($repoManifestWriter -ceq 'v4' -and $migrationById.ContainsKey($id) -and $migrationById[$id].relinquish) {
+                $skippedPaths.Add($managedTargetPath)
                 continue
             }
             $nextManifestEntries.Add((Copy-ExistingManifestEntry -Entry $managedEntry))

@@ -67,6 +67,8 @@ Recovery observation 依 operation kind 使用對應 exact state，再附加 per
 - Tombstone 與 alias 是遷移期設計，不是永久義務。來源 Repository 已刪除舊 Skill，且維護者決定結束遷移時，可在同一個變更中移除舊 entry 與 replacement 的 alias。移除後，個人設定若仍在 `includeSkills`／`excludeSkills` 指定舊 ID，會以 unknown Skill fail closed，使用者需改選 replacement ID。
 - Stable ID、source ID、profile ID、target path 或 alias 衝突都必須停止；不得使用 first-wins 或 last-wins。
 
+- 已退役 Skill 的舊 REPO 副本另由 shipped runtime 的歷史清冊驗證。新增紀錄前，從歷史 production Lock 核對舊來源 ID、Repository、ref、commit、路徑與完整內容 SHA-256，並用該不可變 commit 重算清冊。曾一併發行授權附件的版本也須記錄完整發行清冊。v2／v3 manifest 的來源身分、每筆路徑與雜湊都吻合後，才檢查本機檔案；未修改的副本還須通過完整樹、Git 及 USER 證據檢查才可移除。改名須驗證 USER 已安裝目前的替代版本；純退役須確認受管 USER manifest 已無該 ID。已驗證來源且本機檔案經修改或刪除的副本會保留剩餘檔案並回報，v4 writer 放棄舊受管身分；未知檔案或不完整的歷史證據仍會中止 v4 遷移。
+
 ## Profile 與 dependency resolution
 
 Resolver 依固定順序處理：

@@ -224,11 +224,14 @@ function Get-RepoSkillSafePath {
 }
 
 function Get-RepoSkillTreeFiles {
-    param([string]$Root, [string]$SkillId)
+    param([string]$Root, [string]$SkillId, [switch]$AllowMissingRoot)
     $prefix = ".agents/skills/$SkillId/"
     $skillRoot = Get-RepoSkillSafePath $Root ($prefix + 'SKILL.md')
     $skillRoot = Split-Path -Parent $skillRoot
-    if (-not (Test-Path -LiteralPath $skillRoot -PathType Container)) { throw 'Skill root is missing.' }
+    if (-not (Test-Path -LiteralPath $skillRoot -PathType Container -ErrorAction Stop)) {
+        if ($AllowMissingRoot -and -not (Test-Path -LiteralPath $skillRoot -ErrorAction Stop)) { return }
+        throw 'Skill root is missing or is not a directory.'
+    }
     $pending = New-Object 'System.Collections.Generic.Stack[string]'
     $pending.Push($skillRoot)
     $paths = New-Object 'System.Collections.Generic.List[string]'
@@ -327,6 +330,55 @@ function Get-UserSharedSkillsReadiness {
     }
 }
 
+# Historical production Lock rows from the REPO fan-out era. When a release included
+# generated licenses, its published digest covers the payload and the exact license files.
+# This module is shipped in the verified runtime bundle and is independent of install selection.
+$script:RepoSkillRetirements = ConvertFrom-Csv @'
+id,replacementId,sourceId,sourceRepository,sourceRef,sourceCommit,sourcePath,contentSha256,publishedInventorySha256
+write-copilot-implementation-prompt,write-implementation-prompt,code-collaboration,https://github.com/SyuanTsai/Skill-Code-Collaboration.git,main,2d864e4b0ee0f9e2a0cc00dab29cf2f1cfdae45d,.agents/skills/write-copilot-implementation-prompt,854e39796c46b2ed3adb3ed27ed7fa627e1b506d65c9fa144c0838863dbe326d,
+write-copilot-implementation-prompt,write-implementation-prompt,code-collaboration,https://github.com/SyuanTsai/Skill-Code-Collaboration.git,main,0b18e7f02d90e03c3b7b7b3268a5c18a206a761d,skills/write-copilot-implementation-prompt,ba7b5430038b4f385ac21cf527bc7f82faa54f1eeed7c3650814a9e98ed74dee,d929cbfc9c28fc16764e395bda2365fa3730d71f141405c1c2f78e8c54e2c4a4
+manage-notion-ai-memory,manage-ai-memory,general,https://github.com/SyuanTsai/Skill-General.git,main,01ac760cff3e0722849e0705c7af44cfe19835ba,.agents/skills/manage-notion-ai-memory,310898f0ca5b8f1d4d79ce87f9a8e58a1454d2fb13ccd2a793317f1aab1e4426,
+manage-notion-ai-memory,manage-ai-memory,general,https://github.com/SyuanTsai/Skill-General.git,main,5f7c356171ff4cfec307b68b975511fc50ddb007,skills/manage-notion-ai-memory,bf6aacc278346c4db8148428643e3973649d2a34e59130aa9b4a5fe85e7f04d6,9845ba8742062302e4de9b13553966be8b99dee1ff49029fe3d221c3eedab9d1
+manage-notion-ai-memory,manage-ai-memory,general,https://github.com/SyuanTsai/Skill-General.git,main,037a5da6b1e342157597b0fb95b8812a34f03b88,skills/manage-notion-ai-memory,bf6aacc278346c4db8148428643e3973649d2a34e59130aa9b4a5fe85e7f04d6,e8b9210ef5e72f9b6ecefe8e7b5df27d60d5c1bda266bafd741e9835603a4a9d
+manage-notion-ai-memory,manage-ai-memory,general,https://github.com/SyuanTsai/Skill-General.git,main,7f8a3c3c8d535b2a0f8892103482bf2e942217c1,skills/manage-notion-ai-memory,aacb1056d1270a1835c4ff82de13721b5d3b17583303a4899c6b12ad8e0e38bd,f8310ef935b9fab7e7522ecc256f0841b4d6fc787c15c1917b02d423dd5a814c
+search-with-felo,,general,https://github.com/SyuanTsai/Skill-General.git,main,71a053d81eec6377f04ba0473735003e97094af0,.agents/skills/search-with-felo,20d29c12d69bcbe01c6db3714fd0b6cfa74866941ca5fdfef93cb68aa7dbb6f3,
+search-with-felo,,general,https://github.com/SyuanTsai/Skill-General.git,main,7e4e7c076e85966a66a1d0cdcc5fa569182b0bcf,.agents/skills/search-with-felo,20d29c12d69bcbe01c6db3714fd0b6cfa74866941ca5fdfef93cb68aa7dbb6f3,
+'@
+
+function Get-VerifiedRepoSkillRetirement {
+    param([string]$Id, [object[]]$Entries, [int]$SchemaVersion)
+
+    $records = @($script:RepoSkillRetirements | Where-Object id -CEQ $Id)
+    if ($records.Count -eq 0) { return }
+    $matching = @($records | Where-Object sourceCommit -CEQ ([string]$Entries[0].sourceCommit))
+    if ($matching.Count -ne 1) { throw 'Retired REPO Skill has no unique historical source record.' }
+
+    $record = $matching[0]
+    $targetPrefix = ".agents/skills/$Id/"
+    $manifestSourcePrefix = if ($SchemaVersion -eq 3) { "skills/$Id/" } else { $targetPrefix }
+    $inventory = [System.Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
+    $expectedVersion = "$($record.sourceRef)@$($record.sourceCommit.Substring(0,8))"
+    foreach ($entry in $Entries) {
+        $relative = ([string]$entry.targetPath).Substring($targetPrefix.Length)
+        if ([string]$entry.artifactType -cne 'skill' -or [string]$entry.artifactId -cne $Id -or
+            [string]$entry.sourceId -cne $record.sourceId -or [string]$entry.sourceRepository -cne $record.sourceRepository -or
+            [string]$entry.sourceRef -cne $record.sourceRef -or [string]$entry.sourceCommit -cne $record.sourceCommit -or
+            [string]$entry.sourceVersion -cne $expectedVersion -or [string]$entry.sourcePath -cne ($manifestSourcePrefix + $relative) -or
+            [string]$entry.sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Retired REPO Skill manifest provenance does not match the historical source.'
+        }
+        $inventory.Add("$($record.sourcePath)/$relative", [string]$entry.sha256)
+    }
+
+    $inventoryText = ($inventory.GetEnumerator() | ForEach-Object { "$($_.Key)`t$($_.Value)`n" }) -join ''
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($inventoryText)))).Replace('-','').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+    $publishedDigest = if ($record.publishedInventorySha256) { $record.publishedInventorySha256 } else { $record.contentSha256 }
+    if ($digest -cne $publishedDigest) { throw 'Retired REPO Skill inventory does not match the historical Lock.' }
+    return $record
+}
+
 function Get-RepoSharedSkillsMigrationPlan {
     [CmdletBinding()]
     param(
@@ -357,35 +409,65 @@ function Get-RepoSharedSkillsMigrationPlan {
         $entries = @($Manifest.files | Where-Object { ([string]$_.targetPath).StartsWith($prefix,[StringComparison]::Ordinal) })
         $observations = @()
         $reason = $null
+        $userSkillId = $id
+        $relinquish = $false
         try {
             if ($Manifest.schemaVersion -notin @(2,3)) { throw 'Historical manifest has no per-file source ownership.' }
-            if ($null -eq $user) { throw $userError }
-            $trusted = @($TrustedSkills | Where-Object { [string]$_.id -ceq $id })
-            if ($trusted.Count -ne 1 -or $null -eq $trusted[0].PSObject.Properties['files'] -or @($trusted[0].files).Count -eq 0) { throw 'Trusted immutable source inventory unavailable.' }
-            $source = $trusted[0]
-            $observations += @(Get-UserSharedSkillEvidence $UserHome $userObservation $source)
-            foreach ($entry in $entries) {
-                if ([string]$entry.artifactType -cne 'skill' -or [string]$entry.artifactId -cne $id -or
-                    [string]$entry.sourceId -cne [string]$source.sourceId -or [string]$entry.sourceRepository -cne [string]$source.sourceRepository) { throw 'REPO shared source ownership is unknown.' }
+            $retirement = Get-VerifiedRepoSkillRetirement -Id $id -Entries $entries -SchemaVersion $Manifest.schemaVersion
+            if ($null -ne $retirement) {
+                $userSkillId = [string]$retirement.replacementId
+            }
+            else {
+                if ($null -eq $user) { throw $userError }
+                $trusted = @($TrustedSkills | Where-Object { [string]$_.id -ceq $id })
+                if ($trusted.Count -ne 1 -or $null -eq $trusted[0].PSObject.Properties['files'] -or @($trusted[0].files).Count -eq 0) { throw 'Trusted immutable source inventory unavailable.' }
+                $source = $trusted[0]
+                $observations += @(Get-UserSharedSkillEvidence $UserHome $userObservation $source)
+                foreach ($entry in $entries) {
+                    if ([string]$entry.artifactType -cne 'skill' -or [string]$entry.artifactId -cne $id -or
+                        [string]$entry.sourceId -cne [string]$source.sourceId -or [string]$entry.sourceRepository -cne [string]$source.sourceRepository) { throw 'REPO shared source ownership is unknown.' }
+                }
             }
             if (@($entries | Where-Object { $_.targetPath -ceq ($prefix + 'SKILL.md') }).Count -ne 1 -or
                 @($entries | ForEach-Object sourceCommit | Sort-Object -Unique).Count -ne 1 -or
                 @($entries | ForEach-Object sourceVersion | Sort-Object -Unique).Count -ne 1) { throw 'REPO Skill ownership is incomplete or mixed.' }
             if (@($gitState.tracked | Where-Object { $_.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) }).Count) { throw 'Tracked or staged project Skill is protected.' }
-            if (((Get-RepoSkillTreeFiles $Repository $id) -join "`n") -cne ((@($entries | ForEach-Object targetPath | Sort-Object)) -join "`n")) { throw 'REPO Skill has extra or missing files.' }
+            $repoPaths = @(Get-RepoSkillTreeFiles $Repository $id -AllowMissingRoot:($null -ne $retirement))
+            $manifestPaths = @($entries | ForEach-Object targetPath | Sort-Object)
+            if (($repoPaths -join "`n") -cne ($manifestPaths -join "`n")) {
+                if ($null -ne $retirement -and @($repoPaths | Where-Object { $manifestPaths -cnotcontains $_ }).Count -eq 0) {
+                    $relinquish = $true
+                    throw 'Customized REPO Skill is protected (missing files).'
+                }
+                throw 'REPO Skill has extra or missing files.'
+            }
             foreach ($entry in $entries) {
                 $full = Get-RepoSkillSafePath $Repository $entry.targetPath
                 $hash = (Get-FileHash -LiteralPath $full -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-                if ($hash -cne [string]$entry.sha256) { throw 'Customized REPO Skill is protected.' }
+                if ($hash -cne [string]$entry.sha256) {
+                    $relinquish = $null -ne $retirement
+                    throw 'Customized REPO Skill is protected.'
+                }
                 & $GitExecutable -C $Repository check-ignore --quiet -- $entry.targetPath
                 if ($LASTEXITCODE -ne 0) { throw 'REPO Skill is not ignored and untracked.' }
                 $observations += [pscustomobject]@{root=$Repository; path=$entry.targetPath; sha256=$hash}
             }
 
+            if ($null -ne $retirement) {
+                if ($null -eq $user) { throw $userError }
+                if ($userSkillId) {
+                    $replacement = @($TrustedSkills | Where-Object { [string]$_.id -ceq $userSkillId })
+                    if ($replacement.Count -ne 1) { throw "Trusted USER replacement inventory unavailable: $userSkillId." }
+                    $observations += @(Get-UserSharedSkillEvidence $UserHome $userObservation $replacement[0])
+                }
+                elseif (@($user.files | Where-Object { [string]$_.skillId -ceq $id }).Count -gt 0) {
+                    throw 'Retired Skill is still managed in USER; update USER before migration.'
+                }
+            }
         }
         catch { $reason = $_.Exception.Message }
-        $results.Add([pscustomobject]@{id=$id; removable=($null -eq $reason); reason=$reason; entries=$entries
-            observations=$observations; userHome=$UserHome; userManifestSha256=$userManifestHash; gitState=$gitState})
+        $results.Add([pscustomobject]@{id=$id; removable=($null -eq $reason); relinquish=$relinquish; reason=$reason; entries=$entries
+            observations=$observations; userHome=$UserHome; userSkillId=$userSkillId; userManifestSha256=$userManifestHash; gitState=$gitState})
     }
     return @($results.ToArray())
 }
@@ -415,9 +497,11 @@ function Assert-RepoSharedSkillsMigrationEvidence {
             if ($LASTEXITCODE -ne 0) { throw 'Skill migration ignore state changed concurrently.' }
         }
     }
-    foreach ($root in @($Repository, $Skill.userHome)) {
-        $expected = @($Skill.observations | Where-Object { $_.root -ceq $root -and -not ($root -ceq $Repository -and $RemovedPaths -ccontains [string]$_.path) } | ForEach-Object path | Sort-Object)
-        if (((Get-RepoSkillTreeFiles $root $Skill.id) -join "`n") -cne ($expected -join "`n")) { throw 'Skill migration inventory changed concurrently.' }
+    $expectedRepoPaths = @($Skill.observations | Where-Object { $_.root -ceq $Repository -and $RemovedPaths -cnotcontains [string]$_.path } | ForEach-Object path | Sort-Object)
+    if (((Get-RepoSkillTreeFiles $Repository $Skill.id) -join "`n") -cne ($expectedRepoPaths -join "`n")) { throw 'REPO Skill migration inventory changed concurrently.' }
+    if ($Skill.userSkillId) {
+        $expectedUserPaths = @($Skill.observations | Where-Object root -CEQ $Skill.userHome | ForEach-Object path | Sort-Object)
+        if (((Get-RepoSkillTreeFiles $Skill.userHome $Skill.userSkillId) -join "`n") -cne ($expectedUserPaths -join "`n")) { throw 'USER Skill migration inventory changed concurrently.' }
     }
 }
 
