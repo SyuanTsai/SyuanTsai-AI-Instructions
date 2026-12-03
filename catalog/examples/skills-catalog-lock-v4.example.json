@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 4,
+  "catalogId": "example-agent-skills-v3",
+  "catalogSha256": "1d5c61e35414dc6288361f4b8b5339e5043f15ee80a96f8fb3ba229a211dacc7",
+  "projectionContractSha256": "488b93d25eed36b8f6aedeb5ef0a900134dbf08e6d6927dd693f9b415c8151f0",
+  "sources": [
+    {
+      "id": "agent-skills",
+      "repository": "https://github.com/example/agent-skills-catalog.git",
+      "requestedRef": "v1.0.0",
+      "requestedRefType": "tag",
+      "resolvedCommit": "0123456789abcdef0123456789abcdef01234567",
+      "resolvedVersion": "1.0.0",
+      "archiveSha256": "ace766a2b07f0363c8b3b6bb19e9462a0042d9acc56efc9f3fd8c4a62e4de1c4"
+    }
+  ],
+  "skills": [
+    {
+      "id": "manage-task-handoff",
+      "sourceId": "agent-skills",
+      "sourcePath": "skills/manage-task-handoff",
+      "contentSha256": "12271f40dbabd29cc1df0f5e31fc7d2ff3964c60aa352549eeba7ab8f4c7e602"
+    },
+    {
+      "id": "work-with-jira",
+      "sourceId": "agent-skills",
+      "sourcePath": "skills/work-with-jira",
+      "contentSha256": "c128cc450181ffca8fd72956b80bf3df462a87b7363cf574241fbb24f850b143"
+    }
+  ],
+  "catalogSchemaVersion": 3,
+  "consumerCi": {
+    "activationEpoch": null,
+    "repositories": {
+      "1": {
+        "centralCommit": "1111111111111111111111111111111111111111",
+        "status": "eligible"
+      },
+      "2": {
+        "centralCommit": "2222222222222222222222222222222222222222",
+        "status": "quarantined"
+      }
+    }
+  }
+}

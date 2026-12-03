@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/schemas/skills-catalog-lock-v4.schema.json",
+  "title": "Agent Skills Catalog lock v4 with Catalog v3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "catalogId",
+    "catalogSha256",
+    "projectionContractSha256",
+    "sources",
+    "skills",
+    "catalogSchemaVersion",
+    "consumerCi"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 4
+    },
+    "catalogId": {
+      "$ref": "#/$defs/stableId"
+    },
+    "catalogSha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "projectionContractSha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/source"
+      }
+    },
+    "skills": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/skill"
+      }
+    },
+    "catalogSchemaVersion": {
+      "const": 3
+    },
+    "consumerCi": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "activationEpoch",
+        "repositories"
+      ],
+      "properties": {
+        "activationEpoch": {
+          "type": [
+            "null",
+            "string"
+          ],
+          "pattern": "^[1-9][0-9]*(?![\\s\\S])"
+        },
+        "repositories": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[1-9][0-9]*(?![\\s\\S])"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "centralCommit",
+              "status"
+            ],
+            "properties": {
+              "centralCommit": {
+                "$ref": "#/$defs/commit"
+              },
+              "status": {
+                "enum": [
+                  "eligible",
+                  "quarantined"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "stableId": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?(?![\\s\\S])"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "repository",
+        "requestedRef",
+        "requestedRefType",
+        "resolvedCommit",
+        "resolvedVersion",
+        "archiveSha256"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/stableId"
+        },
+        "repository": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "requestedRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "requestedRefType": {
+          "type": "string",
+          "enum": [
+            "branch",
+            "tag",
+            "commit"
+          ]
+        },
+        "resolvedCommit": {
+          "$ref": "#/$defs/commit"
+        },
+        "resolvedVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "archiveSha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "skill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "sourceId",
+        "sourcePath",
+        "contentSha256"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/stableId"
+        },
+        "sourceId": {
+          "$ref": "#/$defs/stableId"
+        },
+        "sourcePath": {
+          "type": "string",
+          "pattern": "^skills/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?(?![\\s\\S])"
+        },
+        "contentSha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    }
+  }
+}

@@ -78,38 +78,23 @@ Describe 'SYP258 source tool identity freeze' {
     }
 }
 
-Describe 'SYP-488 consumer supervisor credential boundary' {
-    # Scenario: Pre-authority Git and the verified supervisor are inspected together.
-    # Purpose: Git receives no credential alias, while only prepare may receive the resolver token through the authority supervisor.
-    It 'UnitT990_separates_pre_authority_git_from_prepare_only_token_delivery' {
-        $root=Split-Path -Parent $PSScriptRoot
-        $bootstrap=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'consumer/bootstrap/Invoke-PinnedAuthority.ps1')
-        $supervisor=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'scripts/consumer/ConsumerBootstrapSupervisor.psm1')
-        foreach($name in @('STANDARD_VALIDATION_GITHUB_API_TOKEN','GITHUB_TOKEN','GH_TOKEN')){
-            $bootstrap|Should Match ([regex]::Escape("SetEnvironmentVariable(`$name,`$null,'Process')"))
+Describe 'Central Lock credential boundary' {
+    # Scenario: The checked-out candidate runs only in the platform job.
+    # Purpose: Keep central read and App credentials confined to separate protected jobs.
+    It 'UnitT990_keeps_read_and_publisher_credentials_out_of_platform_legs' {
+        $root = Split-Path -Parent $PSScriptRoot
+        $workflow = Get-Content -Raw (Join-Path $root 'consumer/workflows/central-lock.yml')
+        $leg = [regex]::Match($workflow, '(?ms)^  check:\r?\n.*?(?=^  verify:)').Value
+        if ($leg -cnotmatch 'Execute the frozen central check' -or $leg -match 'secrets\.|github\.token|checks:\s*write') {
+            throw 'The platform job must run the selected tool without credentials.'
         }
-        $bootstrap|Should Match 'maintenance\.auto=false'
-        $bootstrap|Should Match 'gc\.autoDetach=false'
-        $supervisor|Should Match "CurrentPhase-ceq'prepare'"
-        $supervisor|Should Match "CurrentPhase-cne'prepare'"
-        $supervisor|Should Match 'credential sentinel and was suppressed'
-    }
-}
-
-Describe 'P11-pin phase-scoped resolver credential' {
-    # Scenario: Consumer workflows acquire tools in prepare and then run candidate-controlled phases.
-    # Purpose: Make the read-only workflow token unavailable to validate, finalize, aggregate, and every candidate child.
-    It 'UnitT950_limits_the_token_to_prepare_and_clears_all_aliases' {
-        $root=Split-Path -Parent $PSScriptRoot
-        $formal=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'consumer/workflows/consumer-gate.yml')
-        $transition=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'consumer/workflows/consumer-gate-transition.yml')
-        ([regex]::Matches($formal,'STANDARD_VALIDATION_GITHUB_API_TOKEN:')).Count|Should Be 1
-        ([regex]::Matches($transition,'STANDARD_VALIDATION_GITHUB_API_TOKEN:')).Count|Should Be 1
-        $entry=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'scripts/consumer/Invoke-ConsumerSourceGate.ps1')
-        $module=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'scripts/consumer/ConsumerGate.psm1')
-        foreach($name in @('STANDARD_VALIDATION_GITHUB_API_TOKEN','GITHUB_TOKEN','GH_TOKEN')){$entry.Contains($name)|Should Be $true;$module.Contains($name)|Should Be $true}
-        $entry.Contains('Invoke-GateCredentialScopedPreparation $authorityRoot $CandidateRoot $WorkRoot $Platform $binding $eventRepository $token')|Should Be $true
-        $module.Contains('Assert-GateCredentialAbsent $WorkRoot $Token')|Should Be $true
+        if (([regex]::Matches($workflow,'permission-checks:\s*write')).Count -ne 1) {
+            throw 'Only the protected reporter may receive Checks write access.'
+        }
+        $driver = Get-Content -Raw (Join-Path $root 'scripts/consumer/Invoke-CentralLockCheck.ps1')
+        if ($driver -cnotmatch "(?m)Invoke-GateCredentialScopedPreparation .*''\)") {
+            throw 'The Standard preparation entrypoint must receive an empty credential.'
+        }
     }
 }
 
@@ -2280,14 +2265,14 @@ Describe 'Third-party raw Skill tool boundary' {
             if (@($source.properties.PSObject.Properties.Name | Where-Object {$_ -in @('testRoot','testFiles','testFilter')}).Count -ne 0) {throw 'Source callers cannot choose a central suite subset.'}
         }
     }
-    # Scenario: A future v2 pin might be mistaken for authority to change protected readers or remove consumer tests.
-    # Purpose: Keep reader upgrade ordering and downstream source-copy adoption separate from resolver and schema changes.
+    # Scenario: A central Lock tool upgrade might be mistaken for authority to change protected readers or remove consumer tests.
+    # Purpose: Bind reader replacement to the selected central gate and keep source-copy adoption separate from a tool upgrade.
     It 'UnitT06_documents_consumer_gate_replacement_before_source_copy_adoption' {
         $root=Split-Path -Parent $PSScriptRoot
         $standard=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'docs/standards/skill-repository-standard.md')
         foreach($required in @(
-            'scripts/consumer/Invoke-ConsumerSourceGate.ps1', 'config/consumer-gate.json',
-            'consumer/legacy-migration.json', 'The protected source layer contains only the bootstrap and authority-published workflow templates',
+            '中央 Lock 選定提交的 `consumer/central-lock-check.py`', 'config/consumer-gate.json',
+            'consumer/legacy-migration.json', 'The protected source layer contains the approved reader, repository identity binding and authority-published workflow templates',
             'Repository-local readers are replaced by the authority consumer gate', 'deleted or split', 'complete discovered test tree',
             'A pin or immutable version update alone MUST NOT transfer ownership',
             'Source-copy equivalence or removal is deferred to downstream adoption',

@@ -1,0 +1,5 @@
+{
+  "centralRepository": "example-org/central",
+  "centralRepositoryId": 100,
+  "consumerRepositoryId": 200
+}

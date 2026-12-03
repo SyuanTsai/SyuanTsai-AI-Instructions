@@ -28,12 +28,12 @@
         {
           "path": "config/pester-6.2.0-closure.lock.json",
           "disposition": "delete",
-          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by authority-pin and gate data."
+          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by protected gate data."
         },
         {
           "path": "config/standard-v1.json",
           "disposition": "delete",
-          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by authority-pin and gate data."
+          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by protected gate data."
         },
         {
           "path": "scripts/CorePesterIntegrity.psm1",
@@ -346,7 +346,7 @@
         {
           "path": "config/pester-6.2.0-closure.lock.json",
           "disposition": "delete",
-          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by authority-pin and gate data."
+          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by protected gate data."
         },
         {
           "path": "config/skillspector-exceptions.json",
@@ -386,7 +386,7 @@
         {
           "path": "config/standard-v1.json",
           "disposition": "delete",
-          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by authority-pin and gate data."
+          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by protected gate data."
         },
         {
           "path": "scripts/AtlassianSourceCommon.psm1",
@@ -894,12 +894,12 @@
         {
           "path": "config/pester-6.2.0-closure.lock.json",
           "disposition": "delete",
-          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by authority-pin and gate data."
+          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by protected gate data."
         },
         {
           "path": "config/standard-v1.json",
           "disposition": "delete",
-          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by authority-pin and gate data."
+          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by protected gate data."
         },
         {
           "path": "scripts/CorePesterIntegrity.psm1",
@@ -909,7 +909,7 @@
         {
           "path": "scripts/Get-SourcePin.ps1",
           "disposition": "delete",
-          "reason": "Tuple-generating legacy pin helper is replaced by config/authority-pin.json."
+          "reason": "Historical tuple generator, retired after migration."
         },
         {
           "path": "scripts/Invoke-CorePester.ps1",
@@ -1041,12 +1041,12 @@
         {
           "path": "config/pester-6.2.0-closure.lock.json",
           "disposition": "delete",
-          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by authority-pin and gate data."
+          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by protected gate data."
         },
         {
           "path": "config/standard-v1.json",
           "disposition": "delete",
-          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by authority-pin and gate data."
+          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by protected gate data."
         },
         {
           "path": "scripts/CorePesterIntegrity.psm1",
@@ -1155,12 +1155,12 @@
         {
           "path": "config/standard-v1.json",
           "disposition": "delete",
-          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by authority-pin and gate data."
+          "reason": "Legacy authority tuple or repository-local Pester closure is replaced by protected gate data."
         },
         {
           "path": "scripts/Get-SourcePin.ps1",
           "disposition": "delete",
-          "reason": "Tuple-generating legacy pin helper is replaced by config/authority-pin.json."
+          "reason": "Historical tuple generator, retired after migration."
         },
         {
           "path": "scripts/Install-LatestPowerShell.ps1",

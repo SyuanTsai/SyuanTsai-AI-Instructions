@@ -9,8 +9,7 @@ function Import-SkillsCatalogJson {
     )
     $fullPath = [System.IO.Path]::GetFullPath($Path)
     if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { throw "$DocumentName does not exist: $fullPath" }
-    try { return Get-Content -Raw -Encoding UTF8 -LiteralPath $fullPath | ConvertFrom-Json }
-    catch { throw "$DocumentName is not valid JSON: $fullPath. $($_.Exception.Message)" }
+    return ConvertFrom-StrictUtf8JsonBytes -Bytes ([IO.File]::ReadAllBytes($fullPath)) -DocumentName $DocumentName
 }
 
 function Test-HasProperty {
@@ -42,7 +41,7 @@ function Assert-NonEmptyString {
 function Assert-StableId {
     param([object] $Value,[string] $Context)
     Assert-NonEmptyString -Value $Value -Context $Context
-    if ([string]$Value -cnotmatch '^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$') { throw "$Context must be lowercase kebab-case and at most 64 characters: $Value" }
+    if ([string]$Value -cnotmatch '\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\z') { throw "$Context must be lowercase kebab-case and at most 64 characters: $Value" }
 }
 
 function Assert-StringArray {
@@ -86,7 +85,7 @@ function Assert-Array {
 function Assert-Sha256 {
     param([object] $Value,[string] $Context)
     if ($Value -isnot [string]) { throw "$Context must be a string." }
-    if ([string]$Value -cnotmatch '^[0-9a-f]{64}$') { throw "$Context must be a lowercase 64-character SHA-256 hash." }
+    if ([string]$Value -cnotmatch '\A[0-9a-f]{64}\z') { throw "$Context must be a lowercase 64-character SHA-256 hash." }
 }
 
 function Get-RawFileSha256 {
@@ -118,7 +117,23 @@ function ConvertFrom-StrictUtf8JsonBytes {
     }
     try {
         $text = (New-Object System.Text.UTF8Encoding($false,$true)).GetString($Bytes)
-        return $text | ConvertFrom-Json
+        # Check the root before ConvertFrom-Json can enumerate a singleton array.
+        if ($text -cnotmatch '\A[ \t\r\n]*\{') { throw 'JSON document root must be an object.' }
+        if ($null -ne ('System.Text.Json.JsonDocument' -as [type])) {
+            $json = [System.Text.Json.JsonDocument]::Parse($text)
+            try { Assert-UniqueCatalogJsonProperties -Element $json.RootElement }
+            finally { $json.Dispose() }
+        }
+        else {
+            # Windows PowerShell 5.1 has no System.Text.Json.
+            $cursor = @{ Text = $text; Index = 0 }
+            Assert-LegacyCatalogJsonValue -Cursor $cursor
+            if ($text.Substring($cursor.Index) -cnotmatch '\A[ \t\r\n]*\z') { throw 'Unexpected trailing JSON content.' }
+        }
+        if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
+            return ConvertFrom-Json -InputObject $text -DateKind String
+        }
+        return ConvertFrom-Json -InputObject $text
     }
     catch { throw "$DocumentName must be valid UTF-8 JSON without a BOM. $($_.Exception.Message)" }
 }
@@ -126,7 +141,7 @@ function ConvertFrom-StrictUtf8JsonBytes {
 function Assert-FullCommitSha {
     param([object] $Value,[string] $Context)
     if ($Value -isnot [string]) { throw "$Context resolvedCommit must be a string." }
-    if ([string]$Value -cnotmatch '^[0-9a-f]{40}$') { throw "$Context resolvedCommit must be a full 40-character commit SHA." }
+    if ([string]$Value -cnotmatch '\A[0-9a-f]{40}\z') { throw "$Context resolvedCommit must be a full 40-character commit SHA." }
 }
 
 function Test-IsSafeRepositoryPath {
@@ -696,26 +711,131 @@ function Assert-SkillsCatalogLockV3 {
     Assert-SkillsCatalogLockCanonical -Lock $Lock -Catalog $Catalog -SchemaVersion 3
 }
 
+function Assert-SkillsCatalogLockV4 {
+    param([Parameter(Mandatory = $true)][object] $Lock,[Parameter(Mandatory = $true)][object] $Catalog)
+    $payloadNames = @('catalogId','catalogSha256','projectionContractSha256','sources','skills')
+    $context = 'Skills Catalog lock v4'
+    Assert-OnlyProperties -Object $Lock -Allowed (@('schemaVersion','catalogSchemaVersion','consumerCi') + $payloadNames) -Context $context
+    Assert-SchemaVersion -Document $Lock -Expected 4 -DocumentName $context
+    $catalogVersion = Get-RequiredProperty -Object $Lock -Name 'catalogSchemaVersion' -Context $context
+    if (($catalogVersion -isnot [int] -and $catalogVersion -isnot [long]) -or $catalogVersion -ne 3) {
+        throw 'Skills Catalog lock v4 requires catalogSchemaVersion 3 in the bridge.'
+    }
+    $ci = Get-RequiredProperty -Object $Lock -Name 'consumerCi' -Context $context
+    if ($ci -isnot [pscustomobject]) { throw 'Skills Catalog lock consumerCi must be an object.' }
+    Assert-OnlyProperties -Object $ci -Allowed @('activationEpoch','repositories') -Context "$context consumerCi"
+    $epoch = Get-RequiredProperty -Object $ci -Name 'activationEpoch' -Context "$context consumerCi"
+    if ($null -ne $epoch -and ($epoch -isnot [string] -or $epoch -cnotmatch '\A[1-9][0-9]*\z')) {
+        throw 'Skills Catalog lock activationEpoch is invalid.'
+    }
+    $repositories = Get-RequiredProperty -Object $ci -Name 'repositories' -Context "$context consumerCi"
+    if ($repositories -isnot [pscustomobject]) { throw 'Skills Catalog lock repositories must be an object.' }
+    foreach ($property in $repositories.PSObject.Properties) {
+        if ($property.Name -cnotmatch '\A[1-9][0-9]*\z' -or $property.Value -isnot [pscustomobject]) {
+            throw 'Skills Catalog lock contains an invalid repository ID or row.'
+        }
+        $row = $property.Value
+        Assert-OnlyProperties -Object $row -Allowed @('centralCommit','status') -Context "$context repository row"
+        Assert-FullCommitSha -Value (Get-RequiredProperty -Object $row -Name 'centralCommit' -Context $context) -Context $context
+        $status = Get-RequiredProperty -Object $row -Name 'status' -Context $context
+        if ($status -isnot [string] -or $status -cnotin @('eligible','quarantined')) {
+            throw 'Skills Catalog lock contains an invalid repository status.'
+        }
+    }
+    $payload = [ordered]@{schemaVersion = 3}
+    foreach ($name in $payloadNames) {
+        $payload[$name] = Get-RequiredProperty -Object $Lock -Name $name -Context $context
+    }
+    Assert-SkillsCatalogLockV3 -Lock ([pscustomobject]$payload) -Catalog $Catalog
+}
+
+function Assert-UniqueCatalogJsonProperties {
+    param([System.Text.Json.JsonElement] $Element)
+    switch ($Element.ValueKind) {
+        'Object' {
+            # PSCustomObject cannot preserve case-distinct property names.
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($property in $Element.EnumerateObject()) {
+                if (-not $seen.Add($property.Name)) { throw 'Duplicate property in JSON.' }
+                Assert-UniqueCatalogJsonProperties -Element $property.Value
+            }
+        }
+        'Array' {
+            foreach ($item in $Element.EnumerateArray()) { Assert-UniqueCatalogJsonProperties -Element $item }
+        }
+        'String' { [void]$Element.GetString() }
+    }
+}
+
+$script:CatalogJsonToken = [regex]'\G[ \t\r\n]*(?<token>"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|[{}\[\],:]|true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)'
+
+function Read-LegacyCatalogJsonToken($Cursor) {
+    $match = $script:CatalogJsonToken.Match($Cursor.Text, $Cursor.Index)
+    if (-not $match.Success) { throw 'Invalid JSON token.' }
+    $Cursor.Index += $match.Length
+    return $match.Groups['token'].Value
+}
+
+function Assert-LegacyCatalogJsonValue($Cursor, [int] $Depth = 0) {
+    if ($Depth -ge 64) { throw 'JSON nesting limit exceeded.' }
+    $token = Read-LegacyCatalogJsonToken $Cursor
+    if ($token -ceq '{') {
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $key = Read-LegacyCatalogJsonToken $Cursor
+        if ($key -ceq '}') { return }
+        do {
+            if (-not $key.StartsWith('"')) { throw 'Invalid JSON property name.' }
+            $decoded = (ConvertFrom-Json -InputObject ('{"key":' + $key + '}')).key
+            if (-not $seen.Add($decoded)) { throw 'Duplicate property in JSON.' }
+            if ((Read-LegacyCatalogJsonToken $Cursor) -cne ':') { throw 'Missing JSON property separator.' }
+            Assert-LegacyCatalogJsonValue $Cursor ($Depth + 1)
+            $separator = Read-LegacyCatalogJsonToken $Cursor
+            if ($separator -ceq '}') { return }
+            if ($separator -cne ',') { throw 'Invalid JSON object separator.' }
+            $key = Read-LegacyCatalogJsonToken $Cursor
+        } while ($true)
+    }
+    if ($token -ceq '[') {
+        $start = $Cursor.Index
+        if ((Read-LegacyCatalogJsonToken $Cursor) -ceq ']') { return }
+        $Cursor.Index = $start
+        do {
+            Assert-LegacyCatalogJsonValue $Cursor ($Depth + 1)
+            $separator = Read-LegacyCatalogJsonToken $Cursor
+            if ($separator -ceq ']') { return }
+            if ($separator -cne ',') { throw 'Invalid JSON array separator.' }
+        } while ($true)
+    }
+    if ($token -cin @('}',']',',',':')) { throw 'Invalid JSON value.' }
+}
+
 function Assert-SkillsCatalogLock {
     param([Parameter(Mandatory = $true)][object] $Lock,[Parameter(Mandatory = $true)][object] $Catalog)
     $catalogVersion = Get-RequiredProperty -Object $Catalog -Name 'schemaVersion' -Context 'Skills Catalog'
     $lockVersion = Get-RequiredProperty -Object $Lock -Name 'schemaVersion' -Context 'Skills Catalog lock'
     if ($catalogVersion -isnot [int] -and $catalogVersion -isnot [long]) { throw 'Skills Catalog schemaVersion must be an integer.' }
     if ($lockVersion -isnot [int] -and $lockVersion -isnot [long]) { throw 'Skills Catalog lock schemaVersion must be an integer.' }
+    if ($lockVersion -eq 4) { Assert-SkillsCatalogLockV4 -Lock $Lock -Catalog $Catalog; return }
     if ([int64]$catalogVersion -ne [int64]$lockVersion) { throw "Skills Catalog lock schemaVersion '$lockVersion' does not match Skills Catalog schemaVersion '$catalogVersion'." }
     switch ([int64]$lockVersion) {
         1 { Assert-SkillsCatalogLockV1 -Lock $Lock -Catalog $Catalog; return }
         2 { Assert-SkillsCatalogLockV2 -Lock $Lock -Catalog $Catalog; return }
         3 { Assert-SkillsCatalogLockV3 -Lock $Lock -Catalog $Catalog; return }
-        default { throw "Unsupported Skills Catalog lock schemaVersion '$lockVersion'; supported versions are 1, 2 and 3." }
+        default { throw "Unsupported Skills Catalog lock schemaVersion '$lockVersion'; supported versions are 1, 2, 3 and 4." }
     }
 }
 
 function Test-SkillsCatalogLockDocument {
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)][string] $LockPath,[Parameter(Mandatory = $true)][string] $CatalogPath)
-    $catalog=Test-SkillsCatalogDocument -CatalogPath $CatalogPath; $lock=Import-SkillsCatalogJson -Path $LockPath -DocumentName 'Skills Catalog lock'; Assert-SkillsCatalogLock -Lock $lock -Catalog $catalog
-    $catalogFileSha256=Get-RawFileSha256 -Path $CatalogPath; if ([string]$lock.catalogSha256 -cne $catalogFileSha256) { throw "Skills Catalog lock catalogSha256 does not match the Catalog file: expected $catalogFileSha256." }
+    $catalogBytes = [IO.File]::ReadAllBytes([IO.Path]::GetFullPath($CatalogPath))
+    $lockBytes = [IO.File]::ReadAllBytes([IO.Path]::GetFullPath($LockPath))
+    $catalog = ConvertFrom-StrictUtf8JsonBytes -Bytes $catalogBytes -DocumentName 'Skills Catalog'
+    $lock = ConvertFrom-StrictUtf8JsonBytes -Bytes $lockBytes -DocumentName 'Skills Catalog lock'
+    Assert-SkillsCatalog -Catalog $catalog
+    Assert-SkillsCatalogLock -Lock $lock -Catalog $catalog
+    $catalogFileSha256 = Get-BytesSha256 -Bytes $catalogBytes
+    if ([string]$lock.catalogSha256 -cne $catalogFileSha256) { throw "Skills Catalog lock catalogSha256 does not match the Catalog file: expected $catalogFileSha256." }
     return $lock
 }
 
@@ -730,7 +850,7 @@ function Assert-ManagedManifestV2 {
         $artifactType=Get-RequiredProperty -Object $entry -Name 'artifactType' -Context 'managed manifest file'; Assert-NonEmptyString -Value $artifactType -Context 'managed manifest file artifactType'; if (@('instruction','skill') -cnotcontains [string]$artifactType) { throw "Unsupported managed manifest artifactType '$artifactType'." }
         $artifactId=Get-RequiredProperty -Object $entry -Name 'artifactId' -Context 'managed manifest file'; Assert-StableId -Value $artifactId -Context 'managed manifest file artifactId'; Assert-StableId -Value (Get-RequiredProperty -Object $entry -Name 'sourceId' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sourceId"
         Assert-HttpsRepositoryUrl -Value (Get-RequiredProperty -Object $entry -Name 'sourceRepository' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sourceRepository"; Assert-NonEmptyString -Value (Get-RequiredProperty -Object $entry -Name 'sourceRef' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sourceRef"
-        $sourceCommit=Get-RequiredProperty -Object $entry -Name 'sourceCommit' -Context "managed manifest file '$artifactId'"; if ($sourceCommit -isnot [string]) { throw "managed manifest file '$artifactId' sourceCommit must be a string." }; if ([string]$sourceCommit -cnotmatch '^[0-9a-f]{40}$') { throw "managed manifest file '$artifactId' sourceCommit must be a full 40-character commit SHA." }; Assert-NonEmptyString -Value (Get-RequiredProperty -Object $entry -Name 'sourceVersion' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sourceVersion"
+        $sourceCommit=Get-RequiredProperty -Object $entry -Name 'sourceCommit' -Context "managed manifest file '$artifactId'"; if ($sourceCommit -isnot [string]) { throw "managed manifest file '$artifactId' sourceCommit must be a string." }; if ([string]$sourceCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw "managed manifest file '$artifactId' sourceCommit must be a full 40-character commit SHA." }; Assert-NonEmptyString -Value (Get-RequiredProperty -Object $entry -Name 'sourceVersion' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sourceVersion"
         $sourcePath=Get-RequiredProperty -Object $entry -Name 'sourcePath' -Context "managed manifest file '$artifactId'"; $targetPath=Get-RequiredProperty -Object $entry -Name 'targetPath' -Context "managed manifest file '$artifactId'"
         if (-not (Test-IsSafeRepositoryPath -Value $sourcePath)) { throw "Unsafe source path in managed manifest: $sourcePath" }; if (-not (Test-IsSafeRepositoryPath -Value $targetPath)) { throw "Unsafe target path in managed manifest: $targetPath" }; if ($targetPaths.ContainsKey([string]$targetPath)) { throw "Duplicate target path in managed manifest: $targetPath" }; $targetPaths[[string]$targetPath]=$true
         Assert-Sha256 -Value (Get-RequiredProperty -Object $entry -Name 'sha256' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sha256"
@@ -768,7 +888,7 @@ function Assert-ManagedManifestV3 {
         Assert-HttpsRepositoryUrl -Value (Get-RequiredProperty -Object $entry -Name 'sourceRepository' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sourceRepository"
         Assert-NonEmptyString -Value (Get-RequiredProperty -Object $entry -Name 'sourceRef' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sourceRef"
         $sourceCommit = Get-RequiredProperty -Object $entry -Name 'sourceCommit' -Context "managed manifest file '$artifactId'"
-        if ($sourceCommit -isnot [string] -or [string]$sourceCommit -cnotmatch '^[0-9a-f]{40}$') { throw "managed manifest file '$artifactId' sourceCommit must be a full 40-character commit SHA." }
+        if ($sourceCommit -isnot [string] -or [string]$sourceCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw "managed manifest file '$artifactId' sourceCommit must be a full 40-character commit SHA." }
         Assert-NonEmptyString -Value (Get-RequiredProperty -Object $entry -Name 'sourceVersion' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sourceVersion"
         $sourcePath = Get-RequiredProperty -Object $entry -Name 'sourcePath' -Context "managed manifest file '$artifactId'"
         $targetPath = Get-RequiredProperty -Object $entry -Name 'targetPath' -Context "managed manifest file '$artifactId'"
@@ -968,7 +1088,7 @@ function Assert-ManagedManifestV4 {
         Assert-HttpsRepositoryUrl -Value (Get-RequiredProperty -Object $entry -Name 'sourceRepository' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sourceRepository"
         Assert-NonEmptyString -Value (Get-RequiredProperty -Object $entry -Name 'sourceRef' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sourceRef"
         $sourceCommit = Get-RequiredProperty -Object $entry -Name 'sourceCommit' -Context "managed manifest file '$artifactId'"
-        if ($sourceCommit -isnot [string] -or [string]$sourceCommit -cnotmatch '^[0-9a-f]{40}$') { throw "managed manifest file '$artifactId' sourceCommit must be a full 40-character commit SHA." }
+        if ($sourceCommit -isnot [string] -or [string]$sourceCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw "managed manifest file '$artifactId' sourceCommit must be a full 40-character commit SHA." }
         Assert-NonEmptyString -Value (Get-RequiredProperty -Object $entry -Name 'sourceVersion' -Context "managed manifest file '$artifactId'") -Context "managed manifest file '$artifactId' sourceVersion"
         $sourcePath = Get-RequiredProperty -Object $entry -Name 'sourcePath' -Context "managed manifest file '$artifactId'"
         $targetPath = Get-RequiredProperty -Object $entry -Name 'targetPath' -Context "managed manifest file '$artifactId'"
@@ -1041,7 +1161,7 @@ function Assert-UserSkillsManagedManifestV1 {
     Assert-SchemaVersion -Document $Manifest -Expected 1 -DocumentName 'user Skills managed manifest'
     Assert-HttpsRepositoryUrl -Value (Get-RequiredProperty -Object $Manifest -Name 'catalogRepository' -Context 'user Skills managed manifest') -Context 'user Skills managed manifest catalogRepository'
     $catalogCommit = Get-RequiredProperty -Object $Manifest -Name 'catalogCommit' -Context 'user Skills managed manifest'
-    if ($catalogCommit -isnot [string] -or [string]$catalogCommit -cnotmatch '^[0-9a-f]{40}$') { throw 'user Skills managed manifest catalogCommit must be a full 40-character commit SHA.' }
+    if ($catalogCommit -isnot [string] -or [string]$catalogCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw 'user Skills managed manifest catalogCommit must be a full 40-character commit SHA.' }
     Assert-StableId -Value (Get-RequiredProperty -Object $Manifest -Name 'catalogId' -Context 'user Skills managed manifest') -Context 'user Skills managed manifest catalogId'
     Assert-Sha256 -Value (Get-RequiredProperty -Object $Manifest -Name 'lockSha256' -Context 'user Skills managed manifest') -Context 'user Skills managed manifest lockSha256'
     $files = Get-RequiredProperty -Object $Manifest -Name 'files' -Context 'user Skills managed manifest'
@@ -1055,7 +1175,7 @@ function Assert-UserSkillsManagedManifestV1 {
         Assert-HttpsRepositoryUrl -Value (Get-RequiredProperty -Object $entry -Name 'sourceRepository' -Context "user Skills managed manifest file '$skillId'") -Context "user Skills managed manifest file '$skillId' sourceRepository"
         Assert-NonEmptyString -Value (Get-RequiredProperty -Object $entry -Name 'sourceRef' -Context "user Skills managed manifest file '$skillId'") -Context "user Skills managed manifest file '$skillId' sourceRef"
         $sourceCommit = Get-RequiredProperty -Object $entry -Name 'sourceCommit' -Context "user Skills managed manifest file '$skillId'"
-        if ($sourceCommit -isnot [string] -or [string]$sourceCommit -cnotmatch '^[0-9a-f]{40}$') { throw "user Skills managed manifest file '$skillId' sourceCommit must be a full 40-character commit SHA." }
+        if ($sourceCommit -isnot [string] -or [string]$sourceCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw "user Skills managed manifest file '$skillId' sourceCommit must be a full 40-character commit SHA." }
         Assert-NonEmptyString -Value (Get-RequiredProperty -Object $entry -Name 'sourceVersion' -Context "user Skills managed manifest file '$skillId'") -Context "user Skills managed manifest file '$skillId' sourceVersion"
         $sourcePath = Get-RequiredProperty -Object $entry -Name 'sourcePath' -Context "user Skills managed manifest file '$skillId'"
         $targetPath = Get-RequiredProperty -Object $entry -Name 'targetPath' -Context "user Skills managed manifest file '$skillId'"
@@ -1088,7 +1208,7 @@ function Assert-UserSkillsManagedManifestFiles {
         Assert-HttpsRepositoryUrl -Value (Get-RequiredProperty -Object $entry -Name 'sourceRepository' -Context "user Skills managed manifest file '$skillId'") -Context "user Skills managed manifest file '$skillId' sourceRepository"
         Assert-NonEmptyString -Value (Get-RequiredProperty -Object $entry -Name 'sourceRef' -Context "user Skills managed manifest file '$skillId'") -Context "user Skills managed manifest file '$skillId' sourceRef"
         $sourceCommit = Get-RequiredProperty -Object $entry -Name 'sourceCommit' -Context "user Skills managed manifest file '$skillId'"
-        if ($sourceCommit -isnot [string] -or [string]$sourceCommit -cnotmatch '^[0-9a-f]{40}$') { throw "user Skills managed manifest file '$skillId' sourceCommit must be a full 40-character commit SHA." }
+        if ($sourceCommit -isnot [string] -or [string]$sourceCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw "user Skills managed manifest file '$skillId' sourceCommit must be a full 40-character commit SHA." }
         Assert-NonEmptyString -Value (Get-RequiredProperty -Object $entry -Name 'sourceVersion' -Context "user Skills managed manifest file '$skillId'") -Context "user Skills managed manifest file '$skillId' sourceVersion"
         $sourcePath = Get-RequiredProperty -Object $entry -Name 'sourcePath' -Context "user Skills managed manifest file '$skillId'"
         $targetPath = Get-RequiredProperty -Object $entry -Name 'targetPath' -Context "user Skills managed manifest file '$skillId'"
@@ -1307,7 +1427,7 @@ function Assert-SyncConfigurationV4 {
     foreach ($propertyName in @('excludedRepositoryUrls','excludedRepositoryPaths')) { Assert-StringArray -Value (Get-RequiredProperty -Object $Configuration -Name $propertyName -Context 'AI instruction sync configuration') -Context "AI instruction sync configuration $propertyName" -AllowEmpty }
     $selection=Get-RequiredProperty -Object $Configuration -Name 'catalog' -Context 'AI instruction sync configuration'; Assert-OnlyProperties -Object $selection -Allowed @('repository','ref','profiles','includeSkills','excludeSkills') -Context 'AI instruction sync configuration catalog'; Assert-HttpsRepositoryUrl -Value (Get-RequiredProperty -Object $selection -Name 'repository' -Context 'AI instruction sync configuration catalog') -Context 'AI instruction sync configuration catalog repository'
     if ([string]$selection.repository -cne $script:CanonicalAiInstructionsRepository) { throw "AI instruction sync configuration catalog repository must be the canonical repository '$script:CanonicalAiInstructionsRepository'." }
-    $catalogRef=Get-RequiredProperty -Object $selection -Name 'ref' -Context 'AI instruction sync configuration catalog'; Assert-NonEmptyString -Value $catalogRef -Context 'AI instruction sync configuration catalog ref'; if ([string]$catalogRef -cnotmatch '^[0-9a-f]{40}$') { throw 'AI instruction sync configuration catalog ref must be a full lowercase commit SHA.' }
+    $catalogRef=Get-RequiredProperty -Object $selection -Name 'ref' -Context 'AI instruction sync configuration catalog'; Assert-NonEmptyString -Value $catalogRef -Context 'AI instruction sync configuration catalog ref'; if ([string]$catalogRef -cnotmatch '\A[0-9a-f]{40}\z') { throw 'AI instruction sync configuration catalog ref must be a full lowercase commit SHA.' }
     Assert-StableIdArray -Value (Get-RequiredProperty -Object $selection -Name 'profiles' -Context 'AI instruction sync configuration catalog') -Context 'AI instruction sync configuration catalog profiles' -AllowEmpty; Assert-StableIdArray -Value (Get-RequiredProperty -Object $selection -Name 'includeSkills' -Context 'AI instruction sync configuration catalog') -Context 'AI instruction sync configuration catalog includeSkills' -AllowEmpty; Assert-StableIdArray -Value (Get-RequiredProperty -Object $selection -Name 'excludeSkills' -Context 'AI instruction sync configuration catalog') -Context 'AI instruction sync configuration catalog excludeSkills' -AllowEmpty
     $profileIds=@{}; foreach ($catalogProfile in @($Catalog.profiles)) { $profileIds[[string]$catalogProfile.id]=$true }; $skillIds=@{}; foreach ($skill in @($Catalog.skills)) { $skillIds[[string]$skill.id]=$true }
     foreach ($profileId in @($selection.profiles)) { if (-not $profileIds.ContainsKey([string]$profileId)) { throw "AI instruction sync configuration references unknown profile '$profileId'." } }
@@ -1349,9 +1469,17 @@ function Assert-LegacyManagedManifestV1 {
 function Test-SkillsCatalogContract {
     [CmdletBinding()]
     param([Parameter(Mandatory=$true)][string]$CatalogPath,[Parameter(Mandatory=$true)][string]$LockPath,[Parameter(Mandatory=$true)][string]$ManifestPath,[Parameter(Mandatory=$true)][string]$ConfigurationPath)
-    $catalog=Test-SkillsCatalogDocument -CatalogPath $CatalogPath
-    $lock=Import-SkillsCatalogJson -Path $LockPath -DocumentName 'Skills Catalog lock'; Assert-SkillsCatalogLock -Lock $lock -Catalog $catalog; $catalogFileSha256=Get-RawFileSha256 -Path $CatalogPath; if ([string]$lock.catalogSha256 -cne $catalogFileSha256) { throw "Skills Catalog lock catalogSha256 does not match the Catalog file: expected $catalogFileSha256." }
-    $manifest=Import-SkillsCatalogJson -Path $ManifestPath -DocumentName 'managed manifest'; Assert-ManagedManifest -Manifest $manifest; if ([string]$manifest.catalogId -cne [string]$catalog.catalogId) { throw 'managed manifest catalogId does not match the Skills Catalog.' }; $lockFileSha256=Get-RawFileSha256 -Path $LockPath; if ([string]$manifest.lockSha256 -cne $lockFileSha256) { throw "managed manifest lockSha256 does not match the Catalog lock file: expected $lockFileSha256." }
+    $catalogBytes = [IO.File]::ReadAllBytes([IO.Path]::GetFullPath($CatalogPath))
+    $lockBytes = [IO.File]::ReadAllBytes([IO.Path]::GetFullPath($LockPath))
+    $catalog = ConvertFrom-StrictUtf8JsonBytes -Bytes $catalogBytes -DocumentName 'Skills Catalog'
+    $lock = ConvertFrom-StrictUtf8JsonBytes -Bytes $lockBytes -DocumentName 'Skills Catalog lock'
+    Assert-SkillsCatalog -Catalog $catalog
+    Assert-SkillsCatalogLock -Lock $lock -Catalog $catalog
+    if ($lock.catalogSha256 -cne (Get-BytesSha256 -Bytes $catalogBytes)) { throw 'Skills Catalog lock catalogSha256 does not match the Catalog file.' }
+    $manifest = Import-SkillsCatalogJson -Path $ManifestPath -DocumentName 'managed manifest'
+    Assert-ManagedManifest -Manifest $manifest
+    if ($manifest.catalogId -cne $catalog.catalogId) { throw 'managed manifest catalogId does not match the Skills Catalog.' }
+    if ($manifest.lockSha256 -cne (Get-BytesSha256 -Bytes $lockBytes)) { throw 'managed manifest lockSha256 does not match the Catalog lock file.' }
     $configuration=Import-SkillsCatalogJson -Path $ConfigurationPath -DocumentName 'AI instruction sync configuration'; Assert-SyncConfigurationV4 -Configuration $configuration -Catalog $catalog
     return [pscustomobject]@{CatalogId=[string]$catalog.catalogId;SourceCount=@($catalog.sources).Count;SkillCount=@($catalog.skills).Count;ProfileCount=@($catalog.profiles).Count;ManifestFileCount=@($manifest.files).Count}
 }

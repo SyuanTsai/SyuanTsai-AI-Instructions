@@ -175,3 +175,13 @@ Installer 將 schema v1／v2／v3／v4 idempotent 正規化為 v4：
 - Stable installer 先以內建 canonical identity／archive hash／git HEAD verifier 驗證 candidate source，通過後才 import candidate contract；接著在 install lock 內重驗 expected current commit 與 updater 決策時的 mode/channel/ref，並於 staging 完成 parse、Catalog/Lock 與 runtime bundle 驗證，再替換 launcher、updater、Agent environment updater、cleanup、runtime 與 config。任何 pre-swap failure 都清除 transaction directories，正常 mutation 例外會完整 rollback，rollback 本身失敗才保留 backup path。
 
 Production wrapper 已完成 config validation、compatibility/dependency selection、routing、immutable acquisition、manifest v2 wiring 與 v1 safe migration。Mutation engine 只接受 wrapper 產生的已組合 archive 與 immutable provenance；舊單一來源直接呼叫模式已移除。Tracked reserved artifact 會先由隔離 remediation 備份並解除追蹤，再進入正常 v1／v2 migration；相同 strict legacy parser 也供舊 runtime 的明確授權 pollution cleanup 使用。
+
+### Lock v4 bridge
+
+[Lock v4](schemas/skills-catalog-lock-v4.schema.json) adds consumer CI selection to the existing v3 Catalog payload.
+The [example](examples/skills-catalog-lock-v4.example.json) uses synthetic repository IDs and commits.
+The runtime v3 / sync config v5 combination accepts Catalog v3 with either Lock v3 or a v4 bridge.
+Runtime v2 / sync config v4 retains its Catalog v2 / Lock v2 route. The v1 loaders and archived bundles retain their own immutable version pairing.
+Catalog and Lock digests are computed over the original UTF-8 bytes, including any JSON document-final newline.
+The consumer reader verifies activation and qualification against protected state in the same central tree.
+The v1–v3 writer refuses an existing v4 document. A protected scope-plan writer is required before v4 publication.

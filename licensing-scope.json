@@ -51,7 +51,6 @@
       "path": ".claude/CLAUDE.md",
       "license": "Apache-2.0"
     },
-
     {
       "path": ".codex/AGENTS.en.md",
       "license": "Apache-2.0"
@@ -316,7 +315,6 @@
       "path": "instructions/common/bootstrap-section.md",
       "license": "Apache-2.0"
     },
-
     {
       "path": "catalog/README.md",
       "license": "Apache-2.0"
@@ -1438,18 +1436,6 @@
       "license": "Apache-2.0"
     },
     {
-      "path": "tests/fixtures/Invoke-ConsumerGateCredentialFixture.ps1",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "tests/fixtures/consumer-bootstrap-cleanup-fixture.ps1",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "tests/fixtures/consumer-gate-credential-oracle.ps1",
-      "license": "Apache-2.0"
-    },
-    {
       "path": "tests/fixtures/consumer-gate-http-fixture.ps1",
       "license": "Apache-2.0"
     },
@@ -1774,19 +1760,11 @@
       "license": "Apache-2.0"
     },
     {
-      "path": ".github/workflows/consumer-transition-probe.yml",
-      "license": "Apache-2.0"
-    },
-    {
       "path": ".github/workflows/skill-tools-path-patch.yml",
       "license": "Apache-2.0"
     },
     {
       "path": "consumer/README.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "consumer/bootstrap/Invoke-PinnedAuthority.ps1",
       "license": "Apache-2.0"
     },
     {
@@ -1798,19 +1776,11 @@
       "license": "Apache-2.0"
     },
     {
-      "path": "consumer/schemas/consumer-authority-pin-v1.schema.json",
-      "license": "Apache-2.0"
-    },
-    {
       "path": "consumer/schemas/consumer-gate-config-v1.schema.json",
       "license": "Apache-2.0"
     },
     {
       "path": "consumer/schemas/consumer-legacy-migration-v1.schema.json",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "consumer/workflows/consumer-gate-transition.yml",
       "license": "Apache-2.0"
     },
     {
@@ -1850,23 +1820,7 @@
       "license": "Apache-2.0"
     },
     {
-      "path": "tests/Invoke-ConsumerRepinProbe.ps1",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "tests/Invoke-ConsumerTransitionProbe.ps1",
-      "license": "Apache-2.0"
-    },
-    {
       "path": "tests/Invoke-SkillToolsPathPatchProbe.ps1",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "tests/consumer-bootstrap.Tests.ps1",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "tests/consumer-gate-workflow.Tests.ps1",
       "license": "Apache-2.0"
     },
     {
@@ -1875,22 +1829,6 @@
     },
     {
       "path": "tests/fixtures/windows-git-owned-process-shim.cs",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "tests/fixtures/consumer-transition-probe/base/scripts/Legacy.ps1",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "tests/fixtures/consumer-transition-probe/candidate/scripts/Test-FixtureRepository.ps1",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "tests/fixtures/consumer-transition-probe/candidate/skills/fixture/SKILL.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": "tests/fixtures/consumer-transition-probe/candidate/tests/Fixture.Tests.ps1.template",
       "license": "Apache-2.0"
     },
     {
@@ -1935,6 +1873,46 @@
     },
     {
       "path": "tests/windows-core-shard-weights.json",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "catalog/examples/skills-catalog-lock-v4.example.json",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "catalog/schemas/skills-catalog-lock-v4.schema.json",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "consumer/bootstrap/central_lock.py",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "consumer/central-lock-admission.py",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "consumer/central-lock-check.py",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "consumer/examples/central-lock-binding.json",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "consumer/workflows/central-lock.yml",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "scripts/consumer/Invoke-CentralLockCheck.ps1",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "tests/central-lock-bridge.Tests.ps1",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "tests/test_central_lock.py",
       "license": "Apache-2.0"
     }
   ]

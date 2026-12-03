@@ -62,6 +62,24 @@ Describe 'Skills source routing plan' {
         [int]$plan.Skills[0].sourceLayoutVersion | Should Be 3
     }
 
+    # Scenario: The same Catalog is paired with an activated v4 bridge of the v3 Lock.
+    # Purpose: Preserve source routing and reject an incompatible bridge version.
+    It 'UnitT06_routes_v4_bridge_sources_with_the_v3_payload' {
+        $catalog = Get-Content -Raw -LiteralPath (Join-Path $script:RepositoryRoot 'catalog/examples/skills-catalog-v3.example.json') | ConvertFrom-Json
+        $lock = Get-Content -Raw -LiteralPath (Join-Path $script:RepositoryRoot 'catalog/examples/skills-catalog-lock-v3.example.json') | ConvertFrom-Json
+        $expected = Resolve-SkillsSourcePlan -Catalog $catalog -Lock $lock -SkillIds @('work-with-jira')
+        $lock.schemaVersion = 4
+        $lock | Add-Member -NotePropertyName catalogSchemaVersion -NotePropertyValue 3
+        $lock | Add-Member -NotePropertyName consumerCi -NotePropertyValue ([pscustomobject]@{
+            activationEpoch = '1'
+            repositories = [pscustomobject]@{ '42' = [pscustomobject]@{ centralCommit = ('a' * 40); status = 'eligible' } }
+        })
+        $actual = Resolve-SkillsSourcePlan -Catalog $catalog -Lock $lock -SkillIds @('work-with-jira')
+        ($actual | ConvertTo-Json -Depth 10 -Compress) | Should Be ($expected | ConvertTo-Json -Depth 10 -Compress)
+        $lock.catalogSchemaVersion = 2
+        Assert-ThrowsMessage { Resolve-SkillsSourcePlan -Catalog $catalog -Lock $lock -SkillIds @('work-with-jira') } 'requires catalogSchemaVersion 3'
+    }
+
     # Scenario: Selected Skills belong to two independent Catalog sources.
     # Purpose: Produce one deterministic plan containing both routed Skills and both required sources.
     It 'UnitT10_routes_selected_skills_to_two_independent_sources' {

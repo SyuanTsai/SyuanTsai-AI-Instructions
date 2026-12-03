@@ -6,11 +6,10 @@ $ErrorActionPreference = 'Stop'
 
 $script:ClosureDocumentExtensions = @('.md', '.markdown', '.txt', '.rst', '.adoc')
 $script:ClosureDocumentNames = @('LICENSE', 'NOTICE', 'CHANGELOG')
-$script:ClosureTemplatePaths = @(
-    'scripts/Invoke-PinnedAuthority.ps1',
-    '.github/workflows/consumer-gate.yml',
-    '.github/workflows/consumer-gate-transition.yml'
-)
+$script:ClosureTemplatePaths = @{
+    'scripts/central_lock.py' = 'consumer/bootstrap/central_lock.py'
+    '.github/workflows/central-lock.yml' = 'consumer/workflows/central-lock.yml'
+}
 $script:ClosureAliases = @{
     'gc'   = 'Get-Content'
     'cat'  = 'Get-Content'
@@ -1023,13 +1022,8 @@ function Get-ConsumerManifestClosure {
         if ($treeEntry.Mode -notin @('100644', '100755')) {
             continue
         }
-        if ($Stage -eq 'conversion' -and $path -in $script:ClosureTemplatePaths) {
-            $authorityRelativePath = if ($path -eq 'scripts/Invoke-PinnedAuthority.ps1') {
-                'consumer/bootstrap/Invoke-PinnedAuthority.ps1'
-            }
-            else {
-                'consumer/workflows/' + [IO.Path]::GetFileName($path)
-            }
+        if ($Stage -eq 'conversion' -and $script:ClosureTemplatePaths.ContainsKey($path)) {
+            $authorityRelativePath = $script:ClosureTemplatePaths[$path]
             $authorityPath = Join-Path $AuthorityRoot $authorityRelativePath
             $expected = if (Test-Path -LiteralPath $authorityPath -PathType Leaf) {
                 (Get-FileHash -LiteralPath $authorityPath -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -6230,7 +6230,7 @@ if (Test-Path -LiteralPath $configurationFullPath -PathType Leaf) {
         }
         catch { throw (New-AiInstructionsRefusalException -Code 'closure-invalid' -Message "Projection-aware bootstrap routing validation failed: $($_.Exception.Message)" -InnerException $_.Exception) }
         $runtimeLockSha256 = Get-RawContentHash -Path $runtimeLockPath
-        if ([int64]$runtimeCatalog.schemaVersion -ne 3 -or [int64]$runtimeLock.schemaVersion -ne 3 -or
+        if ([int64]$runtimeCatalog.schemaVersion -ne 3 -or [int64]$runtimeLock.schemaVersion -notin @(3, 4) -or
             [string]$runtimeCatalog.catalogId -cne [string]$configuration.catalogId -or
             $runtimeLockSha256 -cne [string]$configuration.lockSha256 -or
             [string]$runtimeLock.projectionContractSha256 -cne [string]$configuration.projectionContractSha256 -or

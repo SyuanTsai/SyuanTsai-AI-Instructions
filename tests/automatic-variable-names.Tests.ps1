@@ -36,7 +36,6 @@ Describe 'PowerShell 自動與偏好變數名稱' {
             @{ Path = 'scripts/Invoke-StandardValidation.ps1'; Name = 'LASTEXITCODE'; Reason = '執行本機檢查前初始化退出碼，避免讀到前次結果。' }
             @{ Path = 'delivery/SYP-216/test-candidate-user-lifecycle.ps1'; Name = 'LASTEXITCODE'; Reason = '執行 Git 前清除前次退出碼。' }
             @{ Path = 'tests/consumer-source-gate.Tests.ps1'; Name = 'LASTEXITCODE'; Reason = '測試後還原原先的退出碼。' }
-            @{ Path = 'tests/Invoke-ConsumerRepinProbe.ps1'; Name = 'LASTEXITCODE'; Reason = '探測成功後明確清除測試子行程留下的退出碼。' }
             @{ Path = 'tests/standard-validation-resolver-hardening.Tests.ps1'; Name = 'LASTEXITCODE'; Reason = '安排與清理用來驗證退出碼不外洩的測試狀態。' }
             @{ Path = 'tests/static-approved-exceptions.Tests.ps1'; Name = 'LASTEXITCODE'; Reason = '測試替身回報掃描命令成功的退出碼。' }
         )
