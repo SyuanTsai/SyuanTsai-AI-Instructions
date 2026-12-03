@@ -9,8 +9,9 @@ import sys
 root = Path(__file__).resolve().parent
 sys.path.insert(0, str(root if __name__ == "__main__" and (root / "central_lock.py").is_file()
                        else root / "bootstrap"))
-from central_lock import (DIGEST, PLATFORMS, REPO_ID, SHA, SLUG, Rejected, blob,
-                          digest, fields, matches, parse, require, resolve_lock)
+from central_lock import (CATALOG, DIGEST, LOCK, PLATFORMS, REPO_ID, SHA, SLUG,
+                          Rejected, blob, digest, fields, git, matches, parse,
+                          read_bridge, require, resolve_lock)
 
 
 CONTROL = "consumer/central-lock-admission.json"
@@ -34,6 +35,63 @@ def approved(record):
             and all(matches(DIGEST, record[key]) for key in ("authorityPromotion", "enforcementBinding")))
 
 
+def read_state(repo, source, central):
+    state = parse(blob(repo, source, CONTROL, "admission-state-missing"), "invalid-admission-state")
+    require(fields(state, "schemaVersion", "centralRepositoryId", "activation", "policy",
+                   "security", "pause", "qualification")
+            and type(state["schemaVersion"]) is int and state["schemaVersion"] == 1
+            and positive(state["centralRepositoryId"]) and state["centralRepositoryId"] == central,
+            "invalid-admission-state")
+    return state
+
+
+def activation_epoch(activation):
+    require(fields(activation, "state", "epoch", "lockRevision", "mandatoryRepositories"),
+            "invalid-activation-proof")
+    epoch = activation["epoch"]
+    mandatory = activation["mandatoryRepositories"]
+    require(isinstance(mandatory, list) and all(matches(REPO_ID, key) for key in mandatory)
+            and len(mandatory) == len(set(mandatory)), "invalid-activation-members")
+    if epoch is None:
+        require(activation["state"] == "never-activated" and activation["lockRevision"] is None
+                and not mandatory, "activation-proof-mismatch")
+    else:
+        require(activation["state"] == "active" and matches(REPO_ID, epoch)
+                and matches(DIGEST, activation["lockRevision"]) and bool(mandatory),
+                "activation-proof-mismatch")
+    return epoch
+
+
+def verify_active_lock(activation, ci, lock_revision):
+    rows = ci["repositories"]
+    require(activation["epoch"] == ci["activationEpoch"]
+            and activation["lockRevision"] == lock_revision
+            and all(key in rows and rows[key]["status"] == "eligible"
+                    for key in activation["mandatoryRepositories"]), "activation-proof-mismatch")
+
+
+def verify_epoch_history(repo, source, central, epoch):
+    # Only first parents were protected main snapshots. Check prior proof revisions
+    # so an unrelated commit cannot make an already-reverted snapshot admissible.
+    history = git(repo, "log", "--first-parent", "--full-history", "--diff-merges=first-parent",
+                  "--diff-filter=AMT", "--no-patch", "--format=%H", source, "--", CONTROL,
+                  reason="activation-history-unavailable").decode("ascii").splitlines()
+    for base in history:
+        if base == source:
+            continue
+        require(matches(SHA, base), "activation-history-unavailable")
+        proof = read_state(repo, base, central)["activation"]
+        base_epoch = activation_epoch(proof)
+        if base_epoch is None:
+            continue
+        raw = blob(repo, base, LOCK, "lock-unavailable")
+        catalog = blob(repo, base, CATALOG, "invalid-catalog")
+        verify_active_lock(proof, read_bridge(raw, catalog)["consumerCi"], digest(raw))
+        # Canonical decimal strings compare numerically by length and then by digit.
+        require(epoch is not None and (len(epoch), epoch) >= (len(base_epoch), base_epoch),
+                "activation-epoch-rollback")
+
+
 def admission(repo, attempt):
     source = attempt["lockSourceCommit"]
     consumer = attempt["consumerRepositoryId"]
@@ -45,27 +103,13 @@ def admission(repo, attempt):
     lock = parse(lock_bytes, "invalid-lock")
     require(commit == selected and digest(lock_bytes) == attempt["lockRevision"]
             and epoch == attempt["activationEpoch"], "admission-lock-mismatch")
-    state = parse(blob(repo, source, CONTROL, "admission-state-missing"), "invalid-admission-state")
-    require(fields(state, "schemaVersion", "centralRepositoryId", "activation", "policy",
-                   "security", "pause", "qualification")
-            and type(state["schemaVersion"]) is int and state["schemaVersion"] == 1
-            and positive(state["centralRepositoryId"]) and state["centralRepositoryId"] == central,
-            "invalid-admission-state")
+    state = read_state(repo, source, central)
     activation = state["activation"]
-    require(fields(activation, "state", "epoch", "lockRevision", "mandatoryRepositories")
-            and activation["epoch"] == epoch, "activation-epoch-mismatch")
-    mandatory = activation["mandatoryRepositories"]
-    require(isinstance(mandatory, list) and all(matches(REPO_ID, key) for key in mandatory)
-            and len(mandatory) == len(set(mandatory)), "invalid-activation-members")
-    if epoch is None:
-        require(activation["state"] == "never-activated" and activation["lockRevision"] is None
-                and not mandatory, "activation-proof-mismatch")
-    else:
-        rows = lock["consumerCi"]["repositories"]
-        require(activation["state"] == "active" and activation["lockRevision"] == attempt["lockRevision"]
-                and str(consumer) in mandatory
-                and all(key in rows and rows[key]["status"] == "eligible" for key in mandatory),
-                "activation-proof-mismatch")
+    require(activation_epoch(activation) == epoch, "activation-epoch-mismatch")
+    if epoch is not None:
+        verify_active_lock(activation, lock["consumerCi"], attempt["lockRevision"])
+        require(str(consumer) in activation["mandatoryRepositories"], "activation-proof-mismatch")
+    verify_epoch_history(repo, source, central, epoch)
 
     policy, security, pause, qualification = (state[key] for key in
                                                ("policy", "security", "pause", "qualification"))

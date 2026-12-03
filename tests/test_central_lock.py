@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -295,6 +296,54 @@ foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
         self.document["consumerCi"]["activationEpoch"] = None
         with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
             self.publish_fixture("report-null-after-activation")
+
+
+    # Scenario: Both the Lock and its matching proof are reverted on central main.
+    # Purpose: Reject a coherent rollback even after a subsequent unrelated commit.
+    def test_InterT40_rejects_rollback_of_lock_and_activation_proof(self):
+        self.publish_fixture("pre-activation")
+        inactive = deepcopy(self.state["activation"])
+
+        def activate(epoch):
+            self.document["consumerCi"]["activationEpoch"] = epoch
+            self.state["activation"] = {"state": "active", "epoch": epoch,
+                                        "lockRevision": reader.digest(raw(self.document)),
+                                        "mandatoryRepositories": ["1"]}
+
+        activate("9")
+        self.publish_fixture("active-9")
+        earlier = deepcopy(self.state["activation"])
+        activate("10")
+        self.publish_fixture("active-10")
+        for name, proof in (("rollback-null", inactive), ("rollback-9", earlier)):
+            with self.subTest(epoch=proof["epoch"]):
+                self.document["consumerCi"]["activationEpoch"] = proof["epoch"]
+                self.state["activation"] = proof
+                with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
+                    self.publish_fixture(name)
+                write(self.central, "unrelated.txt", name.encode())
+                with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
+                    self.publish_fixture(f"{name}-descendant")
+        activate("11")
+        self.publish_fixture("active-11")
+
+
+class Workflow(unittest.TestCase):
+    # Scenario: Windows checks out the base and candidate before the isolated reader runs.
+    # Purpose: Keep plain LF blobs clean even when the runner defaults to CRLF.
+    def test_UnitT10_configures_lf_before_cutover_checkouts(self):
+        workflow = (ROOT / "consumer/workflows/central-lock.yml").read_text(encoding="utf-8")
+        check = re.search(r"(?ms)^  check:\n(.*?)(?=^  \w+:\n)", workflow)
+        self.assertIsNotNone(check)
+        steps = check[1].split("\n      - ")
+        checkouts = {path: index for index, step in enumerate(steps)
+                     if step.startswith("uses: actions/checkout@")
+                     for path in re.findall(r"(?m)^          path: (base|candidate)$", step)}
+        self.assertEqual(checkouts.keys(), {"base", "candidate"})
+        setup = re.compile(r"(?m)^        shell: pwsh\n        run: \|\n"
+                           r"          git config --global core\.autocrlf false\n"
+                           r"          git config --global core\.eol lf$")
+        self.assertTrue(any(setup.search(step) for step in steps[:min(checkouts.values())]))
 
 
 if __name__ == "__main__":
