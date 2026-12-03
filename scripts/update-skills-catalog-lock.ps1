@@ -149,6 +149,16 @@ function New-ProjectionLockFromExistingLock {
     }
 }
 
+# The legacy generator cannot carry forward or authorize consumer rows.
+foreach ($existingPath in @($OutputPath, $BaseLockPath)) {
+    if ($existingPath -and (Test-Path -LiteralPath $existingPath -PathType Leaf)) {
+        $document = Import-SkillsCatalogJson -Path $existingPath -DocumentName 'Existing Skills Catalog lock'
+        if ($document.schemaVersion -eq 4 -or $null -ne $document.PSObject.Properties['consumerCi']) {
+            throw 'Skills Catalog lock v4 requires the protected consumer scope-plan generator.'
+        }
+    }
+}
+
 $catalog = Test-SkillsCatalogDocument -CatalogPath $CatalogPath
 $pins = Test-SkillsCatalogSourcePinsDocument -SourcePinsPath $SourcePinsPath -CatalogPath $CatalogPath
 $pinsById = @{}

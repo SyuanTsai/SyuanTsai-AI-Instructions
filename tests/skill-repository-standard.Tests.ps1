@@ -4088,8 +4088,8 @@ public sealed class C245NonCooperativeStream : Stream {
             'platform-neutral Core lane', 'every `*.Tests.ps1` leaf name **MUST** be unique under an ordinal case-insensitive comparison', 'A cancelled Windows Core aggregate **MUST** fail explicitly', 'Windows Core continues to require exactly five reviewed skips', 'core-test-skip-inventory.json', 'union equals the expected plan', 'tests/golden/', 'inspect each golden change line by line', 'standards-conformance.yml',
             'schema v2', 'testOwnership', 'unknown schema or ownership values',
             'SourceValidation execution remains owned by the central source-validation function',
-            'scripts/consumer/Invoke-ConsumerSourceGate.ps1', 'config/consumer-gate.json',
-            'consumer/legacy-migration.json', 'The protected source layer contains only the bootstrap and authority-published workflow templates',
+            'consumer/central-lock-check.py', 'config/consumer-gate.json',
+            'consumer/legacy-migration.json', 'The protected source layer contains the approved reader, repository identity binding and authority-published workflow templates',
             'Repository-local readers are replaced by the authority consumer gate', 'deleted or split', 'complete discovered test tree',
             'A pin or immutable version update alone MUST NOT transfer ownership',
             'Source-copy equivalence or removal is deferred to downstream adoption',
@@ -5979,8 +5979,8 @@ Describe 'SYP352 cross-platform and three-AI Standard contract' -Tag 'SYP352' {
         (& $hashText $matrixCiLine[0]) | Should -Be 'b003a613ddc37a578327cb7dbcbb6c39ed041a3d6aa300956c8778889c550ab6'
 
         $adoption | Should -Match '已 pin 舊版 Standard 的 repository \*\*MUST\*\* 依其 authority commit 與 member hashes 判定，不追溯套用本次規範'
-        $adoption | Should -Match '升級到包含本次修訂的 authority pin 時，\*\*MUST\*\* 同時採用三平台 matrix 與全部 leg 聚合語意'
-        $adoption | Should -Match '不得只換 pin、沿用單平台 gate，或以 Core-only PASS 滿足三個 source required contexts'
+        $adoption | Should -Match '採用中央 Lock 或更新中央治理工具時，\*\*MUST\*\* 同時採用三平台 matrix 與全部 leg 聚合語意'
+        $adoption | Should -Match '三個 source required contexts \*\*MUST\*\* 以完整 canonical source 驗證為準'
         $adoption | Should -Match '過渡期間 \*\*MUST NOT\*\* 宣稱本 Repository 已通過三平台驗證'
         $adoption | Should -Match 'Workflow regression \*\*MUST\*\* 核對當時實際採用的 Windows 及已加入平台 legs'
         $adoption | Should -Match '過渡期僅在 SYP-353 與 SYP-354 均完成.*Core／Install Smoke 都已具備三平台 required legs'
@@ -6817,29 +6817,29 @@ Describe 'SYP481 exact-fingerprint exception authority' {
     }
 }
 
-Describe 'P11-pin consumer authority Standard contract' {
-    # Scenario: Standard replaces an unconditional archive tuple with verified Git transport and a single consumer pin.
+Describe 'Consumer central Lock Standard contract' {
+    # Scenario: Standard selects an immutable tool using the protected central Lock and verified base identity.
     # Purpose: Bind conformance to commit/tree/inventory while requiring archive hash only when archive transport is used.
-    It 'UnitT980_requires_verified_transport_and_the_single_consumer_pin' {
+    It 'UnitT980_requires_verified_transport_and_central_lock_selection' {
         $root=Split-Path -Parent $PSScriptRoot
         $standard=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'docs/standards/skill-repository-standard.md')
-        foreach($required in @('immutable commit／tree checkout','只有實際使用 archive 時','config/authority-pin.json','consumer-authority-pin-v1.schema.json','git merge-base --is-ancestor','MUST NOT** 使用列舉式 tuple allowlist','retiredInterfaces')){$standard.Contains($required)|Should Be $true}
-        $standard.Contains('acquired authority bundle/archive 的 SHA-256')|Should Be $false
+        foreach($required in @('immutable commit／tree checkout','只有實際使用 archive 時','config/central-lock-binding.json','catalog/skills-catalog-lock.json','git merge-base --is-ancestor','完成切換的 repository **MUST** 移除','retiredInterfaces')){$standard.Contains($required)|Should -Be $true}
+        $standard.Contains('acquired authority bundle/archive 的 SHA-256')|Should -Be $false
     }
     # Scenario: Source CI changes from protected local readers to the authority consumer gate.
     # Purpose: Preserve template bytes, prepare-only credentials, App-sourced contexts, and strict remote alignment.
     It 'UnitT981_requires_the_consumer_gate_workflow_and_remote_boundary' {
         $root=Split-Path -Parent $PSScriptRoot
         $standard=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'docs/standards/skill-repository-standard.md')
-        foreach($required in @('scripts/consumer/Invoke-ConsumerSourceGate.ps1','repositoryChecks','requiredRepositoryChecks','base bootstrap 驗證過的 authority','pull_request_target','strict_required_status_checks_policy=true','event.before','MUST NOT** 使用 App 或 environment','同一 job 內的 candidate 竄改','pre-authority 最小邊界','maintenance.auto','detached GC','60／300 秒','Linux/macOS 的這段 pre-authority Git 沒有獨立 process group','Assert-AuthorityTree','Authority supervisor','phaseEnvironment','credential sentinel','0／10／20／30／40','單一 PR','candidate pin template bytes','consumer-gate-v1')){$standard.Contains($required)|Should Be $true}
-        foreach($retired in @('Protected PR **MUST** 繼續由 exact protected base driver 執行','受保護 reader 的固定 tuple','current governed source-reader set','normal reader PR and merged before')){$standard.Contains($retired)|Should Be $false}
+        foreach($required in @('consumer/central-lock-check.py','repositoryChecks','requiredRepositoryChecks','受保護 reader 驗證過的 authority','consumer/workflows/central-lock.yml','pull_request_target','strict_required_status_checks_policy=true','event.before','發布成功前 **MUST** 重驗 Repo identity','資格、安全及暫停狀態','在途撤回與既有 PASS','候選測試只可在無機密','consumer-gate-v1')){$standard.Contains($required)|Should -Be $true}
+        foreach($retired in @('Protected PR **MUST** 繼續由 exact protected base driver 執行','受保護 reader 的固定 tuple','current governed source-reader set','normal reader PR and merged before')){$standard.Contains($retired)|Should -Be $false}
     }
     # Scenario: Internal use and migration text consume the verified authority checkout.
     # Purpose: Prevent fixed member tuples and stale legacy inventories from surviving the pin transition.
     It 'UnitT982_requires_gate_computed_authority_files_and_exact_conversion_inventory' {
         $root=Split-Path -Parent $PSScriptRoot
         $standard=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'docs/standards/skill-repository-standard.md')
-        foreach($required in @('ExpectedAuthorityFiles` 必須由 gate 從該已驗證 checkout 計算','### 18.2 Consumer gate conversion','inventoryCommit','inventoryTree','#consumer-repository-conversion','MUST NOT** 宣稱 consumer merge enforcement 已生效','Darktide')){$standard.Contains($required)|Should Be $true}
+        foreach($required in @('ExpectedAuthorityFiles` 必須由 gate 從該已驗證 checkout 計算','### 18.2 Consumer gate conversion','#### 18.2.1 Historical pin-based conversion','共同放行收據','inventoryCommit','inventoryTree','#consumer-repository-conversion','MUST NOT** 宣稱 consumer merge enforcement 已生效','Darktide')){$standard.Contains($required)|Should -Be $true}
     }
     # Scenario: A path expression casts either a foldable literal or a non-foldable method-call result.
     # Purpose: Keep R18-01 cast semantics aligned with the runtime while preserving fail-closed dynamic analysis.

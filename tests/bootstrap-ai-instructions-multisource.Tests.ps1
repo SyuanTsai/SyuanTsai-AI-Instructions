@@ -505,9 +505,9 @@ Describe 'SYP-511 launcher capability evidence fan-out' {
     BeforeEach { Remove-Item Env:AI_INSTRUCTIONS_CAPABILITY_EVIDENCE -ErrorAction SilentlyContinue }
     AfterEach { Remove-Item Env:AI_INSTRUCTIONS_CAPABILITY_EVIDENCE -ErrorAction SilentlyContinue }
 
-    # Scenario: Config v5 selects the production observability profile with stored Datadog evidence, no evidence, or an environment absent override.
+    # Scenario: Config v5 and a v4 bridge Lock select the production observability profile with stored Datadog evidence, no evidence, or an environment absent override.
     # Purpose: Reuse persisted evidence for provenance and project candidates while preserving environment precedence and fresh-install filtering.
-    It 'InterT50_fans_out_stored_capability_evidence_with_environment_precedence' {
+    It 'InterT50_fans_out_with_a_v4_bridge_lock_and_preserves_capability_evidence_precedence' {
         $runtime=Join-Path $TestDrive 'runtime';New-Item -ItemType Directory -Force -Path (Join-Path $runtime 'catalog')|Out-Null
         Get-ChildItem -LiteralPath (Join-Path $script:RepositoryRoot 'scripts') -Filter '*.psm1'|Copy-Item -Destination $runtime
         Copy-TestPlatformRuntimeClosure -Destination $runtime
@@ -522,6 +522,12 @@ Describe 'SYP-511 launcher capability evidence fan-out' {
         $source.archiveSha256=$skillArchive.ArchiveSha256
         @($lock.skills|Where-Object id -ceq $skillId)[0].contentSha256=$skillArchive.DatadogContentSha256
         @($lock.skills|Where-Object id -ceq 'plan-production-change')[0].contentSha256=$skillArchive.BaselineContentSha256
+        $lock.schemaVersion = 4
+        $lock | Add-Member -NotePropertyName catalogSchemaVersion -NotePropertyValue 3 -Force
+        $lock | Add-Member -NotePropertyName consumerCi -NotePropertyValue ([pscustomobject]@{
+            activationEpoch = '1'
+            repositories = [pscustomobject]@{ '42' = [pscustomobject]@{ centralCommit = ('a' * 40); status = 'eligible' } }
+        }) -Force
         $lock.catalogSha256=Get-TestFileSha256 $catalogPath
         $contractModule=Import-Module (Join-Path $runtime 'ai-instructions-runtime-contract.psm1') -Force -PassThru
         $lock.projectionContractSha256=&$contractModule {param($Projections) Get-AiInstructionsProjectionContractSha256 -Projections $Projections} $catalog.projections

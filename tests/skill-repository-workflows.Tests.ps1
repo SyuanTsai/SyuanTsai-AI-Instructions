@@ -65,28 +65,20 @@ Describe 'SYP258 explicit source validation contract' {
     }
 }
 
-Describe 'SYP-488 thin consumer bootstrap workflow contract' {
-    # Scenario: Consumer phase budgets now include bootstrap Git and authority-supervisor grace.
-    # Purpose: Keep all published workflow deadlines synchronized with the authority budget and below 150 minutes.
-    It 'UnitT990_binds_consumer_deadlines_and_verified_supervisor_loading' {
-        $root=Split-Path -Parent $PSScriptRoot
-        Import-Module (Join-Path $root 'scripts/consumer/ConsumerGate.psm1') -Force
-        $budget=Get-GateDeadlineBudget
-        $budget.jobTimeoutMinutes|Should Be 150
-        $budget.aggregateJobTimeoutMinutes|Should Be 20
-        foreach($phase in @('prepare','validate','finalize','aggregate')){
-            $budget.phaseBudgets.$phase.bootstrapGitReserveSeconds|Should BeGreaterThan 0
-            $budget.phaseBudgets.$phase.supervisorGraceSeconds|Should BeGreaterThan 0
+Describe 'Central Lock consumer workflow contract' {
+    # Scenario: The template validates three platforms and uses isolated workflows to aggregate and report.
+    # Purpose: Preserve the established contexts and withhold success whenever live central admission fails.
+    It 'UnitT990_binds_platform_legs_and_reauthorizes_before_report' {
+        $root = Split-Path -Parent $PSScriptRoot
+        $template = Get-Content -Raw (Join-Path $root 'consumer/workflows/central-lock.yml')
+        foreach ($pattern in @('timeout-minutes: 150', 'pull_request_target:', 'windows-latest', 'ubuntu-latest',
+                'macos-latest', 'for name in repository-contract skill-validator skill-tools',
+                'REPORT_ADMISSION:.*steps\.report-admission\.outcome')) {
+            if ($template -cnotmatch $pattern) { throw "Central Lock template is missing '$pattern'." }
         }
-        foreach($path in @('consumer/workflows/consumer-gate.yml','consumer/workflows/consumer-gate-transition.yml',
-                '.github/workflows/consumer-transition-probe.yml')){
-            $text=Get-Content -Raw -Encoding UTF8 (Join-Path $root $path)
-            $text|Should Match 'timeout-minutes: 150'
-            $text|Should Match 'timeout-minutes: 20'
-        }
-        $bootstrap=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'consumer/bootstrap/Invoke-PinnedAuthority.ps1')
-        $bootstrap.IndexOf('Assert-AuthorityTree',[StringComparison]::Ordinal)|Should BeLessThan `
-            $bootstrap.LastIndexOf('Import-ConsumerBootstrapSupervisor',[StringComparison]::Ordinal)
+        $admission = $template.IndexOf('Recheck current admission before publishing', [StringComparison]::Ordinal)
+        $publication = $template.IndexOf('Publish required checks', [StringComparison]::Ordinal)
+        if ($admission -lt 0 -or $publication -le $admission) { throw 'Admission must run before check publication.' }
     }
 }
 
@@ -261,7 +253,6 @@ Describe 'Agent Skill authority workflow contract' {
         $script:SetupGoSha = 'b7ad1dad31e06c5925ef5d2fc7ad053ef454303e'
         $script:AuthorityGoVersionRule = 'latest-stable'
         $script:WorkflowExpectations = [ordered]@{
-            '.github/workflows/consumer-transition-probe.yml' = 2
             '.github/workflows/pr8-powershell-validation.yml' = 5
             '.github/workflows/skill-tools-path-patch.yml' = 2
             '.github/workflows/standards-conformance.yml' = 1
@@ -782,7 +773,7 @@ jobs:
                 $jobMatches = [regex]::Matches($jobsBlock.Groups['block'].Value, '(?m)^  ([a-z][a-z0-9-]*):\s*$')
                 if ($relativePath -ceq '.github/workflows/pr8-powershell-validation.yml') {
                     $pullRequestJobNames.Add('windows-core')
-                } elseif($relativePath -in @('.github/workflows/consumer-transition-probe.yml', '.github/workflows/skill-tools-path-patch.yml')) {
+                } elseif($relativePath -in @('.github/workflows/skill-tools-path-patch.yml')) {
                     Assert-Equal $jobMatches.Count 2 "The three-platform probe '$relativePath' must contain one matrix leg and one aggregate job."
                 } elseif($relativePath -ceq '.github/workflows/unix-core.yml') {
                     Assert-Equal $jobMatches.Count 5 'Unix Core must contain changes, plan, authority, shard Pester and aggregate jobs.'
@@ -794,9 +785,9 @@ jobs:
             Assert-NotMatch $workflow 'windows-powershell-51|PowerShell 5\.1|Pester 3\.4\.0|shell:\s*powershell|shell:\s*bash' "Workflow '$relativePath' must not retain a retired PowerShell 5.1 lane."
             Assert-NotMatch $workflow '(?ms)^\s*&\s+\./scripts/[^\r\n]+\.ps1[^\r\n]*\r?\n\s*if\s*\(\s*\$LASTEXITCODE' "Workflow '$relativePath' must use PowerShell success state or exceptions after PowerShell script calls, not a stale native exit code."
             Assert-NotMatch $workflow 'Get-Module Pester -ListAvailable -Name Pester' "Workflow '$relativePath' must not pass Pester both positionally and through -Name."
-            if($relativePath -in @('.github/workflows/consumer-transition-probe.yml', '.github/workflows/skill-tools-path-patch.yml')){
+            if($relativePath -in @('.github/workflows/skill-tools-path-patch.yml')){
                 Assert-Match $workflow '(?s)windows-latest.*ubuntu-latest.*macos-latest' "The three-platform probe '$relativePath' must retain all three platform rows."
-                $expectedDriver = if ($relativePath -ceq '.github/workflows/consumer-transition-probe.yml') { 'tests/Invoke-ConsumerTransitionProbe\.ps1' } else { 'tests/Invoke-SkillToolsPathPatchProbe\.ps1' }
+                $expectedDriver = 'tests/Invoke-SkillToolsPathPatchProbe\.ps1'
                 Assert-Match $workflow $expectedDriver "The three-platform probe '$relativePath' must use its shared local/CI driver."
                 continue
             }
@@ -829,9 +820,8 @@ jobs:
                 Assert-Equal (@($runnerValues | Where-Object { $_ -cne 'windows-latest' }).Count) 0 "Ordinary workflow '$relativePath' may use only windows-latest."
             }
         }
-        Assert-Equal $pullRequestWorkflows.Count 5 'Core, Install Smoke, both three-platform probes, and non-required Unix Core must run for ordinary pull requests.'
+        Assert-Equal $pullRequestWorkflows.Count 4 'Core, Install Smoke, Skill Tools probe, and non-required Unix Core must run for ordinary pull requests.'
         $expectedPullRequestWorkflows = @(
-            '.github/workflows/consumer-transition-probe.yml',
             '.github/workflows/pr8-powershell-validation.yml',
             '.github/workflows/skill-tools-path-patch.yml',
             '.github/workflows/syp101-production-smoke.yml',
@@ -943,7 +933,7 @@ jobs:
         Assert-Match $standard 'Invoke-StandardValidation\.ps1.*skill-repository-standard\.Tests\.ps1.*standard-validation-runner\.Tests\.ps1.*standard-core-pester-adapter\.Tests\.ps1' 'The Standard must map the runner and report owner to its regression paths.'
         Assert-Match $standard 'Resolve-StandardValidationTool\.ps1.*standard-validation-resolver-hardening\.Tests\.ps1' 'The Standard must map the tool resolver to its hardening regression.'
         Assert-Match $standard 'Invoke-StandardAuthorityGate\.ps1.*validation-security-gate\.json.*skill-repository-workflows\.Tests\.ps1' 'The Standard must map authority/security ownership to policy and workflow regressions.'
-        foreach($boundary in @('The protected source layer contains only the bootstrap and authority-published workflow templates', 'Repository-local readers are replaced by the authority consumer gate', 'consumer/legacy-migration.json', 'complete discovered test tree', 'A pin or immutable version update alone MUST NOT transfer ownership', 'Source-copy equivalence or removal is deferred to downstream adoption', 'normal required three-platform Core CI gate', 'Historically, the Code trial protected a repository-local reader set')) {
+        foreach($boundary in @('The protected source layer contains the approved reader, repository identity binding and authority-published workflow templates', 'Repository-local readers are replaced by the authority consumer gate', 'consumer/legacy-migration.json', 'complete discovered test tree', 'A pin or immutable version update alone MUST NOT transfer ownership', 'Source-copy equivalence or removal is deferred to downstream adoption', 'normal required three-platform Core CI gate', 'Historically, the Code trial protected a repository-local reader set')) {
             if(-not $standard.Contains($boundary)){throw "The ownership map is missing the source-reader or adoption boundary '$boundary'."}
         }
         . (Join-Path $script:RepositoryRoot 'scripts/Get-WindowsCorePlan.ps1') -DefineFunctionsOnly
@@ -1062,7 +1052,7 @@ jobs:
     }
 
     # Scenario: Multiple workflows can silently add required pull-request CI, duplicate the authority gate, or reuse an outdated platform lane.
-    # Purpose: Keep Core and Install Smoke as the only required contexts while retaining the reviewed non-required transition probe.
+    # Purpose: Keep Core and Install Smoke as the only required contexts.
     It 'UnitT20_keeps_two_Windows_PR_jobs_and_single_authority_gate' {
         $paths = [ordered]@{
             Core = '.github/workflows/pr8-powershell-validation.yml'
@@ -1070,7 +1060,6 @@ jobs:
             Smoke = '.github/workflows/syp101-production-smoke.yml'
             Lock = '.github/workflows/syp86-production-lock.yml'
             Maintenance = '.github/workflows/validator-maintenance-producer.yml'
-            Probe = '.github/workflows/consumer-transition-probe.yml'
         }
         $workflows = [ordered]@{}
         foreach ($entry in $paths.GetEnumerator()) {
@@ -1078,19 +1067,14 @@ jobs:
             $workflows[$entry.Key] = $workflow
             Assert-Match $workflow 'permissions:\s*contents:\s*read' "$($entry.Key) workflow must use read-only repository permissions."
             Assert-NotMatch $workflow 'sourceMergeExceptionProposal|pr12-source-merge-exception-proposal|sourceMergeDecision|pr12-source-merge-adoption' "$($entry.Key) workflow must not route or publish unrelated source-adoption contexts."
-            if($entry.Key-cne'Probe'){
-                Assert-NotMatch $workflow 'actions/setup-go|STANDARD_GO_RUNTIME_VERSION|STANDARD_GO_COMMAND_PATH|GITHUB_TOKEN' "$($entry.Key) workflow must not restore retired external resolver dependencies."
-            }else{
-                Assert-Match $workflow 'actions/setup-go' 'The transition probe must supply the real resolver Go runtime.'
-                Assert-Match $workflow 'STANDARD_VALIDATION_GITHUB_API_TOKEN:\s*\$\{\{ github\.token \}\}' 'The probe token must be scoped to its real prepare path.'
-            }
+            Assert-NotMatch $workflow 'actions/setup-go|STANDARD_GO_RUNTIME_VERSION|STANDARD_GO_COMMAND_PATH|GITHUB_TOKEN' "$($entry.Key) workflow must not restore retired external resolver dependencies."
+
         }
 
         $smokeEvents = [regex]::Match($workflows.Smoke, '(?ms)^on:\r?\n(?<block>.*?)(?=^permissions:)').Groups['block'].Value
         $standardsEvents = [regex]::Match($workflows.Standards, '(?ms)^on:\r?\n(?<block>.*?)(?=^permissions:)').Groups['block'].Value
         $lockEvents = [regex]::Match($workflows.Lock, '(?ms)^on:\r?\n(?<block>.*?)(?=^permissions:)').Groups['block'].Value
         $maintenanceEvents = [regex]::Match($workflows.Maintenance, '(?ms)^on:\r?\n(?<block>.*?)(?=^permissions:)').Groups['block'].Value
-        $probeEvents = [regex]::Match($workflows.Probe, '(?ms)^on:\r?\n(?<block>.*?)(?=^permissions:)').Groups['block'].Value
         foreach ($pair in @(@{ Name='Smoke'; Events=$smokeEvents })) {
             $pullRequest = [regex]::Match($pair.Events, '(?ms)^  pull_request:\r?\n(?<block>.*?)(?=^  [a-z_]+:\s*$|\z)')
             $push = [regex]::Match($pair.Events, '(?ms)^  push:\r?\n(?<block>.*?)(?=^  [a-z_]+:\s*$|\z)')
@@ -1113,8 +1097,6 @@ jobs:
         Assert-Match $lockEvents '(?ms)^  push:\r?\n.*?^    paths:\s*$' 'SYP86 lock diagnostics may remain path-filtered on push.'
         Assert-NotMatch $workflows.Lock '(?m)^  pull_request:\s*$' 'SYP86 lock must not add an ordinary PR job.'
         Assert-NotMatch $workflows.Maintenance '(?m)^  (pull_request|workflow_run|push|schedule):\s*$' 'Validator maintenance must remain an explicit manual diagnostic producer.'
-        Assert-Match $probeEvents '(?m)^  pull_request:\s*$' 'The transition probe must run on pull requests.'
-        Assert-NotMatch $workflows.Probe '(?m)^\s+name:\s*(Windows Core|Windows Install Smoke)\s*$' 'The probe must not publish a required context name.'
 
         Assert-Equal ([regex]::Matches($workflows.Standards, '(?m)^\s*& \./scripts/Invoke-StandardAuthorityGate\.ps1')).Count 1 'Manual Standards diagnostics must retain one real authority gate.'
         Assert-Equal ([regex]::Matches($workflows.Core, '(?m)^\s*& \./scripts/Invoke-StandardAuthorityGate\.ps1')).Count 1 'Windows Core must invoke the authority gate exactly once.'
@@ -1947,7 +1929,7 @@ Describe 'P11-pin authority workflow isolation' {
             $text.Contains('Invoke-StandardAuthorityGate.ps1')|Should Be $true
             $text.Contains('consumer/workflows/consumer-gate.yml')|Should Be $false
         }
-        foreach($path in @('consumer/workflows/consumer-gate.yml','consumer/workflows/consumer-gate-transition.yml')){Test-Path -LiteralPath (Join-Path $root $path) -PathType Leaf|Should Be $true}
+        foreach($path in @('consumer/workflows/consumer-gate.yml','consumer/workflows/central-lock.yml')){Test-Path -LiteralPath (Join-Path $root $path) -PathType Leaf|Should Be $true}
     }
 }
 

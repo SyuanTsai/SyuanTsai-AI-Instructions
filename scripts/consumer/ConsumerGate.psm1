@@ -890,7 +890,7 @@ function Get-GateManifestEntry([string]$AuthorityRoot,[string]$RepositoryId) {
 function Assert-GateConfig([string]$AuthorityRoot,[string]$CandidateRoot,[string]$EventRepository) {
     $config = Read-GateJson (Join-Path $CandidateRoot 'config/consumer-gate.json') 'consumer gate config'
     Assert-GateExactProperties $config @('schemaVersion','repositoryId','sourceRepository','activeSkills','repositoryChecks') 'consumer gate config'
-    if ($config.schemaVersion -ne 1 -or [string]$config.sourceRepository -cne $EventRepository -or
+    if (($config.schemaVersion -isnot [int] -and $config.schemaVersion -isnot [long]) -or $config.schemaVersion -ne 1 -or [string]$config.sourceRepository -cne $EventRepository -or
         $config.activeSkills -isnot [array] -or $config.repositoryChecks -isnot [array]) { Throw-GateResult INVALID `
             'Consumer gate config identity is invalid.' }
     $actualSkills = Get-GateActiveSkills $CandidateRoot
@@ -903,7 +903,8 @@ function Assert-GateConfig([string]$AuthorityRoot,[string]$CandidateRoot,[string
     foreach ($check in @($config.repositoryChecks)) {
         Assert-GateExactProperties $check @('id','kind','path') 'repository check'
         $path = [string]$check.path
-        if (-not $ids.Add([string]$check.id) -or -not $paths.Add($path)) { Throw-GateResult INVALID 'Repository check IDs and paths must be safe and unique.' }
+        if ($check.id -isnot [string] -or $check.id -cnotmatch '\A[a-z][a-z0-9-]*\z' -or
+            $check.path -isnot [string] -or -not $ids.Add([string]$check.id) -or -not $paths.Add($path)) { Throw-GateResult INVALID 'Repository check IDs and paths must be safe and unique.' }
         if ($check.kind -ceq 'general') {
             if (-not (Test-GateSafeRelativePath $path @('scripts','tests')) -or $path -cnotmatch '\.ps1$' -or $path -match '\.Tests\.ps1$') {
                 Throw-GateResult INVALID 'General repository check path is invalid.'
@@ -999,61 +1000,40 @@ function Test-GateTrackedBlobsEqual([string]$LeftRoot,[string]$LeftRevision,[str
 
 function Assert-GateProtectedFiles([string]$AuthorityRoot,[string]$BaseRoot,[string]$CandidateRoot,$ManifestEntry,
     [string]$BaseRevision,[string]$CandidateRevision,[bool]$Transition) {
-    $bootstrapPath='scripts/Invoke-PinnedAuthority.ps1'
-    if (-not (Test-GateTrackedBlobMatchesFile $CandidateRoot $CandidateRevision $bootstrapPath $AuthorityRoot 'consumer/bootstrap/Invoke-PinnedAuthority.ps1') -and
-        -not (Test-GateTrackedBlobsEqual $CandidateRoot $CandidateRevision $bootstrapPath $BaseRoot $BaseRevision $bootstrapPath)) {
-        Throw-GateResult FAILED 'Candidate bootstrap differs from both authority template and base.'
+    if ($Transition) { Throw-GateResult BLOCKED 'Historical conversion requires the archived authority commit.' }
+    $templates = [ordered]@{
+        'scripts/central_lock.py' = 'consumer/bootstrap/central_lock.py'
+        '.github/workflows/central-lock.yml' = 'consumer/workflows/central-lock.yml'
+    }
+    foreach ($path in $templates.Keys) {
+        if (-not (Test-GateTrackedBlobMatchesFile $CandidateRoot $CandidateRevision $path $AuthorityRoot $templates[$path]) -and
+            -not (Test-GateTrackedBlobsEqual $CandidateRoot $CandidateRevision $path $BaseRoot $BaseRevision $path)) {
+            Throw-GateResult FAILED "Protected Lock file differs from both authority template and base: $path"
+        }
+    }
+    $bindingPath = 'config/central-lock-binding.json'
+    if (-not (Test-GateTrackedBlobsEqual $CandidateRoot $CandidateRevision $bindingPath $BaseRoot $BaseRevision $bindingPath)) {
+        Throw-GateResult FAILED 'Candidate changed the protected central Lock binding.'
     }
     $workflowRoot = Join-Path $CandidateRoot '.github/workflows'
-     $allowed = @('consumer-gate.yml','consumer-gate-transition.yml')
-    $items = @(Get-ChildItem -LiteralPath $workflowRoot -Recurse -Force -ErrorAction Stop)
-    if (@($items | Where-Object PSIsContainer).Count -ne 0) { Throw-GateResult FAILED 'Nested workflow directories are not allowed.' }
-    foreach ($file in @($items)) {
-        $relative = [IO.Path]::GetRelativePath($workflowRoot,$file.FullName).Replace('\','/')
-        if ($relative.Contains('/') -or $allowed -cnotcontains $relative) { Throw-GateResult FAILED "Unexpected workflow: $relative" }
-        $workflowPath=".github/workflows/$relative"
-        $base = Join-Path $BaseRoot $workflowPath
-        if ($relative -ceq 'consumer-gate-transition.yml' -and -not $Transition -and -not (Test-Path $base -PathType Leaf)) {
-            Throw-GateResult FAILED 'Transition workflow is not allowed after transition.'
-        }
-        if (-not (Test-GateTrackedBlobMatchesFile $CandidateRoot $CandidateRevision $workflowPath $AuthorityRoot "consumer/workflows/$relative") -and
-            -not (Test-GateTrackedBlobsEqual $CandidateRoot $CandidateRevision $workflowPath $BaseRoot $BaseRevision $workflowPath)) {
-            Throw-GateResult FAILED "Workflow differs from both authority template and base: $relative"
-        }
+    foreach ($item in @(Get-ChildItem -LiteralPath $workflowRoot -Force -ErrorAction Stop)) {
+        $path = ".github/workflows/$($item.Name)"
+        if ($item.Name -ceq 'central-lock.yml') { continue }
+        if ($item.Name -ceq 'consumer-gate.yml' -and
+            (Test-GateTrackedBlobsEqual $CandidateRoot $CandidateRevision $path $BaseRoot $BaseRevision $path)) { continue }
+        Throw-GateResult FAILED "Unexpected or modified workflow: $($item.Name)"
     }
-    if (-not (Test-Path (Join-Path $workflowRoot 'consumer-gate.yml') -PathType Leaf)) { Throw-GateResult FAILED 'Candidate consumer-gate.yml is missing.' }
-    if ($Transition -and -not (Test-Path (Join-Path $workflowRoot 'consumer-gate-transition.yml') -PathType Leaf)) { Throw-GateResult FAILED `
-        'Transition workflow is missing.' }
     foreach ($record in @($ManifestEntry.files)) {
         $path=[string]$record.path
          $candidatePath=Join-Path $CandidateRoot $path
         if ($record.disposition -in @('delete','split') -and (Test-Path $candidatePath)) { Throw-GateResult FAILED "Removed legacy path is present: $path" }
-        if ($Transition -and $record.disposition -ceq 'split' -and $null -eq (Get-GateBlobOid $CandidateRoot $CandidateRevision ([string]$record.target))) {
-            Throw-GateResult FAILED "Split target is not a tracked regular file: $($record.target)"
-        }
-        if ($Transition -and $record.disposition -ceq 'retain' -and -not(Test-GateExceptionPathInScope $path)) {
-            $candidateOid = Get-GateBlobOid $CandidateRoot $CandidateRevision $path
-            $baseOid = Get-GateBlobOid $BaseRoot $BaseRevision $path
-            if ($null -eq $candidateOid -or $null -eq $baseOid -or $candidateOid -cne $baseOid) {
-                Throw-GateResult FAILED "Retained path must remain unchanged: $path"
-            }
-        }
-        if ($Transition -and $record.disposition -ceq 'update-tests') {
-            $oid=Get-GateBlobOid $CandidateRoot $CandidateRevision $path
-            if ($record.expectedOutcome -ceq 'delete' -and ($null -ne $oid -or (Test-Path $candidatePath))) { Throw-GateResult FAILED `
-                "update-tests path must be deleted: $path" }
-            if ($record.expectedOutcome -ceq 'rewrite') {
-                $baseOid=Get-GateBlobOid $BaseRoot $BaseRevision $path
-                if ($null -eq $oid -or $null -eq $baseOid -or $oid -ceq $baseOid) { Throw-GateResult FAILED "update-tests path must be rewritten: $path" }
-            }
-        }
     }
 }
 
 function Assert-GateTransitionInventory([string]$BaseRoot,$Entry,[string]$BaseRevision,[bool]$Transition) {
     if (-not $Transition) { return }
     $tree=([string](Invoke-GateGit $BaseRoot @('rev-parse',"$BaseRevision^{tree}")).Output[0]).Trim()
-    if ($Entry.status -ceq 'pending-prerequisites') { Throw-GateResult BLOCKED 'Darktide prerequisites are incomplete; see consumer/README.md#darktide-轉換前提.' }
+    if ($Entry.status -ceq 'pending-prerequisites') { Throw-GateResult BLOCKED 'Darktide prerequisites are incomplete; consult the original authority commit for historical conversion evidence.' }
     if ($Entry.inventoryCommit -cne $BaseRevision -or $Entry.inventoryTree -cne $tree) { Throw-GateResult BLOCKED `
         'Repository has advanced; regenerate its manifest in an AII PR first.' }
     $prefixes=@('scripts/','config/','.github/','tests/')

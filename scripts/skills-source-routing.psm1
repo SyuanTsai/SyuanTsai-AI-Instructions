@@ -73,8 +73,16 @@ function Resolve-SkillsSourcePlan {
     $catalogVersion = if ($null -eq $catalogVersionProperty) { 1 } else { [int64]$catalogVersionProperty.Value }
     $lockVersion = if ($null -eq $lockVersionProperty) { 1 } else { [int64]$lockVersionProperty.Value }
     if ($catalogVersion -notin @(1,2,3)) { throw "Unsupported Skills Catalog schemaVersion '$catalogVersion'." }
-    if ($lockVersion -notin @(1,2,3)) { throw "Unsupported Skills Catalog lock schemaVersion '$lockVersion'." }
-    if ($catalogVersion -ne $lockVersion) { throw "Skills Catalog lock schemaVersion '$lockVersion' does not match Skills Catalog schemaVersion '$catalogVersion'." }
+    if ($lockVersion -notin @(1,2,3,4)) { throw "Unsupported Skills Catalog lock schemaVersion '$lockVersion'." }
+    $lockCatalogVersion = $lockVersion
+    if ($lockVersion -eq 4) {
+        $bridgeVersion = Get-RoutingProperty -Object $Lock -Name 'catalogSchemaVersion' -Context 'Skills Catalog lock v4'
+        if (($bridgeVersion -isnot [int] -and $bridgeVersion -isnot [long]) -or $bridgeVersion -ne 3) {
+            throw 'Skills Catalog lock v4 requires catalogSchemaVersion 3 in the bridge.'
+        }
+        $lockCatalogVersion = $bridgeVersion
+    }
+    if ($catalogVersion -ne $lockCatalogVersion) { throw "Skills Catalog lock schemaVersion '$lockVersion' does not match Skills Catalog schemaVersion '$catalogVersion'." }
 
     $catalogSourcesById = @{}
     foreach ($source in @(Get-RoutingProperty -Object $Catalog -Name 'sources' -Context 'Skills Catalog')) {

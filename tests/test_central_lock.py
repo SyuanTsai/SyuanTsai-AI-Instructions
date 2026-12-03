@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Local tests for the reader, admission and selected-tool process boundary."""
+
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "consumer/bootstrap"))
+import central_lock as reader
+
+
+def raw(value):
+    return (json.dumps(value) + "\n").encode()
+
+
+CATALOG = (ROOT / "catalog/examples/skills-catalog-v3.example.json").read_bytes()
+SAMPLE = json.loads((ROOT / "catalog/examples/skills-catalog-lock-v4.example.json").read_bytes())
+
+
+def commit(root):
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=Test fixture", "-c",
+                    "user.email=fixture@example.test", "commit", "-qm", "Fixture"],
+                   check=True, capture_output=True)
+    return reader.revision(root, "HEAD", "missing-fixture-commit")
+
+
+def write(root, path, contents):
+    dest = root / path
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(contents)
+
+
+class Contract(unittest.TestCase):
+    def read(self, document=None, catalog=CATALOG):
+        return reader.read_bridge(raw(document or SAMPLE), catalog)
+
+    # Scenario: Valid bridge bytes and a document-final LF.
+    # Purpose: Keep original v3 payload bindings under the v4 wrapper.
+    def test_UnitT10_valid_bridge(self):
+        self.assertEqual(self.read(), SAMPLE)
+        production = ROOT / "catalog"
+        lock = json.loads((production / "skills-catalog-lock.json").read_bytes())
+        lock.update(schemaVersion=4, catalogSchemaVersion=3, consumerCi=SAMPLE["consumerCi"])
+        self.assertEqual(self.read(lock, (production / "skills-catalog.json").read_bytes()), lock)
+
+    # Scenario: Bad encoding, duplicate keys, unknown fields, or invalid row syntax.
+    # Purpose: Ensure every row is strictly checked, even if the reader selects another repository.
+    def test_UnitT20_every_row_and_raw_json(self):
+        source = raw(SAMPLE)
+        for invalid in (
+            b"\xff" + source,
+            b"\xef\xbb\xbf" + source,
+            source.replace(b'"consumerCi":', b'"consumerCi":{},"consumerCi":'),
+            source.replace(b'"eligible"', b'"quarantined","status":"eligible"'),
+            source.replace(b'"quarantined"', b'"eligible","status":"quarantined"'),
+            source.replace(b'"2":', b'"2":{},"2":'),
+            source.replace(b'"eligible"', b'"\\ud800"'),
+        ):
+            with self.subTest(invalid=invalid[:40]), self.assertRaises(reader.Rejected):
+                reader.read_bridge(invalid, CATALOG)
+        for key in ("1", "2"):
+            for value in ("a" * 40 + "\n", "a" * 40 + "\r\n", "a" * 40 + " ",
+                          "A" * 40, "a" * 39, "a" * 41, 40, None):
+                document = deepcopy(SAMPLE)
+                document["consumerCi"]["repositories"][key]["centralCommit"] = value
+                with self.subTest(key=key, value=value), self.assertRaises(reader.Rejected):
+                    self.read(document)
+        for invalid in ("0", "01", 1, "1\n", True):
+            document = deepcopy(SAMPLE)
+            document["consumerCi"]["activationEpoch"] = invalid
+            with self.subTest(epoch=invalid), self.assertRaises(reader.Rejected):
+                self.read(document)
+        document = deepcopy(SAMPLE)
+        document["consumerCi"]["repositories"]["2"]["unknown"] = 0
+        with self.assertRaises(reader.Rejected):
+            self.read(document)
+
+    # Scenario: Changed Catalog bytes have the matching Lock hash.
+    # Purpose: Reject structurally or semantically invalid content independently of SHA-256.
+    def test_UnitT30_invalid_catalog_with_a_matching_hash(self):
+        for group, key, value in (
+            ("compatibility", "platforms", []),
+            ("compatibility", "platforms", ["Moon"]),
+            ("compatibility", "shells", [1]),
+            ("compatibility", "requiredCapabilities", [{"kind": "binary", "id": "foo", "state": "available"}]),
+            ("compatibility", "unknown", True),
+            ("source", "sourceId", "missing"),
+        ):
+            catalog = json.loads(CATALOG)
+            catalog["skills"][0][group][key] = value
+            lock = deepcopy(SAMPLE)
+            lock["catalogSha256"] = reader.digest(raw(catalog))
+            with self.subTest(key=key, value=value), self.assertRaises(reader.Rejected):
+                self.read(lock, raw(catalog))
+        for invalid in ("no-such-skill", json.loads(CATALOG)["skills"][0]["id"]):
+            catalog = json.loads(CATALOG)
+            catalog["skills"][0]["dependencies"] = [{"skillId": invalid, "type": "hard"}]
+            lock = deepcopy(SAMPLE)
+            lock["catalogSha256"] = reader.digest(raw(catalog))
+            with self.assertRaises(reader.Rejected):
+                self.read(lock, raw(catalog))
+
+    # Scenario: GitHub temporarily lacks a merge SHA, eventually returns it, or the tuple drifts.
+    # Purpose: Permit only two refreshes of the exact open PR.
+    def test_UnitT40_only_two_retries_on_the_same_tuple(self):
+        base, head, merge = ("a" * 40, "b" * 40, "c" * 40)
+        pending = {"number": 10, "state": "open", "base": {"ref": "main", "repo": {"id": 1},
+                   "sha": base}, "head": {"sha": head}, "merge_commit_sha": None}
+        event = {"number": 10, "pull_request": pending}
+        ready = {**pending, "merge_commit_sha": merge}
+        for responses, error in (([pending, ready], None), ([pending, pending, ready], None),
+                                 ([pending] * 3, "invalid-pull-request"),
+                                 ([pending, {**ready, "head": {"sha": "d" * 40}}], "stale-pull-request")):
+            with patch.object(reader, "github", side_effect=responses) as request, patch.object(reader.time, "sleep"):
+                if error:
+                    with self.assertRaisesRegex(reader.Rejected, error):
+                        reader.read_pull_tuple("example/repo", "", 1, event, base, (0, 0))
+                else:
+                    result = reader.read_pull_tuple("example/repo", "", 1, event, base, (0, 0))
+                    self.assertEqual(result["candidateCommit"], merge)
+                self.assertEqual(request.call_count, len(responses))
+
+
+class FrozenAttempt(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="cl-", dir=os.getenv("CENTRAL_LOCK_TEST_TMP"))
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.central = self.root / "central"
+        self.central.mkdir()
+        reader.git(self.central, "init", "-q", "-b", "main", "--template=")
+        for path in (*reader.TOOL_PATHS, reader.ADMISSION, reader.DRIVER):
+            if path in ("scripts", "docs/standards"):
+                continue
+            write(self.central, path, (ROOT / path).read_bytes())
+        write(self.central, "docs/standards/fixture.txt", b"Fixture")
+        # Keep the real Python entrypoint and archive protocol. Substitute the PowerShell driver
+        # with a deterministic, credential-free behavioral probe; no external tools are acquired.
+        write(self.central, reader.DRIVER, b"""param($AttemptPath,$BaseRoot,$CandidateRoot,$WorkRoot)
+$ErrorActionPreference='Stop'
+if ($env:CENTRAL_LOCK_READ_TOKEN -or $env:CENTRAL_LOCK_CONSUMER_TOKEN -or $env:GH_TOKEN -or $env:GITHUB_OUTPUT) { exit 41 }
+foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
+    & pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot ("$check.ps1")) -CandidateRoot $CandidateRoot
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+""")
+        for check in reader.CONTEXTS:
+            write(self.central, f"scripts/consumer/{check}.ps1", (
+                "param($CandidateRoot)\n"
+                f"if ((Get-Content (Join-Path $CandidateRoot 'result.txt')) -eq '{check}') {{ exit 43 }}\n"
+                "exit 0\n"
+            ).encode())
+        self.tool = commit(self.central)
+        self.tree = reader.git(self.central, "rev-parse", f"{self.tool}^{{tree}}").decode().strip()
+        self.document = deepcopy(SAMPLE)
+        self.document["consumerCi"]["repositories"]["1"]["centralCommit"] = self.tool
+        self.state = {
+            "schemaVersion": 1, "centralRepositoryId": 100,
+            "activation": {"state": "never-activated", "epoch": None, "lockRevision": None,
+                           "mandatoryRepositories": []},
+            "policy": {"c04": {"authorId": 1, "approverId": 2, "authorityPromotion": "b" * 64,
+                               "enforcementBinding": "c" * 64},
+                       "repositories": {"1": {"repository": "example/consumer",
+                                              "events": ["push", "pull_request"], "publisherAppId": 300}}},
+            "security": {"revokedCommits": []}, "pause": {"global": False, "repositories": [], "skills": []},
+            "qualification": {self.tool: {"tree": self.tree, "interface": reader.TOOL_INTERFACE,
+                              "platformReceipts": dict.fromkeys(reader.PLATFORMS.values(), "d" * 64)}},
+        }
+        self.binding = {"consumerRepositoryId": 1, "centralRepositoryId": 100,
+                        "consumerRepository": "example/consumer", "publisherAppId": 300,
+                        "canonicalEvent": "push", "event": "push", "attempt": "1"}
+
+    def publish_fixture(self, name="prepare", **options):
+        write(self.central, reader.CATALOG, CATALOG)
+        write(self.central, reader.LOCK, raw(self.document))
+        write(self.central, "consumer/central-lock-admission.json", raw(self.state))
+        rev = commit(self.central)
+        target = self.root / name
+        return target, reader.prepare(self.central, target, self.binding, expected_source=rev, **options)
+
+    def make_candidate(self, result):
+        base = self.root / "base"
+        candidate = self.root / "candidate"
+        base.mkdir()
+        reader.git(base, "init", "-q", "-b", "main", "--template=")
+        write(base, "result.txt", b"passed")
+        self.binding["baseCommit"] = commit(base)
+        candidate.mkdir()
+        reader.git(candidate, "clone", "-q", "--no-local", str(base), ".", local=True)
+        write(candidate, "result.txt", result.encode())
+        self.binding["candidateCommit"] = commit(candidate) if result != "passed" else self.binding["baseCommit"]
+        self.binding["headCommit"] = self.binding["candidateCommit"]
+        return base, candidate
+
+    # Scenario: Real entrypoint executes three fixture children on the current platform.
+    # Purpose: Bind the actual selected tree and ensure no credentials reach the gate.
+    def test_InterT10_runs_frozen_selected_entrypoint(self):
+        base, candidate = self.make_candidate("passed")
+        bundle, checksum = self.publish_fixture()
+        runner = reader.PLATFORMS[reader.platform.system()]
+        with patch.dict(os.environ, {key: "mock-value" for key in
+                        ("CENTRAL_LOCK_READ_TOKEN", "CENTRAL_LOCK_CONSUMER_TOKEN", "GH_TOKEN", "GITHUB_OUTPUT")}):
+            leg = reader.execute(bundle, checksum, self.binding, self.root / "leg.json", runner, base, candidate)
+        self.assertEqual(leg["centralCommit"], self.tool)
+        self.assertEqual(leg["checks"], dict.fromkeys(reader.CONTEXTS, "success"))
+        self.assertEqual(leg["toolTree"], self.tree)
+
+    # Scenario: Each check fails in its own attempt and a missing platform cannot aggregate.
+    # Purpose: Never write a successful leg based only on the artifact shape.
+    def test_InterT20_refuses_failed_checks_and_missing_legs(self):
+        base, candidate = self.make_candidate("repository-contract")
+        runner = reader.PLATFORMS[reader.platform.system()]
+        for index, check in enumerate(reader.CONTEXTS):
+            if index:
+                write(candidate, "result.txt", check.encode())
+                self.binding["candidateCommit"] = self.binding["headCommit"] = commit(candidate)
+                self.state["policy"]["c04"]["authorityPromotion"] = str(index) * 64
+            bundle, checksum = self.publish_fixture(f"prepare-{index}")
+            output = self.root / "leg.json"
+            with self.assertRaisesRegex(reader.Rejected, "tool-check-failed"):
+                reader.execute(bundle, checksum, self.binding, output, runner, base, candidate)
+            self.assertFalse(output.exists())
+            with self.assertRaises(FileNotFoundError):
+                reader.aggregate(bundle, checksum, self.binding, self.root, self.root / "summary.json")
+
+    # Scenario: Verify succeeds before the row is quarantined or the tool is revoked.
+    # Purpose: Force report to use the reread snapshot and reject inactive or inconsistent epochs.
+    def test_InterT30_rechecks_controls_at_report_time(self):
+        bundle, _ = self.publish_fixture()
+        frozen = reader.parse((bundle / "prepare.json").read_bytes(), "fixture-receipt")
+        self.document["consumerCi"]["repositories"]["1"]["status"] = "quarantined"
+        with self.assertRaisesRegex(reader.Rejected, "quarantined"):
+            self.publish_fixture("report-quarantined", expected_receipt=frozen)
+        self.document["consumerCi"]["repositories"]["1"]["status"] = "eligible"
+        self.state["security"]["revokedCommits"] = [self.tool]
+        with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
+            self.publish_fixture("report-revoked", expected_receipt=frozen)
+        self.state["security"]["revokedCommits"] = []
+        self.document["consumerCi"]["activationEpoch"] = "1"
+        with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
+            self.publish_fixture("report-stale-epoch")
+        self.state["activation"] = {"state": "active", "epoch": "1",
+                                    "lockRevision": reader.digest(raw(self.document)),
+                                    "mandatoryRepositories": ["1"]}
+        admitted, _ = self.publish_fixture("report-active", probe=True)
+        self.assertEqual(json.loads((admitted / "prepare.json").read_bytes())["activationEpoch"], "1")
+        self.assertFalse((admitted / "check.py").exists())
+        self.document["consumerCi"]["activationEpoch"] = None
+        with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
+            self.publish_fixture("report-null-after-activation")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

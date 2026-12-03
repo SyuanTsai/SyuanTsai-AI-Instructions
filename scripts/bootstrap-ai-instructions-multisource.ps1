@@ -238,9 +238,9 @@ $configuration = Read-JsonDocument -Path $ConfigurationPath -Name 'AI instructio
 Assert-MultiSourceConfiguration -Configuration $configuration -Catalog $catalog
 $runtimeGeneration = if ([int64]$configuration.schemaVersion -eq 5) { 'v3v5' } else { 'v2v4' }
 if ($runtimeGeneration -ceq 'v3v5') {
-    if (($catalog.schemaVersion -isnot [int] -and $catalog.schemaVersion -isnot [long]) -or [int64]$catalog.schemaVersion -ne 3 -or
-        ($lock.schemaVersion -isnot [int] -and $lock.schemaVersion -isnot [long]) -or [int64]$lock.schemaVersion -ne 3) {
-        throw (New-AiInstructionsRefusalException -Code 'projection-runtime-unavailable' -Message 'Sync configuration v5 requires a consistent Catalog/Lock v3 pair.')
+    # The document validator above validates the full v4 bridge against Catalog v3.
+    if ([int64]$catalog.schemaVersion -ne 3 -or [int64]$lock.schemaVersion -notin @(3, 4)) {
+        throw (New-AiInstructionsRefusalException -Code 'projection-runtime-unavailable' -Message 'Sync configuration v5 requires a consistent Catalog/Lock v3 pair or a Catalog v3/Lock v4 bridge.')
     }
     $runtimeRootPath = [System.IO.Path]::GetFullPath($RuntimeRoot)
     $bundlePath = Join-Path $runtimeRootPath 'runtime-bundle.json'

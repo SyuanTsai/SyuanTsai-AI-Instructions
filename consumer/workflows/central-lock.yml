@@ -1,0 +1,260 @@
+name: Central Lock cutover
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: central-lock-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: central-lock-read
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      receipt_sha256: ${{ steps.prepare.outputs.receipt_sha256 }}
+      base_sha: ${{ steps.prepare.outputs.base_sha }}
+      candidate_sha: ${{ steps.prepare.outputs.candidate_sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: '3.12'
+      - name: Resolve and freeze central Lock
+        id: prepare
+        env:
+          CENTRAL_LOCK_CONSUMER_TOKEN: ${{ github.token }}
+          CENTRAL_LOCK_READ_TOKEN: ${{ secrets.CENTRAL_LOCK_READ_TOKEN }}
+          CENTRAL_LOCK_EVENT_REPOSITORY_ID: ${{ github.repository_id }}
+          CENTRAL_LOCK_PUBLISHER_APP_ID: ${{ vars.CONSUMER_GATE_APP_ID }}
+        run: python -I scripts/central_lock.py prepare prepared
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: prepared-attempt-${{ github.run_attempt }}
+          path: |
+            prepared/prepare.json
+            prepared/lock.json
+            prepared/check.py
+            prepared/authority.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure() && steps.prepare.outcome == 'failure'
+        with:
+          name: rejection-attempt-${{ github.run_attempt }}
+          path: prepared/failure.json
+          if-no-files-found: error
+
+  check:
+    needs: prepare
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows, image: windows-latest }
+          - { platform: ubuntu, image: ubuntu-latest }
+          - { platform: macos, image: macos-latest }
+    runs-on: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: controller
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          path: base
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.candidate_sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: prepared-attempt-${{ github.run_attempt }}
+          path: prepared
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+          check-latest: true
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.21.0'
+      - name: Execute the frozen central check
+        shell: pwsh
+        env:
+          PREPARE_SHA256: ${{ needs.prepare.outputs.receipt_sha256 }}
+          CHECK_PLATFORM: ${{ matrix.platform }}
+        run: >
+          python -I controller/scripts/central_lock.py execute prepared receipts/receipt.json
+          --digest "$env:PREPARE_SHA256" --platform "$env:CHECK_PLATFORM" --base base --candidate candidate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: receipt-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
+          path: receipts/receipt.json
+          if-no-files-found: error
+
+  verify:
+    needs: [prepare, check]
+    runs-on: ubuntu-latest
+    environment: central-lock-read
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      base_sha: ${{ steps.admission.outputs.base_sha }}
+      head_sha: ${{ steps.admission.outputs.head_sha }}
+      merge_sha: ${{ steps.admission.outputs.merge_sha }}
+      lock_source: ${{ steps.admission.outputs.lock_source }}
+      lock_revision: ${{ steps.admission.outputs.lock_revision }}
+      central_commit: ${{ steps.admission.outputs.central_commit }}
+      epoch: ${{ steps.admission.outputs.epoch }}
+      receipt_sha256: ${{ steps.admission.outputs.receipt_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: prepared-attempt-${{ github.run_attempt }}
+          path: prepared
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: receipt-*-attempt-${{ github.run_attempt }}
+          path: receipts
+      - name: Verify all platform receipts
+        env:
+          PREPARE_SHA256: ${{ needs.prepare.outputs.receipt_sha256 }}
+        run: python -I scripts/central_lock.py aggregate prepared summary.json --digest "$PREPARE_SHA256" --legs receipts
+      - name: Recheck protected admission evidence
+        id: admission
+        env:
+          CENTRAL_LOCK_CONSUMER_TOKEN: ${{ github.token }}
+          CENTRAL_LOCK_READ_TOKEN: ${{ secrets.CENTRAL_LOCK_READ_TOKEN }}
+          CENTRAL_LOCK_EVENT_REPOSITORY_ID: ${{ github.repository_id }}
+          CENTRAL_LOCK_PUBLISHER_APP_ID: ${{ vars.CONSUMER_GATE_APP_ID }}
+          PREPARE_SHA256: ${{ needs.prepare.outputs.receipt_sha256 }}
+        run: python -I scripts/central_lock.py reauthorize prepared refreshed --digest "$PREPARE_SHA256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: summary-attempt-${{ github.run_attempt }}
+          path: summary.json
+          if-no-files-found: error
+
+  report:
+    needs: verify
+    if: ${{ always() && !cancelled() && github.event_name == 'pull_request_target' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment: consumer-gate
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: needs.verify.result == 'success'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        if: needs.verify.result == 'success'
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.verify.result == 'success'
+        with:
+          name: prepared-attempt-${{ github.run_attempt }}
+          path: prepared
+      - name: Create App token
+        id: app-token
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2
+        with:
+          app-id: ${{ vars.CONSUMER_GATE_APP_ID }}
+          private-key: ${{ secrets.CONSUMER_GATE_APP_PRIVATE_KEY }}
+          permission-checks: write
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+      - name: Recheck the live pull-request tuple
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          EVENT_BASE: ${{ github.sha }}
+          RESULT: ${{ needs.verify.result }}
+          VERIFIED_BASE: ${{ needs.verify.outputs.base_sha }}
+          VERIFIED_HEAD: ${{ needs.verify.outputs.head_sha }}
+          VERIFIED_MERGE: ${{ needs.verify.outputs.merge_sha }}
+        run: |
+          pr=$(gh api "/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+          jq -e --arg id "$REPOSITORY_ID" --arg base "$EVENT_BASE" --arg head "$EVENT_HEAD" \
+            '.state == "open" and .base.ref == "main" and (.base.repo.id | tostring) == $id and .base.sha == $base and .head.sha == $head' <<< "$pr" > /dev/null
+          if [[ "$RESULT" == success ]]; then
+            [[ "$VERIFIED_BASE" == "$EVENT_BASE" && "$VERIFIED_HEAD" == "$EVENT_HEAD" ]]
+            jq -e --arg merge "$VERIFIED_MERGE" '.merge_commit_sha == $merge' <<< "$pr" > /dev/null
+          fi
+      - name: Recheck current admission before publishing
+        id: report-admission
+        if: needs.verify.result == 'success'
+        continue-on-error: true
+        env:
+          CENTRAL_LOCK_CONSUMER_TOKEN: ${{ github.token }}
+          CENTRAL_LOCK_READ_TOKEN: ${{ secrets.CENTRAL_LOCK_READ_TOKEN }}
+          CENTRAL_LOCK_EVENT_REPOSITORY_ID: ${{ github.repository_id }}
+          CENTRAL_LOCK_PUBLISHER_APP_ID: ${{ vars.CONSUMER_GATE_APP_ID }}
+          PREPARE_SHA256: ${{ needs.verify.outputs.receipt_sha256 }}
+        run: python -I scripts/central_lock.py reauthorize prepared report-admission --digest "$PREPARE_SHA256"
+      - name: Publish required checks
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.sha }}
+          MERGE_SHA: ${{ needs.verify.outputs.merge_sha }}
+          RESULT: ${{ needs.verify.result }}
+          REPORT_ADMISSION: ${{ steps.report-admission.outcome }}
+          LOCK_SOURCE: ${{ needs.verify.outputs.lock_source }}
+          LOCK_REVISION: ${{ needs.verify.outputs.lock_revision }}
+          CENTRAL_COMMIT: ${{ needs.verify.outputs.central_commit }}
+          EPOCH: ${{ needs.verify.outputs.epoch }}
+          RECEIPT: ${{ needs.verify.outputs.receipt_sha256 }}
+        run: |
+          conclusion=failure
+          summary="base=$BASE_SHA central Lock validation or admission failed"
+          if [[ "$RESULT" == success && "$REPORT_ADMISSION" == success ]]; then
+            conclusion=success
+            summary="base=$BASE_SHA merge=$MERGE_SHA lockSourceCommit=$LOCK_SOURCE lockRevision=$LOCK_REVISION centralCommit=$CENTRAL_COMMIT activationEpoch=$EPOCH prepareSha256=$RECEIPT"
+          fi
+          for name in repository-contract skill-validator skill-tools; do
+            gh api --method POST "/repos/$GITHUB_REPOSITORY/check-runs" \
+              -f name="$name" -f head_sha="$HEAD_SHA" -f status=completed -f conclusion="$conclusion" \
+              -f details_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              -f external_id="$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$BASE_SHA" \
+              -f output[title]="$name" -f output[summary]="$summary"
+          done

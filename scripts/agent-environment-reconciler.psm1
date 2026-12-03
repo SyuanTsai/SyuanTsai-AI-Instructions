@@ -914,7 +914,7 @@ function Get-UserSkillsDesiredState {
     $catalog = Test-SkillsCatalogDocument -CatalogPath $catalogPath
     $lock = Test-SkillsCatalogLockDocument -CatalogPath $catalogPath -LockPath $lockPath
     $catalogSupportsProjections = [int64]$catalog.schemaVersion -eq 3
-    if ($catalogSupportsProjections -ne ([int64]$lock.schemaVersion -eq 3)) { throw 'Catalog and Lock projection generations are mixed.' }
+    if ($catalogSupportsProjections -ne ([int64]$lock.schemaVersion -in @(3, 4))) { throw 'Catalog and Lock projection generations are mixed.' }
     $projectionAware = $null -ne $GateContext
     $configurationVersionProperty = $Configuration.PSObject.Properties['schemaVersion']
     $configurationVersion = if ($null -eq $configurationVersionProperty) { 0 } else { [int64]$configurationVersionProperty.Value }
@@ -922,7 +922,7 @@ function Get-UserSkillsDesiredState {
         throw (New-AgentEnvironmentRefusalException -Code 'projection-runtime-unavailable' -Message 'Projection-aware configuration requires a verified USER projection gate context.')
     }
     if ($projectionAware -and -not $catalogSupportsProjections) {
-        throw (New-AgentEnvironmentRefusalException -Code 'projection-runtime-unavailable' -Message 'A verified USER projection gate context requires Catalog and Lock schemaVersion 3.')
+        throw (New-AgentEnvironmentRefusalException -Code 'projection-runtime-unavailable' -Message 'A verified USER projection gate context requires Catalog v3 with Lock v3 or a verified Lock v4 bridge.')
     }
     if ($projectionAware) {
         $GateContext=Assert-AgentEnvironmentProjectionGateContext -GateContext $GateContext -RuntimeRoot $RuntimeRoot

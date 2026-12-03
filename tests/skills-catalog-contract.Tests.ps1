@@ -165,7 +165,7 @@ function Get-TestManagedManifestV4 {
         $schemaRoot = Join-Path $script:RepositoryRoot 'catalog\schemas'
         $schemaFiles = @(Get-ChildItem -LiteralPath $schemaRoot -File -Filter '*.schema.json')
 
-        $schemaFiles.Count | Should Be 19
+        $schemaFiles.Count | Should Be 20
         foreach ($schemaFile in $schemaFiles) {
             $schema = Import-SkillsCatalogJson -Path $schemaFile.FullName -DocumentName $schemaFile.Name
             $schema.'$schema' | Should Be 'https://json-schema.org/draft/2020-12/schema'
@@ -194,6 +194,7 @@ function Get-TestManagedManifestV4 {
             @{ Example = 'runtime-bundle-v3.example.json'; Schema = 'runtime-bundle-v3.schema.json'; SchemaVersion = 3 }
             @{ Example = 'skills-catalog-lock-v2.example.json'; Schema = 'skills-catalog-lock-v2.schema.json'; SchemaVersion = 2 }
             @{ Example = 'skills-catalog-lock-v3.example.json'; Schema = 'skills-catalog-lock-v3.schema.json'; SchemaVersion = 3 }
+            @{ Example = 'skills-catalog-lock-v4.example.json'; Schema = 'skills-catalog-lock-v4.schema.json'; SchemaVersion = 4 }
             @{ Example = 'skills-catalog-lock.example.json'; Schema = 'skills-catalog-lock.schema.json'; SchemaVersion = 1 }
             @{ Example = 'skills-catalog-v2.example.json'; Schema = 'skills-catalog-v2.schema.json'; SchemaVersion = 2 }
             @{ Example = 'skills-catalog-v3.example.json'; Schema = 'skills-catalog-v3.schema.json'; SchemaVersion = 3 }
