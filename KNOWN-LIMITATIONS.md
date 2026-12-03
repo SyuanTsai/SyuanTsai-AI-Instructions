@@ -10,3 +10,4 @@
 | Windows bootstrap 需要可啟動的內建 Windows PowerShell 5.1 | 從系統移除或停用 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 後執行 action。 | Windows action 直接從系統目錄啟動安裝程式，`test-host` 檢查會在需要時補齊 PATH。內建執行檔本身無法啟動時需先修復 runner image。 |
 | 本機完整 trust-anchor 驗證受暫存路徑和程序能力限制 | 將測試暫存限定在 Git worktree 的 `.tmp-test/`，或在缺少 Windows `owned-process` capability 的環境使用正式 shard。 | 有金鑰輸出的案例需要 worktree 外的測試暫存，`InterT35` 需要正式 shard 的程序能力。 |
 | 本機 authority 測試的 runtime 路徑隔離與暫存目錄 | 將測試暫存限定在同一 worktree 的 `.tmp-test/` 並執行普通 authority 測試。 | SkillSpector 來源收據案例需要 runtime 在候選根目錄外。Windows 的工具安裝暫存需允許 `CreateFileW`，並滿足既有 Python venv 路徑長度預算。 |
+| Windows 沙箱的 setup 與 trust-anchor 原生目錄保護 | 使用 Git 工作樹外的 `.tmp-test` 在 Windows 沙箱執行兩份測試。 | 基準與修正版的 setup 都出現 `OpenDirectoryGuard` 錯誤。本機 trust-anchor 的 `InterT35` 因 `directory-lease` 不可用而失敗，同一案例在 PR #216 的 CI 通過。測試數與 CI 比對見 [SYP-794-CI216-RESULT.md](SYP-794-CI216-RESULT.md)。 |

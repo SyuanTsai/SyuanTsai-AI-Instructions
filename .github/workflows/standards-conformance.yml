@@ -20,12 +20,18 @@ jobs:
           - platform: windows
             os: windows-latest
             executable: pwsh.exe
+            asset: PowerShell-7.6.6-win-x64.zip
+            sha256: 02FE458BE20493FBDF43F61EA20610B811EE6C738AB1676C61B9CFCD1A33C860
           - platform: linux
             os: ubuntu-latest
             executable: pwsh
+            asset: powershell-7.6.6-linux-x64.tar.gz
+            sha256: DDBC4A2D113BBD46D283CFEDCBCD117A70CAEFD7673F41F2B4E0000BADF103BC
           - platform: macos
             os: macos-latest
             executable: pwsh
+            asset: powershell-7.6.6-osx-arm64.tar.gz
+            sha256: 6DF833D094EBAC1C1A74340D7B3437F4AAF5E03CE640484A1C4359F3CE8B3DB1
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -43,8 +49,14 @@ jobs:
         id: parse
         if: ${{ !cancelled() && steps.prerequisites.outcome == 'success' }}
         shell: pwsh
+        env:
+          EXPECTED_PWSH_ASSET: ${{ matrix.asset }}
+          EXPECTED_PWSH_SHA256: ${{ matrix.sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:SYP_REQUIRED_PWSH_SHA256 -cne $env:EXPECTED_PWSH_SHA256) {
+            throw "The verified PowerShell archive SHA-256 does not match the matrix pin for $env:EXPECTED_PWSH_ASSET."
+          }
           $files = @(git ls-files '*.ps1' '*.psm1')
           if ($LASTEXITCODE -ne 0 -or $files.Count -eq 0) { throw 'Could not enumerate tracked PowerShell files.' }
           $failed = $false
