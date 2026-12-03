@@ -1097,13 +1097,18 @@ Tracking: `SYP-353`（三平台 CI 範本）、`SYP-354`（installer 跨平台�
 
 Skill-General、Skill-Code-Collaboration、Skill-Atlassian-Ecosystem、Skill-Knowledge-Content **MUST** 在同一切換批次採用中央 Lock。切換前以 C04 核准的精確候選 tree 與受保護的條件提交封鎖四庫一般合併，依上述順序逐庫驗證舊版與新版介面、相同基準和候選、三平台及 App required contexts。四庫完成讀回並取得共同放行收據後才可恢復一般合併。完成切換的 repository 依 §3.2 與 §8.1.2 運作。退場前如需恢復舊模式，**MUST** 使用仍受保護且相容的最後安全模板，按已核准的整批回復重驗；退場後以新中央 Lock revision 回退至當期仍合格的版本。
 
-#### 18.2.1 Historical verification
+#### 18.2.1 Historical pin-based conversion
 
 重現切換前檢查時，**MUST** 使用封存的 Git commit 與完整依賴。中央過渡基準為
 c68aa38f6f88a0fa2d9bd5e12c5990fbc66660f1。已採用舊 gate 的 repository 在核准切換前
 繼續使用其受保護 base 已固定的 authority。過渡期間的普通 PR **MUST NOT** 變更舊工具選版。
 已獲授權的舊選版變更 **MUST** 在執行候選指定的任何工具前，以受保護 base 的安全版本
 獨立核對 exact transition。無法證明此防護的變更 **MUST** 維持合併阻擋。
+
+重現一次性舊轉換時，轉換 PR 的 base **MUST** 精確等於該 authority 清冊的 `inventoryCommit` 與 `inventoryTree`。
+原轉換順序、Darktide 的 `pending-prerequisites` 阻擋條件與遠端驗收步驟見 [封存的轉換指南](https://github.com/SyuanTsai/SyuanTsai-AI-Instructions/blob/c68aa38f6f88a0fa2d9bd5e12c5990fbc66660f1/consumer/README.md#consumer-repository-conversion)。
+完成原指南規定的 App required-context 回報與 ruleset 讀回前，**MUST NOT** 宣稱 consumer merge enforcement 已生效。
+重現舊 manifest 的路徑封閉檢查時，cast 的 child 可確定折疊時才傳遞常值，method call 等其他不可折疊形式仍 fail closed。
 
 ## 19. Standard change contract
 

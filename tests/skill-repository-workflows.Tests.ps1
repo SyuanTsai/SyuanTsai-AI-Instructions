@@ -2044,7 +2044,7 @@ Describe 'Formal consumer gate while the Lock rollout is pending' {
             $validate=Get-ConsumerWorkflowStep $workflow.jobs.gate 'Validate consumer gate'
             $finalize=Get-ConsumerWorkflowStep $workflow.jobs.gate 'Finalize consumer gate'
             if (
-                $prepare.env.STANDARD_VALIDATION_GITHUB_API_TOKEN -cne '${{ github.token }}' -or
+                $prepare.env['STANDARD_VALIDATION_GITHUB_API_TOKEN'] -cne '${{ github.token }}' -or
                 $null -ne $validate.env['STANDARD_VALIDATION_GITHUB_API_TOKEN'] -or
                 $null -ne $finalize.env['STANDARD_VALIDATION_GITHUB_API_TOKEN']
             ) { throw 'Resolver token is not prepare-only.' }
@@ -2308,8 +2308,12 @@ Describe 'Formal consumer gate while the Lock rollout is pending' {
         $validation = "      - name: Validate consumer gate`n" +
             '        if: ' + $validate.properties['if'] + "`n        shell: pwsh`n        env:`n"
         $tokenMoved = $script:Formal.Replace($credential, '').Replace($validation, $validation + $credential)
-        $tokenMoved | Should -Not -BeExactly $script:Formal
-        {Assert-FormalWorkflowStructure $tokenMoved} | Should -Throw '*Resolver token is not prepare-only*'
+        $movedGate = (ConvertFrom-ConsumerWorkflowYaml $tokenMoved).jobs.gate
+        $movedPrepare = Get-ConsumerWorkflowStep $movedGate 'Prepare consumer gate'
+        $movedValidate = Get-ConsumerWorkflowStep $movedGate 'Validate consumer gate'
+        $movedPrepare.env.Contains('STANDARD_VALIDATION_GITHUB_API_TOKEN') | Should -Be $false
+        $movedValidate.env['STANDARD_VALIDATION_GITHUB_API_TOKEN'] | Should -BeExactly '${{ github.token }}'
+        {Assert-FormalWorkflowStructure $tokenMoved} | Should -Throw 'Resolver token is not prepare-only.'
         $alwaysSuccess=$script:Formal.Replace('conclusion=failure','conclusion=success')
         {Assert-FormalWorkflowStructure $alwaysSuccess}|Should -Throw
         $wrongHead=$script:Formal.Replace('HEAD_SHA: ${{ github.event.pull_request.head.sha }}','HEAD_SHA: ${{ github.sha }}')

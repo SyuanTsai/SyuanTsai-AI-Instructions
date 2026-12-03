@@ -1,43 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 
-BeforeAll {
-    $script:root = Split-Path -Parent $PSScriptRoot
-    Import-Module (Join-Path $script:root 'scripts/skills-catalog-contract.psm1') -Force
-    $script:catalog = Join-Path $script:root 'catalog/examples/skills-catalog-v3.example.json'
-    $script:example = Join-Path $script:root 'catalog/examples/skills-catalog-lock-v4.example.json'
-    $script:configurationExample = Join-Path $script:root 'catalog/examples/ai-instructions-sync-v4.example.json'
+Describe 'Catalog v3 and Lock v4 bridge' {
+    BeforeAll {
+        $script:root = Split-Path -Parent $PSScriptRoot
+        Import-Module (Join-Path $script:root 'scripts/skills-catalog-contract.psm1') -Force
+        $script:catalog = Join-Path $script:root 'catalog/examples/skills-catalog-v3.example.json'
+        $script:example = Join-Path $script:root 'catalog/examples/skills-catalog-lock-v4.example.json'
+        $script:configurationExample = Join-Path $script:root 'catalog/examples/ai-instructions-sync-v4.example.json'
 
-    function Write-BridgeCase([string]$LockText, [byte[]]$CatalogBytes) {
-        $catalogPath = Join-Path $TestDrive 'catalog.json'
-        $lockPath = Join-Path $TestDrive 'lock.json'
-        $manifestPath = Join-Path $TestDrive 'manifest.json'
-        $configurationPath = Join-Path $TestDrive 'configuration.json'
-        if ($null -eq $CatalogBytes) { $CatalogBytes = [IO.File]::ReadAllBytes($script:catalog) }
-        [IO.File]::WriteAllBytes($catalogPath, $CatalogBytes)
-        $catalogDigest = (Get-FileHash $catalogPath).Hash.ToLowerInvariant()
-        $LockText = $LockText -replace '("catalogSha256"\s*:\s*")[a-f0-9]{64}', ('${1}' + $catalogDigest)
-        [IO.File]::WriteAllText($lockPath, $LockText)
-        $lockDigest = (Get-FileHash $lockPath).Hash.ToLowerInvariant()
-        $manifest = Get-Content -Raw (Join-Path $script:root 'catalog/examples/managed-manifest-v3.example.json') | ConvertFrom-Json
-        $manifest.catalogId = (Get-Content -Raw $script:catalog | ConvertFrom-Json).catalogId
-        $manifest.lockSha256 = $lockDigest
-        [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 40))
-        $configuration = Get-Content -Raw $script:configurationExample | ConvertFrom-Json
-        $configuration.catalog.excludeSkills = @()
-        [IO.File]::WriteAllText($configurationPath, ($configuration | ConvertTo-Json -Depth 40))
-        $userManifest = Get-Content -Raw (Join-Path $script:root 'catalog/examples/user-skills-managed-manifest-v3.example.json') | ConvertFrom-Json
-        $userManifest.lockSha256 = $lockDigest
-        return @{
-            catalogPath = $catalogPath
-            lockPath = $lockPath
-            manifestPath = $manifestPath
-            configurationPath = $configurationPath
-            userManifest = $userManifest
+        function Write-BridgeCase([string]$LockText, [byte[]]$CatalogBytes) {
+            $catalogPath = Join-Path $TestDrive 'catalog.json'
+            $lockPath = Join-Path $TestDrive 'lock.json'
+            $manifestPath = Join-Path $TestDrive 'manifest.json'
+            $configurationPath = Join-Path $TestDrive 'configuration.json'
+            if ($null -eq $CatalogBytes) { $CatalogBytes = [IO.File]::ReadAllBytes($script:catalog) }
+            [IO.File]::WriteAllBytes($catalogPath, $CatalogBytes)
+            $catalogDigest = (Get-FileHash $catalogPath).Hash.ToLowerInvariant()
+            $LockText = $LockText -replace '("catalogSha256"\s*:\s*")[a-f0-9]{64}', ('${1}' + $catalogDigest)
+            [IO.File]::WriteAllText($lockPath, $LockText)
+            $lockDigest = (Get-FileHash $lockPath).Hash.ToLowerInvariant()
+            $manifest = Get-Content -Raw (Join-Path $script:root 'catalog/examples/managed-manifest-v3.example.json') | ConvertFrom-Json
+            $manifest.catalogId = (Get-Content -Raw $script:catalog | ConvertFrom-Json).catalogId
+            $manifest.lockSha256 = $lockDigest
+            [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 40))
+            $configuration = Get-Content -Raw $script:configurationExample | ConvertFrom-Json
+            $configuration.catalog.excludeSkills = @()
+            [IO.File]::WriteAllText($configurationPath, ($configuration | ConvertTo-Json -Depth 40))
+            $userManifest = Get-Content -Raw (Join-Path $script:root 'catalog/examples/user-skills-managed-manifest-v3.example.json') | ConvertFrom-Json
+            $userManifest.lockSha256 = $lockDigest
+            return @{
+                catalogPath = $catalogPath
+                lockPath = $lockPath
+                manifestPath = $manifestPath
+                configurationPath = $configurationPath
+                userManifest = $userManifest
+            }
         }
     }
-}
 
-Describe 'Catalog v3 and Lock v4 bridge' {
     # Scenario: A v4 Lock binds the unchanged example Catalog and a raw-byte manifest.
     # Purpose: Exercise the three public document and binding entrypoints.
     It 'InterT10_accepts_a_unique_v4_lock_with_a_trailing_document_newline' {
@@ -54,9 +54,12 @@ Describe 'Catalog v3 and Lock v4 bridge' {
         $sample = Get-Content -Raw $script:example
         $case = Write-BridgeCase ("`r`n [" + $sample + ']')
         $manifest = $case.userManifest
-        { Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw '*root must be an object*'
-        { Test-SkillsCatalogContract -LockPath $case.lockPath -CatalogPath $case.catalogPath -ManifestPath $case.manifestPath -ConfigurationPath $case.configurationPath } | Should -Throw '*root must be an object*'
-        { Assert-UserSkillsManagedManifestBinding -Manifest $manifest -CatalogBytes ([IO.File]::ReadAllBytes($case.catalogPath)) -LockBytes ([IO.File]::ReadAllBytes($case.lockPath)) -ExpectedCatalogRepository $manifest.catalogRepository -ExpectedCatalogCommit $manifest.catalogCommit } | Should -Throw '*root must be an object*'
+        ({ Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw -PassThru).Exception.Message |
+            Should -BeLike '*root must be an object*'
+        ({ Test-SkillsCatalogContract -LockPath $case.lockPath -CatalogPath $case.catalogPath -ManifestPath $case.manifestPath -ConfigurationPath $case.configurationPath } | Should -Throw -PassThru).Exception.Message |
+            Should -BeLike '*root must be an object*'
+        ({ Assert-UserSkillsManagedManifestBinding -Manifest $manifest -CatalogBytes ([IO.File]::ReadAllBytes($case.catalogPath)) -LockBytes ([IO.File]::ReadAllBytes($case.lockPath)) -ExpectedCatalogRepository $manifest.catalogRepository -ExpectedCatalogCommit $manifest.catalogCommit } | Should -Throw -PassThru).Exception.Message |
+            Should -BeLike '*root must be an object*'
     }
 
     # Scenario: Opposite duplicate status orders and duplicate repository IDs have valid raw hashes.
@@ -71,9 +74,12 @@ Describe 'Catalog v3 and Lock v4 bridge' {
         )) {
             $case = Write-BridgeCase $text
             $manifest = $case.userManifest
-            { Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw '*Duplicate property*'
-            { Test-SkillsCatalogContract -LockPath $case.lockPath -CatalogPath $case.catalogPath -ManifestPath $case.manifestPath -ConfigurationPath $case.configurationPath } | Should -Throw '*Duplicate property*'
-            { Assert-UserSkillsManagedManifestBinding -Manifest $manifest -CatalogBytes ([IO.File]::ReadAllBytes($case.catalogPath)) -LockBytes ([IO.File]::ReadAllBytes($case.lockPath)) -ExpectedCatalogRepository $manifest.catalogRepository -ExpectedCatalogCommit $manifest.catalogCommit } | Should -Throw '*Duplicate property*'
+            ({ Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw -PassThru).Exception.Message |
+                Should -BeLike '*Duplicate property*'
+            ({ Test-SkillsCatalogContract -LockPath $case.lockPath -CatalogPath $case.catalogPath -ManifestPath $case.manifestPath -ConfigurationPath $case.configurationPath } | Should -Throw -PassThru).Exception.Message |
+                Should -BeLike '*Duplicate property*'
+            ({ Assert-UserSkillsManagedManifestBinding -Manifest $manifest -CatalogBytes ([IO.File]::ReadAllBytes($case.catalogPath)) -LockBytes ([IO.File]::ReadAllBytes($case.lockPath)) -ExpectedCatalogRepository $manifest.catalogRepository -ExpectedCatalogCommit $manifest.catalogCommit } | Should -Throw -PassThru).Exception.Message |
+                Should -BeLike '*Duplicate property*'
         }
     }
 
@@ -95,7 +101,8 @@ Describe 'Catalog v3 and Lock v4 bridge' {
             $sha = $row.Groups[1]
             $invalid = if ($null -eq $Replacement) { $sha.Value + $Suffix } else { $Replacement }
             $case = Write-BridgeCase ($sample.Remove($sha.Index, $sha.Length).Insert($sha.Index, $invalid))
-            { Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw '*40-character*' -Because "row $($row.Index) has $Shape"
+            ({ Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw -PassThru).Exception.Message |
+                Should -BeLike '*40-character*' -Because "row $($row.Index) has $Shape"
         }
     }
 
@@ -107,9 +114,11 @@ Describe 'Catalog v3 and Lock v4 bridge' {
         $raw = [Text.Encoding]::UTF8.GetBytes(($catalog | ConvertTo-Json -Depth 40))
         $sample = Get-Content -Raw $script:example
         $case = Write-BridgeCase $sample $raw
-        { Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw '*platforms*'
+        ({ Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw -PassThru).Exception.Message |
+            Should -BeLike '*platforms*'
         $case = Write-BridgeCase $sample ([byte[]](0xff,0x7b,0x7d))
-        { Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw '*UTF-8*'
+        ({ Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw -PassThru).Exception.Message |
+            Should -BeLike '*UTF-8*'
     }
 
     # Scenario: The Catalog and Lock bind matching source URLs with normalized empty repository names.
@@ -124,9 +133,12 @@ Describe 'Catalog v3 and Lock v4 bridge' {
             $raw = [Text.Encoding]::UTF8.GetBytes(($catalog | ConvertTo-Json -Depth 40))
             $case = Write-BridgeCase ($sample.Replace($original, $url)) $raw
             $manifest = $case.userManifest
-            { Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw '*owner/repository*'
-            { Test-SkillsCatalogContract -LockPath $case.lockPath -CatalogPath $case.catalogPath -ManifestPath $case.manifestPath -ConfigurationPath $case.configurationPath } | Should -Throw '*owner/repository*'
-            { Assert-UserSkillsManagedManifestBinding -Manifest $manifest -CatalogBytes ([IO.File]::ReadAllBytes($case.catalogPath)) -LockBytes ([IO.File]::ReadAllBytes($case.lockPath)) -ExpectedCatalogRepository $manifest.catalogRepository -ExpectedCatalogCommit $manifest.catalogCommit } | Should -Throw '*owner/repository*'
+            ({ Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw -PassThru).Exception.Message |
+                Should -BeLike '*owner/repository*'
+            ({ Test-SkillsCatalogContract -LockPath $case.lockPath -CatalogPath $case.catalogPath -ManifestPath $case.manifestPath -ConfigurationPath $case.configurationPath } | Should -Throw -PassThru).Exception.Message |
+                Should -BeLike '*owner/repository*'
+            ({ Assert-UserSkillsManagedManifestBinding -Manifest $manifest -CatalogBytes ([IO.File]::ReadAllBytes($case.catalogPath)) -LockBytes ([IO.File]::ReadAllBytes($case.lockPath)) -ExpectedCatalogRepository $manifest.catalogRepository -ExpectedCatalogCommit $manifest.catalogCommit } | Should -Throw -PassThru).Exception.Message |
+                Should -BeLike '*owner/repository*'
         }
     }
 
@@ -135,7 +147,8 @@ Describe 'Catalog v3 and Lock v4 bridge' {
     It 'UnitT50_refuses_to_overwrite_a_v4_lock_using_the_legacy_generator' {
         $case = Write-BridgeCase (Get-Content -Raw $script:example)
         $hash = (Get-FileHash $case.lockPath).Hash
-        { & (Join-Path $script:root 'scripts/update-skills-catalog-lock.ps1') -OutputPath $case.lockPath -Check } | Should -Throw '*protected consumer scope-plan generator*'
+        ({ & (Join-Path $script:root 'scripts/update-skills-catalog-lock.ps1') -OutputPath $case.lockPath -Check } | Should -Throw -PassThru).Exception.Message |
+            Should -BeLike '*protected consumer scope-plan generator*'
         (Get-FileHash $case.lockPath).Hash | Should -Be $hash
     }
 }

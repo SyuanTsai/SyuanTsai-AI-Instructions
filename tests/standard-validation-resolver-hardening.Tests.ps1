@@ -2265,13 +2265,13 @@ Describe 'Third-party raw Skill tool boundary' {
             if (@($source.properties.PSObject.Properties.Name | Where-Object {$_ -in @('testRoot','testFiles','testFilter')}).Count -ne 0) {throw 'Source callers cannot choose a central suite subset.'}
         }
     }
-    # Scenario: A future v2 pin might be mistaken for authority to change protected readers or remove consumer tests.
-    # Purpose: Keep reader upgrade ordering and downstream source-copy adoption separate from resolver and schema changes.
+    # Scenario: A central Lock tool upgrade might be mistaken for authority to change protected readers or remove consumer tests.
+    # Purpose: Bind reader replacement to the selected central gate and keep source-copy adoption separate from a tool upgrade.
     It 'UnitT06_documents_consumer_gate_replacement_before_source_copy_adoption' {
         $root=Split-Path -Parent $PSScriptRoot
         $standard=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'docs/standards/skill-repository-standard.md')
         foreach($required in @(
-            'scripts/consumer/Invoke-ConsumerSourceGate.ps1', 'config/consumer-gate.json',
+            '中央 Lock 選定提交的 `consumer/central-lock-check.py`', 'config/consumer-gate.json',
             'consumer/legacy-migration.json', 'The protected source layer contains the approved reader, repository identity binding and authority-published workflow templates',
             'Repository-local readers are replaced by the authority consumer gate', 'deleted or split', 'complete discovered test tree',
             'A pin or immutable version update alone MUST NOT transfer ownership',
