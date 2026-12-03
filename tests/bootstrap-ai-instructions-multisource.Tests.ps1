@@ -505,10 +505,15 @@ Describe 'SYP-511 launcher capability evidence fan-out' {
     BeforeEach { Remove-Item Env:AI_INSTRUCTIONS_CAPABILITY_EVIDENCE -ErrorAction SilentlyContinue }
     AfterEach { Remove-Item Env:AI_INSTRUCTIONS_CAPABILITY_EVIDENCE -ErrorAction SilentlyContinue }
 
-    # Scenario: Config v5 and a v4 bridge Lock select the production observability profile with stored Datadog evidence, no evidence, or an environment absent override.
+    # Scenario: Config v5 and either a production v3 Lock or a v4 bridge Lock select the observability profile with stored Datadog evidence, no evidence, or an environment absent override.
     # Purpose: Reuse persisted evidence for provenance and project candidates while preserving environment precedence and fresh-install filtering.
-    It 'InterT50_fans_out_with_a_v4_bridge_lock_and_preserves_capability_evidence_precedence' {
-        $runtime=Join-Path $TestDrive 'runtime';New-Item -ItemType Directory -Force -Path (Join-Path $runtime 'catalog')|Out-Null
+    It 'InterT50_fans_out_with_a_v<LockVersion>_lock_and_preserves_capability_evidence_precedence' -TestCases @(
+        @{ LockVersion = 3 }
+        @{ LockVersion = 4 }
+    ) {
+        param($LockVersion)
+        $fixtureRoot = Join-Path $TestDrive "lock-v$LockVersion"
+        $runtime=Join-Path $fixtureRoot 'runtime';New-Item -ItemType Directory -Force -Path (Join-Path $runtime 'catalog')|Out-Null
         Get-ChildItem -LiteralPath (Join-Path $script:RepositoryRoot 'scripts') -Filter '*.psm1'|Copy-Item -Destination $runtime
         Copy-TestPlatformRuntimeClosure -Destination $runtime
         Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'instructions/common/bootstrap-section.md') -Destination (Join-Path $runtime 'bootstrap-section.md')
@@ -518,32 +523,35 @@ Describe 'SYP-511 launcher capability evidence fan-out' {
         Set-TestUtf8Text $catalogPath (($catalog|ConvertTo-Json -Depth 30).Replace("`r`n","`n")+"`n")
         $lock=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot 'catalog/skills-catalog-lock.json')|ConvertFrom-Json
         $skillId='investigate-datadog-logs';$source=@($lock.sources|Where-Object id -ceq 'general')[0]
-        $skillArchive=New-TestDatadogSkillArchive -Root (Join-Path $TestDrive 'datadog-source') -ArchivePath (Join-Path $TestDrive 'datadog-source.zip')
+        $skillArchive=New-TestDatadogSkillArchive -Root (Join-Path $fixtureRoot 'datadog-source') -ArchivePath (Join-Path $fixtureRoot 'datadog-source.zip')
         $source.archiveSha256=$skillArchive.ArchiveSha256
         @($lock.skills|Where-Object id -ceq $skillId)[0].contentSha256=$skillArchive.DatadogContentSha256
         @($lock.skills|Where-Object id -ceq 'plan-production-change')[0].contentSha256=$skillArchive.BaselineContentSha256
-        $lock.schemaVersion = 4
-        $lock | Add-Member -NotePropertyName catalogSchemaVersion -NotePropertyValue 3 -Force
-        $lock | Add-Member -NotePropertyName consumerCi -NotePropertyValue ([pscustomobject]@{
-            activationEpoch = '1'
-            repositories = [pscustomobject]@{ '42' = [pscustomobject]@{ centralCommit = ('a' * 40); status = 'eligible' } }
-        }) -Force
+        if ($LockVersion -eq 4) {
+            $lock.schemaVersion = 4
+            $lock | Add-Member -NotePropertyName catalogSchemaVersion -NotePropertyValue 3
+            $lock | Add-Member -NotePropertyName consumerCi -NotePropertyValue ([pscustomobject]@{
+                activationEpoch = '1'
+                repositories = [pscustomobject]@{ '42' = [pscustomobject]@{ centralCommit = ('a' * 40); status = 'eligible' } }
+            })
+        }
+        $lock.schemaVersion | Should Be $LockVersion
         $lock.catalogSha256=Get-TestFileSha256 $catalogPath
         $contractModule=Import-Module (Join-Path $runtime 'ai-instructions-runtime-contract.psm1') -Force -PassThru
         $lock.projectionContractSha256=&$contractModule {param($Projections) Get-AiInstructionsProjectionContractSha256 -Projections $Projections} $catalog.projections
         Set-TestUtf8Text $lockPath (($lock|ConvertTo-Json -Depth 30).Replace("`r`n","`n")+"`n")
         $commit='c'*40
         New-TestV5RuntimeBundle -RuntimeRoot $runtime -Commit $commit
-        $instructionArchive=Join-Path $TestDrive 'instructions.zip'
-        New-TestInstructionArchive (Join-Path $TestDrive 'instruction-root') $instructionArchive
-        $userHome=Join-Path $TestDrive 'user';New-Item -ItemType Directory -Force -Path $userHome|Out-Null
+        $instructionArchive=Join-Path $fixtureRoot 'instructions.zip'
+        New-TestInstructionArchive (Join-Path $fixtureRoot 'instruction-root') $instructionArchive
+        $userHome=Join-Path $fixtureRoot 'user';New-Item -ItemType Directory -Force -Path $userHome|Out-Null
 
         foreach($case in @(
             [pscustomobject]@{Name='stored';Stored=$true;Environment=$null;Expected=$true},
             [pscustomobject]@{Name='unknown';Stored=$false;Environment=$null;Expected=$false},
             [pscustomobject]@{Name='environment-absent';Stored=$true;Environment='[{"kind":"connector","id":"datadog","state":"absent"}]';Expected=$false}
         )){
-            $configurationPath=Join-Path $TestDrive "$($case.Name)-config.json"
+            $configurationPath=Join-Path $fixtureRoot "$($case.Name)-config.json"
             $configuration=[ordered]@{
                 schemaVersion=5;excludedRepositoryUrls=@();excludedRepositoryPaths=@()
                 catalog=[ordered]@{repository='https://github.com/SyuanTsai/SyuanTsai-AI-Instructions.git';ref=$commit;profiles=@('observability');includeSkills=@('plan-production-change');excludeSkills=@()}
@@ -553,7 +561,7 @@ Describe 'SYP-511 launcher capability evidence fan-out' {
             if($case.Stored){$configuration.capabilityEvidence=@([ordered]@{kind='connector';id='datadog';state='configured'})}
             Set-TestUtf8Text $configurationPath (($configuration|ConvertTo-Json -Depth 20).Replace("`r`n","`n")+"`n")
             if($null-ne$case.Environment){$env:AI_INSTRUCTIONS_CAPABILITY_EVIDENCE=[string]$case.Environment}else{Remove-Item Env:AI_INSTRUCTIONS_CAPABILITY_EVIDENCE -ErrorAction SilentlyContinue}
-            $targetRoot=Join-Path $TestDrive "$($case.Name)-target";New-TestTargetRepository $targetRoot
+            $targetRoot=Join-Path $fixtureRoot "$($case.Name)-target";New-TestTargetRepository $targetRoot
 
             & $script:BootstrapScript -CatalogPath $catalogPath -LockPath $lockPath -ConfigurationPath $configurationPath `
                 -InstructionSourceArchivePath $instructionArchive -InstructionSourceCommit $commit `

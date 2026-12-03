@@ -48,6 +48,17 @@ Describe 'Catalog v3 and Lock v4 bridge' {
         Assert-UserSkillsManagedManifestBinding -Manifest $manifest -CatalogBytes ([IO.File]::ReadAllBytes($case.catalogPath)) -LockBytes ([IO.File]::ReadAllBytes($case.lockPath)) -ExpectedCatalogRepository $manifest.catalogRepository -ExpectedCatalogCommit $manifest.catalogCommit
     }
 
+    # Scenario: A singleton JSON array wraps an otherwise valid v4 Lock.
+    # Purpose: Reject a non-object root at every public entrypoint before PowerShell can unwrap it.
+    It 'UnitT15_rejects_a_singleton_array_lock_at_all_entrypoints' {
+        $sample = Get-Content -Raw $script:example
+        $case = Write-BridgeCase ("`r`n [" + $sample + ']')
+        $manifest = $case.userManifest
+        { Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw '*root must be an object*'
+        { Test-SkillsCatalogContract -LockPath $case.lockPath -CatalogPath $case.catalogPath -ManifestPath $case.manifestPath -ConfigurationPath $case.configurationPath } | Should -Throw '*root must be an object*'
+        { Assert-UserSkillsManagedManifestBinding -Manifest $manifest -CatalogBytes ([IO.File]::ReadAllBytes($case.catalogPath)) -LockBytes ([IO.File]::ReadAllBytes($case.lockPath)) -ExpectedCatalogRepository $manifest.catalogRepository -ExpectedCatalogCommit $manifest.catalogCommit } | Should -Throw '*root must be an object*'
+    }
+
     # Scenario: Opposite duplicate status orders and duplicate repository IDs have valid raw hashes.
     # Purpose: Reject ambiguous input at every public entrypoint before object conversion.
     It 'UnitT20_rejects_duplicate_keys_at_all_entrypoints' {
@@ -68,16 +79,23 @@ Describe 'Catalog v3 and Lock v4 bridge' {
 
     # Scenario: Selected or unselected repository has a malformed SHA string.
     # Purpose: Require a whole-string SHA match for every row.
-    It 'UnitT30_rejects_suffixes_and_invalid_commit_shapes_in_any_row' {
+    It 'UnitT30_rejects_a_commit_with_<Shape>_in_any_row' -TestCases @(
+        @{ Shape = 'trailing_LF'; Suffix = '\n' }
+        @{ Shape = 'trailing_CRLF'; Suffix = '\r\n' }
+        @{ Shape = 'trailing_space'; Suffix = ' ' }
+        @{ Shape = 'uppercase_hex'; Replacement = ('A' * 40) }
+        @{ Shape = '39_characters'; Replacement = ('a' * 39) }
+        @{ Shape = '41_characters'; Replacement = ('a' * 41) }
+    ) {
+        param($Shape, $Suffix, $Replacement)
         $sample = Get-Content -Raw $script:example
         $rows = [regex]::Matches($sample, '"centralCommit"\s*:\s*"([a-f0-9]{40})"')
         $rows.Count | Should -Be 2
         foreach ($row in $rows) {
             $sha = $row.Groups[1]
-            foreach ($invalid in @($sha.Value + '\n', $sha.Value + '\r\n', $sha.Value + ' ', ('A' * 40), ('a' * 39), ('a' * 41))) {
-                $case = Write-BridgeCase ($sample.Remove($sha.Index, $sha.Length).Insert($sha.Index, $invalid))
-                { Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw '*40-character*'
-            }
+            $invalid = if ($null -eq $Replacement) { $sha.Value + $Suffix } else { $Replacement }
+            $case = Write-BridgeCase ($sample.Remove($sha.Index, $sha.Length).Insert($sha.Index, $invalid))
+            { Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw '*40-character*' -Because "row $($row.Index) has $Shape"
         }
     }
 

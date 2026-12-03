@@ -117,6 +117,8 @@ function ConvertFrom-StrictUtf8JsonBytes {
     }
     try {
         $text = (New-Object System.Text.UTF8Encoding($false,$true)).GetString($Bytes)
+        # Check the root before ConvertFrom-Json can enumerate a singleton array.
+        if ($text -cnotmatch '\A[ \t\r\n]*\{') { throw 'JSON document root must be an object.' }
         if ($null -ne ('System.Text.Json.JsonDocument' -as [type])) {
             $json = [System.Text.Json.JsonDocument]::Parse($text)
             try { Assert-UniqueCatalogJsonProperties -Element $json.RootElement }
