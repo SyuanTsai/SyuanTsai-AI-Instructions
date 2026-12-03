@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify admission records from the same protected Git tree as the Lock."""
 
+from io import BytesIO
 import json
 from pathlib import Path
 import sys
@@ -35,8 +36,8 @@ def approved(record):
             and all(matches(DIGEST, record[key]) for key in ("authorityPromotion", "enforcementBinding")))
 
 
-def read_state(repo, source, central):
-    state = parse(blob(repo, source, CONTROL, "admission-state-missing"), "invalid-admission-state")
+def read_state(raw, central):
+    state = parse(raw, "invalid-admission-state")
     require(fields(state, "schemaVersion", "centralRepositoryId", "activation", "policy",
                    "security", "pause", "qualification")
             and type(state["schemaVersion"]) is int and state["schemaVersion"] == 1
@@ -70,23 +71,72 @@ def verify_active_lock(activation, ci, lock_revision):
                     for key in activation["mandatoryRepositories"]), "activation-proof-mismatch")
 
 
-def verify_epoch_history(repo, source, central, epoch):
-    # Only first parents were protected main snapshots. Check prior proof revisions
-    # so an unrelated commit cannot make an already-reverted snapshot admissible.
-    history = git(repo, "log", "--first-parent", "--full-history", "--diff-merges=first-parent",
-                  "--diff-filter=AMT", "--no-patch", "--format=%H", source, "--", CONTROL,
-                  reason="activation-history-unavailable").decode("ascii").splitlines()
-    for base in history:
-        if base == source:
+def historical_proofs(repo, source):
+    # Reconstruct the three tree entries from their first-parent changes. Raw
+    # diffs include the file mode, which cat-file alone cannot check.
+    reason = "activation-history-unavailable"
+    history = git(repo, "log", "--first-parent", "--full-history", "--reverse",
+                  "--diff-merges=first-parent", "--root", "--raw", "-z",
+                  "--no-abbrev", "--no-renames", "--format=%x00%H",
+                  source, "--", CONTROL, LOCK, CATALOG, reason=reason)
+    control, lock, catalog = (path.encode("ascii") for path in (CONTROL, LOCK, CATALOG))
+    entries = dict.fromkeys((control, lock, catalog), (b"000000", b""))
+    for record in history.removeprefix(b"\0").removesuffix(b"\0").split(b"\0\0"):
+        if not record:
             continue
-        require(matches(SHA, base), "activation-history-unavailable")
-        proof = read_state(repo, base, central)["activation"]
+        commit, *changes = record.split(b"\0")
+        require(matches(SHA, commit.decode("ascii")) and len(changes) % 2 == 0, reason)
+        proof_changed = False
+        for header, path in zip(changes[::2], changes[1::2]):
+            _, mode, _, object_id, _ = header.split()
+            require(path in entries, reason)
+            entries[path] = mode, object_id
+            proof_changed |= path == control
+        if proof_changed and commit != source.encode("ascii") and entries[control][0] != b"000000":
+            require(entries[control][0] == b"100644", "admission-state-missing")
+            yield entries[control][1], entries[lock], entries[catalog]
+
+
+def read_history_blobs(repo, object_ids):
+    if not object_ids:
+        return {}
+    reason = "activation-history-unavailable"
+    for object_id in object_ids:
+        require(matches(SHA, object_id.decode("ascii")), reason)
+    data = BytesIO(git(repo, "cat-file", "--batch", "--buffer", reason=reason,
+                       stdin=b"".join(object_id + b"\n" for object_id in object_ids)))
+    blobs = {}
+    for object_id in object_ids:
+        returned, kind, size = data.readline().split()
+        require(returned == object_id and kind == b"blob" and size.isdigit(), reason)
+        content = data.read(int(size))
+        require(data.read(1) == b"\n", reason)
+        blobs[object_id] = content
+    require(not data.read(1), reason)
+    return blobs
+
+
+def verify_epoch_history(repo, source, central, epoch):
+    # Check prior proof revisions so an unrelated commit cannot make an
+    # already-reverted snapshot admissible.
+    history = list(historical_proofs(repo, source))
+    controls = read_history_blobs(repo, dict.fromkeys(proof for proof, _, _ in history))
+    active = {}
+    for proof_id, (lock_mode, lock_id), (catalog_mode, catalog_id) in history:
+        proof = read_state(controls[proof_id], central)["activation"]
         base_epoch = activation_epoch(proof)
         if base_epoch is None:
             continue
-        raw = blob(repo, base, LOCK, "lock-unavailable")
-        catalog = blob(repo, base, CATALOG, "invalid-catalog")
-        verify_active_lock(proof, read_bridge(raw, catalog)["consumerCi"], digest(raw))
+        require(lock_mode == b"100644", "lock-unavailable")
+        require(catalog_mode == b"100644", "invalid-catalog")
+        active[proof_id, lock_id, catalog_id] = proof
+
+    blobs = read_history_blobs(repo, dict.fromkeys(oid for _, lock, catalog in active
+                                                  for oid in (lock, catalog)))
+    for (_, lock_id, catalog_id), proof in active.items():
+        raw = blobs[lock_id]
+        verify_active_lock(proof, read_bridge(raw, blobs[catalog_id])["consumerCi"], digest(raw))
+        base_epoch = proof["epoch"]
         # Canonical decimal strings compare numerically by length and then by digit.
         require(epoch is not None and (len(epoch), epoch) >= (len(base_epoch), base_epoch),
                 "activation-epoch-rollback")
@@ -103,7 +153,7 @@ def admission(repo, attempt):
     lock = parse(lock_bytes, "invalid-lock")
     require(commit == selected and digest(lock_bytes) == attempt["lockRevision"]
             and epoch == attempt["activationEpoch"], "admission-lock-mismatch")
-    state = read_state(repo, source, central)
+    state = read_state(blob(repo, source, CONTROL, "admission-state-missing"), central)
     activation = state["activation"]
     require(activation_epoch(activation) == epoch, "activation-epoch-mismatch")
     if epoch is not None:

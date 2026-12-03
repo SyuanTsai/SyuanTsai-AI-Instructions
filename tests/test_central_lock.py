@@ -298,6 +298,35 @@ foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
             self.publish_fixture("report-null-after-activation")
 
 
+    # Scenario: Thousands of protected main commits change policy before first activation.
+    # Purpose: Admit the first epoch through prepare's real 60-second entrypoint.
+    def test_InterT35_admits_first_activation_after_long_policy_history(self):
+        self.publish_fixture("pre-activation")
+        controls = "consumer/central-lock-admission.json"
+        history = bytearray(b"feature done\n")
+        for index in range(2500):
+            self.state["policy"]["c04"]["approverId"] = index + 3
+            proof = raw(self.state)
+            history.extend(
+                b"commit refs/heads/main\n"
+                b"committer Fixture <fixture@example.test> 1700000000 +0000\n"
+                b"data 6\npolicy\n"
+            )
+            if index == 0:
+                history.extend(b"from refs/heads/main^0\n")
+            history.extend(f"M 100644 inline {controls}\ndata {len(proof)}\n".encode())
+            history.extend(proof + b"\n")
+        reader.git(self.central, "fast-import", "--quiet", stdin=bytes(history) + b"done\n")
+        reader.git(self.central, "reset", "--hard", "HEAD")
+
+        self.document["consumerCi"]["activationEpoch"] = "1"
+        self.state["activation"] = {"state": "active", "epoch": "1",
+                                    "lockRevision": reader.digest(raw(self.document)),
+                                    "mandatoryRepositories": ["1"]}
+        bundle, _ = self.publish_fixture("first-activation")
+        self.assertEqual(json.loads((bundle / "prepare.json").read_bytes())["activationEpoch"], "1")
+
+
     # Scenario: Both the Lock and its matching proof are reverted on central main.
     # Purpose: Reject a coherent rollback even after a subsequent unrelated commit.
     def test_InterT40_rejects_rollback_of_lock_and_activation_proof(self):
