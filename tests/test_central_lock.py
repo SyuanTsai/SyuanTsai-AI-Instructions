@@ -226,6 +226,12 @@ foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
         target = self.root / name
         return target, reader.prepare(self.central, target, self.binding, expected_source=rev, **options)
 
+    def bind_activation(self, epoch):
+        self.document["consumerCi"]["activationEpoch"] = epoch
+        self.state["activation"] = {"state": "active", "epoch": epoch,
+                                    "lockRevision": reader.digest(raw(self.document)),
+                                    "mandatoryRepositories": ["1"]}
+
     def make_candidate(self, result):
         base = self.root / "base"
         candidate = self.root / "candidate"
@@ -413,6 +419,67 @@ foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
                     self.publish_fixture(f"{name}-descendant")
         activate("11")
         self.publish_fixture("active-11")
+
+    # Scenario: The Lock changes another repository row and the proof uses the new digest.
+    # Purpose: Bind the full Lock, including rows outside the current repository, to its epoch.
+    def test_InterT41_rejects_rewritten_lock_with_same_epoch(self):
+        self.bind_activation("10")
+        self.publish_fixture("active-10")
+        row = self.document["consumerCi"]["repositories"]["2"]
+        original_commit = row["centralCommit"]
+        self.assertNotEqual(original_commit, self.tool)
+        row["centralCommit"] = self.tool
+        self.bind_activation("10")
+
+        with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
+            self.publish_fixture("rewritten-10")
+
+        row["centralCommit"] = original_commit
+        self.bind_activation("10")
+        self.publish_fixture("restored-10")
+
+    # Scenario: After activation with a newer qualified tool, select the prior qualified tool.
+    # Purpose: Require a new epoch for a tool rollback even when both tools are eligible.
+    def test_InterT42_rejects_tool_rollback_with_same_epoch(self):
+        self.publish_fixture("old-tool")
+        write(self.central, "scripts/consumer/skill-tools.ps1", b"exit 0\n")
+        new_tool = commit(self.central)
+        new_tree = reader.git(self.central, "rev-parse", f"{new_tool}^{{tree}}").decode().strip()
+        self.state["qualification"][new_tool] = {**self.state["qualification"][self.tool], "tree": new_tree}
+        row = self.document["consumerCi"]["repositories"]["1"]
+        row["centralCommit"] = new_tool
+        self.bind_activation("10")
+        self.publish_fixture("new-tool")
+
+        row["centralCommit"] = self.tool
+        self.bind_activation("10")
+        with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
+            self.publish_fixture("rollback-tool")
+
+    # Scenario: An unrelated file changes after the Lock and proof have activated.
+    # Purpose: Preserve admission when the same epoch retains the same Lock bytes.
+    def test_InterT43_admits_unchanged_lock_in_same_epoch(self):
+        self.bind_activation("10")
+        self.publish_fixture("active-10")
+        write(self.central, "unrelated.txt", b"After activation")
+
+        bundle, _ = self.publish_fixture("unchanged-10")
+        receipt = json.loads((bundle / "prepare.json").read_bytes())
+        self.assertEqual(receipt["activationEpoch"], "10")
+        self.assertEqual(receipt["lockRevision"], self.state["activation"]["lockRevision"])
+
+    # Scenario: The Lock and proof change together at the next epoch.
+    # Purpose: Allow a new epoch to bind a different valid Lock.
+    def test_InterT44_admits_changed_lock_in_next_epoch(self):
+        self.bind_activation("10")
+        self.publish_fixture("active-10")
+        self.document["consumerCi"]["repositories"]["2"]["centralCommit"] = self.tool
+        self.bind_activation("11")
+
+        bundle, _ = self.publish_fixture("active-11")
+        receipt = json.loads((bundle / "prepare.json").read_bytes())
+        self.assertEqual(receipt["activationEpoch"], "11")
+        self.assertEqual(receipt["lockRevision"], self.state["activation"]["lockRevision"])
 
 
 class Workflow(unittest.TestCase):

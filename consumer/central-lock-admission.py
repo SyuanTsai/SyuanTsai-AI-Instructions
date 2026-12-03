@@ -114,7 +114,7 @@ def read_history_blobs(repo, object_ids):
     return blobs
 
 
-def verify_epoch_history(repo, source, central, epoch):
+def verify_epoch_history(repo, source, central, epoch, lock_revision):
     # Only matching historical snapshots can establish an effective epoch.
     history = list(historical_snapshots(repo, source))
     controls = read_history_blobs(repo, dict.fromkeys(proof for proof, _, _ in history))
@@ -127,18 +127,19 @@ def verify_epoch_history(repo, source, central, epoch):
         except Rejected:
             continue
 
-    active = {(proof_id, lock_id, catalog_id)
-              for proof_id, (lock_mode, lock_id), (catalog_mode, catalog_id) in history
-              if proof_id in proofs and lock_mode == catalog_mode == b"100644"}
+    active = dict.fromkeys(
+        (proof_id, lock_id, catalog_id)
+        for proof_id, (lock_mode, lock_id), (catalog_mode, catalog_id) in history
+        if proof_id in proofs and lock_mode == catalog_mode == b"100644"
+    )
     blobs = read_history_blobs(repo, dict.fromkeys(oid for _, lock, catalog in active
                                                   for oid in (lock, catalog)))
-    # Canonical decimal strings compare numerically by length and then by digit.
-    highest = (0, "")
+    # History is oldest first. Later snapshots cannot replace the first effective binding.
+    revisions = {}
     for proof_id, lock_id, catalog_id in active:
         proof = proofs[proof_id]
         base_epoch = proof["epoch"]
-        rank = (len(base_epoch), base_epoch)
-        if rank <= highest:
+        if base_epoch in revisions:
             continue
         raw = blobs[lock_id]
         revision = digest(raw)
@@ -148,10 +149,13 @@ def verify_epoch_history(repo, source, central, epoch):
             verify_active_lock(proof, read_bridge(raw, blobs[catalog_id])["consumerCi"], revision)
         except Rejected:
             continue
-        highest = rank
+        revisions[base_epoch] = revision
 
+    # Canonical decimal strings compare numerically by length and then by digit.
+    highest = max(revisions, key=lambda value: (len(value), value), default="")
     candidate = epoch or ""
-    require((len(candidate), candidate) >= highest, "activation-epoch-rollback")
+    require((len(candidate), candidate) >= (len(highest), highest), "activation-epoch-rollback")
+    require(epoch not in revisions or revisions[epoch] == lock_revision, "activation-lock-rewrite")
 
 
 def admission(repo, attempt):
@@ -163,15 +167,16 @@ def admission(repo, attempt):
             and positive(central) and positive(consumer), "invalid-admission-input")
     lock_bytes, commit, epoch = resolve_lock(repo, source, consumer)
     lock = parse(lock_bytes, "invalid-lock")
-    require(commit == selected and digest(lock_bytes) == attempt["lockRevision"]
+    lock_revision = digest(lock_bytes)
+    require(commit == selected and lock_revision == attempt["lockRevision"]
             and epoch == attempt["activationEpoch"], "admission-lock-mismatch")
     state = read_state(blob(repo, source, CONTROL, "admission-state-missing"), central)
     activation = state["activation"]
     require(activation_epoch(activation) == epoch, "activation-epoch-mismatch")
     if epoch is not None:
-        verify_active_lock(activation, lock["consumerCi"], attempt["lockRevision"])
+        verify_active_lock(activation, lock["consumerCi"], lock_revision)
         require(str(consumer) in activation["mandatoryRepositories"], "activation-proof-mismatch")
-    verify_epoch_history(repo, source, central, epoch)
+    verify_epoch_history(repo, source, central, epoch, lock_revision)
 
     policy, security, pause, qualification = (state[key] for key in
                                                ("policy", "security", "pause", "qualification"))
