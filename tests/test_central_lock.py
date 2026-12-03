@@ -108,17 +108,41 @@ class Contract(unittest.TestCase):
             with self.assertRaises(reader.Rejected):
                 self.read(lock, raw(catalog))
 
+    # Scenario: Matching source URLs and digests can still name a normalized empty repository.
+    # Purpose: Reject invalid repository names consistently with the central reader.
+    def test_UnitT35_rejects_missing_repository_names_after_normalization(self):
+        for name, valid in ((".", False), ("..", False), (".git", False),
+                            ("repo.git", True), (".github", True)):
+            catalog = json.loads(CATALOG)
+            lock = deepcopy(SAMPLE)
+            url = f"https://github.com/example/{name}/"
+            catalog["sources"][0]["repository"] = lock["sources"][0]["repository"] = url
+            lock["catalogSha256"] = reader.digest(raw(catalog))
+            with self.subTest(url=url):
+                if valid:
+                    self.assertEqual(self.read(lock, raw(catalog)), lock)
+                else:
+                    with self.assertRaisesRegex(reader.Rejected, "invalid-catalog-binding"):
+                        self.read(lock, raw(catalog))
+
     # Scenario: GitHub temporarily lacks a merge SHA, eventually returns it, or the tuple drifts.
     # Purpose: Permit only two refreshes of the exact open PR.
     def test_UnitT40_only_two_retries_on_the_same_tuple(self):
         base, head, merge = ("a" * 40, "b" * 40, "c" * 40)
         pending = {"number": 10, "state": "open", "base": {"ref": "main", "repo": {"id": 1},
-                   "sha": base}, "head": {"sha": head}, "merge_commit_sha": None}
+                   "sha": base}, "head": {"sha": head, "repo": {"id": 2}}, "merge_commit_sha": None}
         event = {"number": 10, "pull_request": pending}
         ready = {**pending, "merge_commit_sha": merge}
+        moved_repo = {**ready, "head": {**ready["head"], "repo": {"id": 3}}}
         for responses, error in (([pending, ready], None), ([pending, pending, ready], None),
                                  ([pending] * 3, "invalid-pull-request"),
-                                 ([pending, {**ready, "head": {"sha": "d" * 40}}], "stale-pull-request")):
+                                 ([moved_repo], "stale-pull-request"),
+                                 ([pending, moved_repo], "stale-pull-request"),
+                                 ([pending, {**pending, "head": moved_repo["head"]}], "stale-pull-request"),
+                                 ([pending, {**ready, "head": {**ready["head"], "sha": "d" * 40}}],
+                                  "stale-pull-request"),
+                                 ([pending, {**ready, "head": {**ready["head"], "repo": None}}],
+                                  "invalid-pull-request")):
             with patch.object(reader, "github", side_effect=responses) as request, patch.object(reader.time, "sleep"):
                 if error:
                     with self.assertRaisesRegex(reader.Rejected, error):
@@ -126,7 +150,12 @@ class Contract(unittest.TestCase):
                 else:
                     result = reader.read_pull_tuple("example/repo", "", 1, event, base, (0, 0))
                     self.assertEqual(result["candidateCommit"], merge)
+                    self.assertEqual(result["headRepositoryId"], 2)
                 self.assertEqual(request.call_count, len(responses))
+        invalid_event = {"number": 10, "pull_request": {**pending, "head": {"sha": head, "repo": {"id": True}}}}
+        with patch.object(reader, "github") as request, self.assertRaisesRegex(reader.Rejected, "stale-pull-request"):
+            reader.read_pull_tuple("example/repo", "", 1, invalid_event, base, (0, 0))
+        request.assert_not_called()
 
 
 class FrozenAttempt(unittest.TestCase):
@@ -137,6 +166,7 @@ class FrozenAttempt(unittest.TestCase):
         self.central = self.root / "central"
         self.central.mkdir()
         reader.git(self.central, "init", "-q", "-b", "main", "--template=")
+        reader.git(self.central, "config", "core.autocrlf", "false")
         for path in (*reader.TOOL_PATHS, reader.ADMISSION, reader.DRIVER):
             if path in ("scripts", "docs/standards"):
                 continue
@@ -147,6 +177,13 @@ class FrozenAttempt(unittest.TestCase):
         write(self.central, reader.DRIVER, b"""param($AttemptPath,$BaseRoot,$CandidateRoot,$WorkRoot)
 $ErrorActionPreference='Stop'
 if ($env:CENTRAL_LOCK_READ_TOKEN -or $env:CENTRAL_LOCK_CONSUMER_TOKEN -or $env:GH_TOKEN -or $env:GITHUB_OUTPUT) { exit 41 }
+$attempt = Get-Content -Raw -LiteralPath $AttemptPath | ConvertFrom-Json
+$authority = Join-Path $PSScriptRoot '../..'
+if ((git -C $authority rev-parse --verify 'HEAD^{commit}') -cne $attempt.centralCommit) { exit 45 }
+if ((git -C $authority rev-parse --verify 'HEAD^{tree}') -cne $attempt.toolTree) { exit 45 }
+if ((git -C $authority config --local --get-all remote.origin.url) -cne $attempt.centralOrigin) { exit 45 }
+git -C $authority diff --quiet $attempt.centralCommit --
+if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath (Join-Path $authority 'unrelated.txt'))) { exit 45 }
 foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
     & pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot ("$check.ps1")) -CandidateRoot $CandidateRoot
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -158,6 +195,7 @@ foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
                 f"if ((Get-Content (Join-Path $CandidateRoot 'result.txt')) -eq '{check}') {{ exit 43 }}\n"
                 "exit 0\n"
             ).encode())
+        write(self.central, "unrelated.txt", b"Outside the approved tool paths")
         self.tool = commit(self.central)
         self.tree = reader.git(self.central, "rev-parse", f"{self.tool}^{{tree}}").decode().strip()
         self.document = deepcopy(SAMPLE)
@@ -175,6 +213,7 @@ foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
                               "platformReceipts": dict.fromkeys(reader.PLATFORMS.values(), "d" * 64)}},
         }
         self.binding = {"consumerRepositoryId": 1, "centralRepositoryId": 100,
+                        "centralOrigin": "https://github.com/example/authority.git",
                         "consumerRepository": "example/consumer", "publisherAppId": 300,
                         "canonicalEvent": "push", "event": "push", "attempt": "1"}
 

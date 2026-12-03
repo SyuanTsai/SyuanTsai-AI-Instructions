@@ -48,7 +48,7 @@ jobs:
             prepared/prepare.json
             prepared/lock.json
             prepared/check.py
-            prepared/authority.zip
+            prepared/authority.pack
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() && steps.prepare.outcome == 'failure'
@@ -206,6 +206,7 @@ jobs:
           REPOSITORY_ID: ${{ github.repository_id }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          EVENT_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
           EVENT_BASE: ${{ github.sha }}
           RESULT: ${{ needs.verify.result }}
           VERIFIED_BASE: ${{ needs.verify.outputs.base_sha }}
@@ -213,8 +214,8 @@ jobs:
           VERIFIED_MERGE: ${{ needs.verify.outputs.merge_sha }}
         run: |
           pr=$(gh api "/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
-          jq -e --arg id "$REPOSITORY_ID" --arg base "$EVENT_BASE" --arg head "$EVENT_HEAD" \
-            '.state == "open" and .base.ref == "main" and (.base.repo.id | tostring) == $id and .base.sha == $base and .head.sha == $head' <<< "$pr" > /dev/null
+          jq -e --arg id "$REPOSITORY_ID" --arg base "$EVENT_BASE" --arg head "$EVENT_HEAD" --arg head_id "$EVENT_HEAD_REPOSITORY_ID" \
+            '.state == "open" and .base.ref == "main" and (.base.repo.id | tostring) == $id and .base.sha == $base and .head.sha == $head and (.head.repo.id | tostring) == $head_id' <<< "$pr" > /dev/null
           if [[ "$RESULT" == success ]]; then
             [[ "$VERIFIED_BASE" == "$EVENT_BASE" && "$VERIFIED_HEAD" == "$EVENT_HEAD" ]]
             jq -e --arg merge "$VERIFIED_MERGE" '.merge_commit_sha == $merge' <<< "$pr" > /dev/null

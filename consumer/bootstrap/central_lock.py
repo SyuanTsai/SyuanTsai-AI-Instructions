@@ -27,7 +27,7 @@ CONTEXTS = ("repository-contract", "skill-validator", "skill-tools")
 CONTROL_REFS = ("policy", "security", "pause", "qualification", "activation")
 READER = "consumer/bootstrap/central_lock.py"
 DRIVER = "scripts/consumer/Invoke-CentralLockCheck.ps1"
-TOOL_PATHS = (TOOL, "scripts", "docs/standards", "consumer/legacy-migration.json",
+TOOL_PATHS = (TOOL, ".gitattributes", "scripts", "docs/standards", "consumer/legacy-migration.json",
               "consumer/consumer-gate-interface.json", "consumer/schemas/consumer-gate-config-v1.schema.json",
               "consumer/schemas/consumer-legacy-migration-v1.schema.json", "consumer/workflows/central-lock.yml",
               READER, "LICENSE", "NOTICE")
@@ -38,7 +38,7 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 REPO_ID = re.compile(r"[1-9][0-9]*")
 SLUG = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+")
 STABLE_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
-REPO_URL = re.compile(r"https://github\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/?")
+REPO_URL = re.compile(r"https://github\.com/[A-Za-z0-9_-]+/([A-Za-z0-9_.-]+)/?")
 PROJECTIONS = {
     "user-agents": ("user", ".agents/skills"),
     "user-claude": ("user", ".claude/skills"),
@@ -105,7 +105,7 @@ def write_json(path, data):
         stream.write("\n")
 
 
-def git(repo, *args, reason="git-command-failed", local=False, auth=None):
+def git(repo, *args, reason="git-command-failed", local=False, auth=None, stdin=None):
     env = {key: value for key, value in os.environ.items()
            if not key.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -120,7 +120,7 @@ def git(repo, *args, reason="git-command-failed", local=False, auth=None):
                "-c", "http.followRedirects=false", "-c", "core.hooksPath=.git/no-hooks",
                "-c", "core.protectNTFS=true", "-c", "core.protectHFS=true",
                "-C", str(repo), *args]
-    result = subprocess.run(command, env=env, capture_output=True, timeout=180)
+    result = subprocess.run(command, env=env, input=stdin, capture_output=True, timeout=180)
     require(result.returncode == 0, reason)
     return result.stdout
 
@@ -229,6 +229,12 @@ def validate_lifecycles(skills, reason):
             require(tombstone["status"] == "removed" and tombstone.get("replacementId") == key, reason)
 
 
+def github_repository_url(value):
+    match = REPO_URL.fullmatch(value) if isinstance(value, str) else None
+    # System.Uri resolves dot segments; the central validator then strips a trailing .git.
+    return match is not None and match[1].lower() not in (".", "..", ".git")
+
+
 def validate_catalog(doc, catalog):
     reason = "invalid-catalog-binding"
     require(fields(catalog, "schemaVersion", "catalogId", "sources", "profiles", "skills", "projections")
@@ -244,7 +250,7 @@ def validate_catalog(doc, catalog):
     require(sources and lock_sources.keys() == sources.keys(), reason)
     for key, row in lock_sources.items():
         require(row["repository"] == sources[key]["repository"]
-                and matches(REPO_URL, row["repository"])
+                and github_repository_url(row["repository"])
                 and row["requestedRefType"] in ("branch", "tag", "commit")
                 and all(nonblank(row[field]) for field in ("requestedRef", "resolvedVersion"))
                 and matches(SHA, row["resolvedCommit"]) and matches(DIGEST, row["archiveSha256"]), reason)
@@ -323,6 +329,21 @@ def resolve_lock(repo, source, consumer_id):
     return raw, selected["centralCommit"], ci["activationEpoch"]
 
 
+def pack_authority(repo, commit, tree):
+    # Preserve the selected commit and its tree/index while transferring only approved blobs.
+    objects = {commit.encode("ascii"), tree.encode("ascii")}
+    for entry in git(repo, "ls-tree", "-rtz", commit).split(b"\0")[:-1]:
+        mode, _, oid = entry.split(b"\t", 1)[0].split()
+        if mode == b"040000":
+            objects.add(oid)
+    for entry in git(repo, "ls-tree", "-rz", commit, "--", *TOOL_PATHS).split(b"\0")[:-1]:
+        mode, _, oid = entry.split(b"\t", 1)[0].split()
+        require(mode in (b"100644", b"100755"), "invalid-authority-path")
+        objects.add(oid)
+    return git(repo, "pack-objects", "--stdout", "--no-reuse-object", "--window=0", "--threads=1",
+               stdin=b"\n".join(sorted(objects)) + b"\n", reason="tool-archive-unavailable")
+
+
 def prepare(central, output, binding, *, auth=None, expected_source=None, expected_receipt=None,
             probe=False):
     output.mkdir(parents=True, exist_ok=False)
@@ -346,12 +367,10 @@ def prepare(central, output, binding, *, auth=None, expected_source=None, expect
             require(matches(SHA, tree), "invalid-tool-tree")
             tool = blob(repo, selected, TOOL, "tool-entrypoint-unavailable")
             blob(repo, selected, DRIVER, "tool-driver-unavailable")
-            # Project the selected tool and its authority-owned dependency roots.
-            archive = git(repo, "archive", "--format=zip", "-0", selected, "--", *TOOL_PATHS,
-                          reason="tool-archive-unavailable")
+            archive = pack_authority(repo, selected, tree)
             admission = blob(repo, source, ADMISSION, "admission-entrypoint-unavailable")
             library = blob(repo, source, READER, "admission-reader-unavailable")
-            receipt = {**binding, "toolTree": tree, "toolInterface": TOOL_INTERFACE,
+            receipt = {**binding, "toolTree": tree, "toolInterface": TOOL_INTERFACE, "toolPaths": list(TOOL_PATHS),
                        "toolSha256": digest(tool), "toolArchiveSha256": digest(archive),
                        "admissionSha256": digest(admission), "admissionReaderSha256": digest(library),
                        "centralCommit": None}
@@ -359,7 +378,7 @@ def prepare(central, output, binding, *, auth=None, expected_source=None, expect
             require(expected_receipt is None or receipt == expected_receipt, "admission-evidence-changed")
         if not probe and expected_receipt is None:
             (output / "check.py").write_bytes(tool)
-            (output / "authority.zip").write_bytes(archive)
+            (output / "authority.pack").write_bytes(archive)
             (output / "lock.json").write_bytes(raw)
         write_json(output / "prepare.json", receipt)
         return digest((output / "prepare.json").read_bytes())
@@ -431,7 +450,7 @@ def execute(bundle, expected_digest, binding, output, runner, base, candidate):
     require(PLATFORMS.get(platform.system()) == runner, "unexpected-platform")
     verify_candidate(receipt, base, candidate)
     require(not output.exists(), "leg-receipt-already-exists")
-    archive = bundle / "authority.zip"
+    archive = bundle / "authority.pack"
     require(digest(archive.read_bytes()) == receipt["toolArchiveSha256"], "tool-archive-digest-mismatch")
     output.parent.mkdir(parents=True, exist_ok=True)
     require(not any(output.resolve().is_relative_to(path.resolve()) for path in (base, candidate)),
@@ -500,25 +519,35 @@ def read_binding(path):
     return config
 
 
+def head_repository_id(pr):
+    head_repo = pr["head"].get("repo")
+    return head_repo.get("id") if isinstance(head_repo, dict) else None
+
+
 def pull_tuple(pr, consumer_id, *, allow_pending_merge=False):
     base, head = pr["base"], pr["head"]
     merge = pr["merge_commit_sha"]
+    head_id = head_repository_id(pr)
     require(pr["state"] == "open" and base["ref"] == "main"
             and type(base["repo"]["id"]) is int
             and base["repo"]["id"] == consumer_id
+            and type(head_id) is int and head_id > 0
             and matches(SHA, base["sha"]) and matches(SHA, head["sha"])
             and (matches(SHA, merge) or (allow_pending_merge and merge is None)),
             "invalid-pull-request")
-    return {"baseCommit": base["sha"], "headCommit": head["sha"], "candidateCommit": merge}
+    return {"baseCommit": base["sha"], "headCommit": head["sha"], "headRepositoryId": head_id,
+            "candidateCommit": merge}
 
 
 def read_pull_tuple(consumer, token, consumer_id, payload, base_commit, retry_delays):
     number = payload["number"]
     require(type(number) is int and number > 0, "invalid-pull-request")
     event_pr = payload["pull_request"]
+    head_id = head_repository_id(event_pr)
     require(event_pr["base"]["ref"] == "main" and type(event_pr["base"]["repo"]["id"]) is int
             and event_pr["base"]["repo"]["id"] == consumer_id
             and event_pr["base"]["sha"] == base_commit
+            and type(head_id) is int and head_id > 0
             and matches(SHA, event_pr["head"]["sha"]), "stale-pull-request")
     path = f"repos/{consumer}/pulls/{number}"
     require(len(retry_delays) <= 2, "invalid-retry-count")
@@ -526,7 +555,8 @@ def read_pull_tuple(consumer, token, consumer_id, payload, base_commit, retry_de
         pr = github(path, token)
         current = pull_tuple(pr, consumer_id, allow_pending_merge=delay is not None)
         require(type(pr["number"]) is int and pr["number"] == number and current["baseCommit"] == base_commit
-                and current["headCommit"] == event_pr["head"]["sha"], "stale-pull-request")
+                and current["headCommit"] == event_pr["head"]["sha"]
+                and current["headRepositoryId"] == head_id, "stale-pull-request")
         if current["candidateCommit"] is not None:
             return {"pullRequest": number, **current}
         time.sleep(delay)
@@ -591,7 +621,7 @@ def prepare_protected_central(central, central_id, output, binding, *, expected_
         # Until cross-revision equivalence is qualified, require the same protected snapshot.
         require(source == expected_receipt["lockSourceCommit"], "admission-source-changed")
     url = f"https://github.com/{central}.git"
-    binding = {**binding, "centralRepositoryId": central_id}
+    binding = {**binding, "centralRepositoryId": central_id, "centralOrigin": url}
     return prepare(url, output, binding, auth=(url, token), expected_source=source,
                    expected_receipt=expected_receipt, probe=probe)
 

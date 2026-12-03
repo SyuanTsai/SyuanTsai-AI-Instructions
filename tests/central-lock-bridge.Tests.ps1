@@ -112,6 +112,24 @@ Describe 'Catalog v3 and Lock v4 bridge' {
         { Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw '*UTF-8*'
     }
 
+    # Scenario: The Catalog and Lock bind matching source URLs with normalized empty repository names.
+    # Purpose: Reject these URLs across the same entrypoints the Python bridge serves.
+    It 'UnitT45_rejects_sources_that_normalize_to_a_missing_repository' {
+        $catalog = Get-Content -Raw $script:catalog | ConvertFrom-Json
+        $sample = Get-Content -Raw $script:example
+        $original = $catalog.sources[0].repository
+        foreach ($name in @('.', '..', '.git')) {
+            $url = "https://github.com/example/$name/"
+            $catalog.sources[0].repository = $url
+            $raw = [Text.Encoding]::UTF8.GetBytes(($catalog | ConvertTo-Json -Depth 40))
+            $case = Write-BridgeCase ($sample.Replace($original, $url)) $raw
+            $manifest = $case.userManifest
+            { Test-SkillsCatalogLockDocument -LockPath $case.lockPath -CatalogPath $case.catalogPath } | Should -Throw '*owner/repository*'
+            { Test-SkillsCatalogContract -LockPath $case.lockPath -CatalogPath $case.catalogPath -ManifestPath $case.manifestPath -ConfigurationPath $case.configurationPath } | Should -Throw '*owner/repository*'
+            { Assert-UserSkillsManagedManifestBinding -Manifest $manifest -CatalogBytes ([IO.File]::ReadAllBytes($case.catalogPath)) -LockBytes ([IO.File]::ReadAllBytes($case.lockPath)) -ExpectedCatalogRepository $manifest.catalogRepository -ExpectedCatalogCommit $manifest.catalogCommit } | Should -Throw '*owner/repository*'
+        }
+    }
+
     # Scenario: A legacy writer is invoked against an existing v4 document.
     # Purpose: Preserve v4 rows until a protected scope-plan writer can rebuild them.
     It 'UnitT50_refuses_to_overwrite_a_v4_lock_using_the_legacy_generator' {

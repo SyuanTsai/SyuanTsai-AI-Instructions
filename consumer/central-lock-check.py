@@ -3,14 +3,13 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import platform
 import re
-import stat
 import subprocess
 import sys
 import tempfile
-from zipfile import BadZipFile, ZipFile
 
 
 INTERFACE = "consumer-central-lock-v1"
@@ -24,27 +23,72 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def extract_authority(archive, receipt, root):
-    if sha256(archive) != receipt["toolArchiveSha256"]:
+def local_git(root, *args, stdin=None):
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1")
+    return subprocess.run(
+        ["git", "-C", str(root), "-c", "protocol.allow=never", "-c", "core.hooksPath=.git/no-hooks",
+         "-c", "core.protectNTFS=true", "-c", "core.protectHFS=true", *args],
+        env=env, input=stdin, capture_output=True, check=True, timeout=180,
+    ).stdout
+
+
+def validate_paths(entries):
+    seen = {}
+    for entry in entries:
+        meta, name = entry.split(b"\t", 1)
+        mode = meta.split(b" ", 1)[0]
+        filename = name.decode("utf-8")
+        path = PurePosixPath(filename)
+        windows = PureWindowsPath(filename)
+        if (mode not in (b"100644", b"100755") or path.is_absolute() or windows.drive or "\\" in filename
+                or any(part in (".", "..") for part in filename.split("/"))
+                or any(part.rstrip(". ") != part or ":" in part or WINDOWS_DEVICE.fullmatch(part.split(".", 1)[0])
+                       for part in path.parts)):
+            raise ValueError("invalid selected worktree path")
+        for part in (path, *path.parents):
+            spelling = part.as_posix()
+            if seen.setdefault(spelling.casefold(), spelling) != spelling:
+                raise ValueError("case-fold collision in selected worktree paths")
+        yield name
+
+
+def materialize_authority(archive, receipt, root):
+    packed = archive.read_bytes()
+    if hashlib.sha256(packed).hexdigest() != receipt["toolArchiveSha256"]:
         raise ValueError("selected archive digest changed")
-    with ZipFile(archive) as package:
-        if package.comment != receipt["centralCommit"].encode("ascii"):
-            raise ValueError("selected archive commit changed")
-        if package.read("consumer/central-lock-check.py") != Path(__file__).read_bytes():
-            raise ValueError("selected entrypoint bytes changed")
-        seen = set()
-        for item in package.infolist():
-            path = PurePosixPath(item.filename)
-            windows = PureWindowsPath(item.filename)
-            key = path.as_posix().casefold()
-            if (path.is_absolute() or windows.drive or "\\" in item.filename
-                    or any(part in (".", "..") for part in path.parts)
-                    or any(part.rstrip(". ") != part or ":" in part or WINDOWS_DEVICE.fullmatch(part.split(".", 1)[0])
-                           for part in path.parts)
-                    or key in seen or stat.S_ISLNK(item.external_attr >> 16)):
-                raise ValueError("invalid selected archive path")
-            seen.add(key)
-        package.extractall(root)
+    selected = receipt["centralCommit"]
+    origin = receipt["centralOrigin"]
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+\.git", origin):
+        raise ValueError("invalid central origin")
+
+    root.mkdir()
+    local_git(root, "init", "--quiet", "--template=", "--object-format=sha1")
+    local_git(root, "config", "--local", "core.autocrlf", "false")
+    local_git(root, "config", "--local", "remote.origin.url", origin)
+    local_git(root, "index-pack", "--stdin", stdin=packed)
+    # The transfer contains one commit, so deliberately stop traversal at its parents.
+    (root / ".git/shallow").write_bytes(selected.encode("ascii") + b"\n")
+    local_git(root, "update-ref", "--no-deref", "HEAD", selected)
+    head = local_git(root, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+    tree = local_git(root, "rev-parse", "--verify", "HEAD^{tree}").decode("ascii").strip()
+    if head != selected or tree != receipt["toolTree"]:
+        raise ValueError("selected commit or tree changed")
+
+    # Keep the full index for Git identity checks and populate only the approved paths.
+    approved = local_git(root, "ls-tree", "-rz", selected, "--", *receipt["toolPaths"])
+    included = set(validate_paths(approved.split(b"\0")[:-1]))
+    local_git(root, "read-tree", selected)
+    all_paths = set(local_git(root, "ls-files", "-z").split(b"\0")[:-1])
+    excluded = all_paths - included
+    if excluded:
+        local_git(root, "update-index", "--skip-worktree", "-z", "--stdin",
+                  stdin=b"\0".join(sorted(excluded)) + b"\0")
+    local_git(root, "checkout-index", "-z", "--stdin", stdin=b"\0".join(sorted(included)) + b"\0")
+    if local_git(root, "status", "--porcelain=v1", "--untracked-files=all"):
+        raise ValueError("selected worktree differs from its commit")
+    if (root / "consumer/central-lock-check.py").read_bytes() != Path(__file__).read_bytes():
+        raise ValueError("selected entrypoint bytes changed")
 
 
 def execute(receipt_path, base, candidate, archive, work_parent):
@@ -63,7 +107,7 @@ def execute(receipt_path, base, candidate, archive, work_parent):
     with tempfile.TemporaryDirectory(prefix="selected-", dir=work_parent) as temporary:
         root = Path(temporary)
         authority = root / "authority"
-        extract_authority(archive, receipt, authority)
+        materialize_authority(archive, receipt, authority)
         command = [
             "pwsh", "-NoProfile", "-NonInteractive", "-File",
             str(authority / "scripts/consumer/Invoke-CentralLockCheck.ps1"),
@@ -80,7 +124,7 @@ def main():
     try:
         print(json.dumps(execute(*(Path(arg).resolve() for arg in sys.argv[1:]))))
         return 0
-    except (BadZipFile, KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         print(f"Selected authority rejected the attempt: {error}", file=sys.stderr)
         return 1
 
