@@ -19,18 +19,12 @@ jobs:
         include:
           - platform: windows
             os: windows-latest
-            asset: PowerShell-7.6.6-win-x64.zip
-            sha256: 02FE458BE20493FBDF43F61EA20610B811EE6C738AB1676C61B9CFCD1A33C860
             executable: pwsh.exe
           - platform: linux
             os: ubuntu-latest
-            asset: powershell-7.6.6-linux-x64.tar.gz
-            sha256: DDBC4A2D113BBD46D283CFEDCBCD117A70CAEFD7673F41F2B4E0000BADF103BC
             executable: pwsh
           - platform: macos
             os: macos-latest
-            asset: powershell-7.6.6-osx-arm64.tar.gz
-            sha256: 6DF833D094EBAC1C1A74340D7B3437F4AAF5E03CE640484A1C4359F3CE8B3DB1
             executable: pwsh
     steps:
       - name: Checkout
@@ -39,95 +33,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install verified latest stable PowerShell
-        id: install
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = '7.6.6'
-          $expectedSha256 = '${{ matrix.sha256 }}'
-          $archivePath = Join-Path $env:RUNNER_TEMP '${{ matrix.asset }}'
-          $installDirectory = Join-Path $env:RUNNER_TEMP 'pwsh-7.6.6'
-          $downloadUri = 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.6/${{ matrix.asset }}'
-          if ((Test-Path -LiteralPath $archivePath) -or (Test-Path -LiteralPath $installDirectory)) { throw 'PowerShell setup paths must be new within this job.' }
-          Invoke-WebRequest -Uri $downloadUri -OutFile $archivePath
-          $actualSha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToUpperInvariant()
-          if ($actualSha256 -cne $expectedSha256) { throw "PowerShell archive SHA256 mismatch: expected $expectedSha256, got $actualSha256." }
-          if ($IsWindows) {
-            Expand-Archive -LiteralPath $archivePath -DestinationPath $installDirectory
-          } else {
-            New-Item -ItemType Directory -Path $installDirectory | Out-Null
-            & tar -xzf $archivePath -C $installDirectory
-            if ($LASTEXITCODE -ne 0) { throw 'PowerShell archive extraction failed.' }
-            & chmod +x (Join-Path $installDirectory 'pwsh')
-            if ($LASTEXITCODE -ne 0) { throw 'Could not mark the portable PowerShell executable as executable.' }
-          }
-          $powerShellExe = Join-Path $installDirectory '${{ matrix.executable }}'
-          if (-not (Test-Path -LiteralPath $powerShellExe -PathType Leaf)) { throw 'Verified PowerShell archive did not contain the expected executable.' }
-          $archiveRuntimeVersion = (& $powerShellExe -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()')
-          if ($LASTEXITCODE -ne 0 -or ([string]$archiveRuntimeVersion).Trim() -cne $version) { throw "Verified archive launched unexpected PowerShell version '$archiveRuntimeVersion'." }
-          [IO.File]::AppendAllText($env:GITHUB_PATH, $installDirectory + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
-          $githubEnvironment = 'SYP_REQUIRED_PWSH_VERSION=' + $version + [Environment]::NewLine + 'SYP_REQUIRED_PWSH_SHA256=' + $expectedSha256 + [Environment]::NewLine
-          [IO.File]::AppendAllText($env:GITHUB_ENV, $githubEnvironment, [Text.UTF8Encoding]::new($false))
-          Write-Host "Downloaded PowerShell $version; archive SHA256: $actualSha256; portable path: $powerShellExe"
-
-      - name: Verify the selected PowerShell runtime
-        id: runtime
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $expectedExecutable = Join-Path $env:RUNNER_TEMP 'pwsh-7.6.6/${{ matrix.executable }}'
-          $selectedExecutable = (Get-Command pwsh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-          $processExecutable = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-          $homeExecutable = Join-Path $PSHOME '${{ matrix.executable }}'
-          if ($IsWindows) {
-            $expectedExecutable = [IO.Path]::GetFullPath($expectedExecutable)
-            $selectedExecutable = [IO.Path]::GetFullPath($selectedExecutable)
-            $processExecutable = [IO.Path]::GetFullPath($processExecutable)
-            $homeExecutable = [IO.Path]::GetFullPath($homeExecutable)
-            $comparison = [StringComparison]::OrdinalIgnoreCase
-          } else {
-            $resolvedPaths = @()
-            foreach ($path in @($expectedExecutable, $selectedExecutable, $processExecutable, $homeExecutable)) {
-              $resolved = (& realpath $path)
-              if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace([string]$resolved)) { throw "Could not resolve executable path '$path'." }
-              $resolvedPaths += ([string]$resolved).Trim()
-            }
-            $expectedExecutable, $selectedExecutable, $processExecutable, $homeExecutable = $resolvedPaths
-            $comparison = [StringComparison]::Ordinal
-          }
-          if (-not [string]::Equals($processExecutable, $expectedExecutable, $comparison) -or
-              -not [string]::Equals($homeExecutable, $expectedExecutable, $comparison)) {
-            throw "The actual GitHub step shell is not the verified portable PowerShell: process=$processExecutable PSHOME=$PSHOME"
-          }
-          if (-not [string]::Equals($selectedExecutable, $expectedExecutable, $comparison)) { throw "The job shell did not select the verified portable runtime: $selectedExecutable" }
-          if ($PSVersionTable.PSVersion.ToString() -cne $env:SYP_REQUIRED_PWSH_VERSION) { throw "Expected PowerShell $env:SYP_REQUIRED_PWSH_VERSION, running $($PSVersionTable.PSVersion)." }
-          if ($env:SYP_REQUIRED_PWSH_SHA256 -cne '${{ matrix.sha256 }}') { throw 'The verified PowerShell download hash binding changed.' }
-          $expectedArchitecture = if ('${{ matrix.platform }}' -ceq 'macos') { 'Arm64' } else { 'X64' }
-          $actualArchitecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-          if ($actualArchitecture -cne $expectedArchitecture) { throw "Expected OS architecture $expectedArchitecture, got $actualArchitecture." }
-          Write-Host "PowerShell runtime verified: $($PSVersionTable.PSVersion) at $selectedExecutable on $actualArchitecture"
-
-      - name: Ensure Pester 4.10.1
-        id: pester
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $pesterModules = @(Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -eq [version]'4.10.1' })
-          if ($pesterModules.Count -eq 0) {
-            Install-Module Pester -RequiredVersion 4.10.1 -Scope CurrentUser -Force -SkipPublisherCheck
-            $pesterModules = @(Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -eq [version]'4.10.1' })
-          }
-          if ($pesterModules.Count -ne 1) { throw "Expected exactly one Pester 4.10.1 module; found $($pesterModules.Count)." }
-          $manifestPath = Join-Path ([string]$pesterModules[0].ModuleBase) 'Pester.psd1'
-          $manifestItem = Get-Item -Force -LiteralPath $manifestPath
-          if ($manifestItem.PSIsContainer -or ($manifestItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Pester manifest must be a regular non-reparse file.' }
-          $manifest = Import-PowerShellDataFile -LiteralPath $manifestPath -ErrorAction Stop
-          if ([version]$manifest.ModuleVersion -ne [version]'4.10.1') { throw 'Installed Pester manifest is not version 4.10.1.' }
+      - name: Provision CI runner prerequisites
+        id: prerequisites
+        uses: ./.github/actions/runner-prerequisites
+        with:
+          tools: git,pester,python,test-host
 
       - name: Parse all PowerShell files
         id: parse
-        if: ${{ !cancelled() && steps.runtime.outcome == 'success' && steps.pester.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prerequisites.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -147,7 +61,7 @@ jobs:
 
       - name: Check whitespace for the manual run commit
         id: whitespace
-        if: ${{ !cancelled() && steps.runtime.outcome == 'success' && steps.pester.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prerequisites.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -158,7 +72,7 @@ jobs:
 
       - name: Run canonical Standard v1 authority gate
         id: authority
-        if: ${{ !cancelled() && steps.runtime.outcome == 'success' && steps.pester.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prerequisites.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -170,7 +84,7 @@ jobs:
 
       - name: Run the non-authority Pester suite once
         id: core
-        if: ${{ !cancelled() && steps.runtime.outcome == 'success' && steps.pester.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prerequisites.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -236,12 +150,12 @@ jobs:
 
       - name: Run isolated SYP-214 fixture evidence child
         id: syp214
-        if: ${{ !cancelled() && steps.runtime.outcome == 'success' && steps.pester.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prerequisites.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $pwshPath = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'pwsh-7.6.6/${{ matrix.executable }}'))
+          $pwshPath = [IO.Path]::GetFullPath((Join-Path $env:SYP_REQUIRED_PWSH_HOME '${{ matrix.executable }}'))
           if (-not (Test-Path -LiteralPath $pwshPath -PathType Leaf)) { throw 'Verified portable PowerShell is unavailable for the fixture child.' }
           $pwshVersion = (& $pwshPath -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()')
           if ($LASTEXITCODE -ne 0 -or ([string]$pwshVersion).Trim() -cne $env:SYP_REQUIRED_PWSH_VERSION) { throw 'Fixture child PowerShell identity does not match the verified runtime.' }
@@ -377,7 +291,7 @@ jobs:
 
       - name: Run offline routine semantic fixtures once
         id: offline
-        if: ${{ !cancelled() && steps.runtime.outcome == 'success' && steps.pester.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prerequisites.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -392,9 +306,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         env:
-          STEP_INSTALL: ${{ steps.install.outcome }}
-          STEP_RUNTIME: ${{ steps.runtime.outcome }}
-          STEP_PESTER: ${{ steps.pester.outcome }}
+          STEP_PREREQUISITES: ${{ steps.prerequisites.outcome }}
           STEP_PARSE: ${{ steps.parse.outcome }}
           STEP_WHITESPACE: ${{ steps.whitespace.outcome }}
           STEP_AUTHORITY: ${{ steps.authority.outcome }}
@@ -404,9 +316,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           $steps = [ordered]@{
-            install = [string]$env:STEP_INSTALL
-            runtime = [string]$env:STEP_RUNTIME
-            pester = [string]$env:STEP_PESTER
+            prerequisites = [string]$env:STEP_PREREQUISITES
             parse = [string]$env:STEP_PARSE
             whitespace = [string]$env:STEP_WHITESPACE
             authority = [string]$env:STEP_AUTHORITY
@@ -505,7 +415,7 @@ jobs:
           $diagnosticRoot = Join-Path $env:RUNNER_TEMP 'diagnostic'
           $platforms = @('windows', 'linux', 'macos')
           $requiredEvidence = @('authorityResult', 'pesterSummary')
-          $requiredSteps = @('install', 'runtime', 'pester', 'parse', 'whitespace', 'authority', 'core', 'syp214', 'offline')
+          $requiredSteps = @('prerequisites', 'parse', 'whitespace', 'authority', 'core', 'syp214', 'offline')
           $failures = New-Object 'System.Collections.Generic.List[string]'
           $summaryLines = New-Object 'System.Collections.Generic.List[string]'
           $summaryLines.Add('| Platform | Step | Outcome |')

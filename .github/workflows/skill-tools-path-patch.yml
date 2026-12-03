@@ -22,12 +22,13 @@ jobs:
           - { os: ubuntu-latest, platform: linux }
           - { os: macos-latest, platform: macos }
     runs-on: ${{ matrix.os }}
+    env:
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      GIT_CONFIG_KEY_1: core.eol
+      GIT_CONFIG_VALUE_1: lf
     steps:
-      - name: Configure Git checkout line endings
-        shell: pwsh
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.eol lf
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: authority-source
@@ -35,6 +36,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: '24.21.0' }
+      - name: Provision CI runner prerequisites
+        uses: ./authority-source/.github/actions/runner-prerequisites
+        with:
+          tools: git,node
+
       - name: Run path patch probe leg
         shell: pwsh
         env:
@@ -57,12 +63,13 @@ jobs:
     timeout-minutes: 10
     needs: leg
     runs-on: ubuntu-latest
+    env:
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      GIT_CONFIG_KEY_1: core.eol
+      GIT_CONFIG_VALUE_1: lf
     steps:
-      - name: Configure Git checkout line endings
-        shell: pwsh
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.eol lf
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: authority-source
@@ -73,6 +80,11 @@ jobs:
           pattern: skill-tools-path-patch-*
           path: ${{ runner.temp }}/skill-tools-path-patch-legs
           merge-multiple: true
+      - name: Provision CI runner prerequisites
+        uses: ./authority-source/.github/actions/runner-prerequisites
+        with:
+          tools: git
+
       - name: Aggregate path patch probe results
         shell: pwsh
         run: |

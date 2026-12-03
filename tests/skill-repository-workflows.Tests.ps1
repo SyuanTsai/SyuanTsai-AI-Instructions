@@ -583,12 +583,27 @@ jobs:
         $required = Get-Content -Raw -Encoding UTF8 -LiteralPath $requiredPath
         Assert-Equal ([regex]::Matches($required, 'Import-Module \$pester\.Path -Force')).Count 0 'Core must leave module execution inside the bounded child executor.'
         Assert-Equal ([regex]::Matches($required, '& ./scripts/Invoke-PesterShardProcess\.ps1 @executorArguments')).Count 1 'Core must run the retained Pester difference through the bounded executor once.'
-        $unixSetup = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot '.github/actions/setup-unix-core-pwsh/action.yml')
-        Assert-Equal ([regex]::Matches($unixSetup, 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\s+# v6\.1\.0')).Count 1 'Unix Core setup must use the reviewed cache action commit.'
-        Assert-Match $unixSetup 'Get-FileHash -LiteralPath \$archivePath -Algorithm SHA256' 'Unix Core setup must verify the downloaded archive before use.'
-        Assert-Match $unixSetup 'MainModule\.FileName' 'Unix Core setup must verify the actual step shell executable.'
-        Assert-Match $unixSetup 'chmod -- u\+x \$powerShellExe' 'Unix Core setup must use the GNU/BSD portable chmod option order.'
-        Assert-NotMatch $unixSetup 'continue-on-error|chmod u\+x --' 'Unix Core setup must not soften errors or use the BSD-incompatible chmod order.'
+        $setup = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot '.github/actions/runner-prerequisites/action.yml')
+        $unixSetup = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot 'scripts/ci/Install-PowerShell.sh')
+        $windowsSetup = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot 'scripts/ci/Install-PowerShell.ps1')
+        $verify = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot 'scripts/ci/Initialize-Runner.ps1')
+        Assert-Equal ([regex]::Matches($setup, 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\s+# v6\.1\.0')).Count 1 'Runner setup must use the reviewed cache action commit.'
+        $windowsBootstrap = @'
+    - name: Provision pinned PowerShell on Windows
+      if: runner.os == 'Windows'
+      shell: cmd
+      run: |
+        "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%GITHUB_ACTION_PATH%\..\..\..\scripts\ci\Install-PowerShell.ps1"
+        exit /b %ERRORLEVEL%
+'@
+        Assert-True (ConvertTo-WorkflowLf $setup).Contains((ConvertTo-WorkflowLf $windowsBootstrap)) 'Windows bootstrap must launch the inbox PowerShell by absolute path and propagate its exit status.'
+        Assert-Match $unixSetup 'verify "\$download"\s+mv -f "\$download" "\$archive"' 'Unix setup must verify downloaded bytes before cache publication.'
+        Assert-Match $unixSetup '!\s+verify "\$archive"' 'Unix setup must reverify restored bytes before use.'
+        Assert-Match $windowsSetup 'Get-FileHash -LiteralPath \$download -Algorithm SHA256' 'Windows setup must verify downloaded bytes before cache publication.'
+        Assert-Match $windowsSetup 'Get-FileHash -LiteralPath \$archive -Algorithm SHA256' 'Windows setup must reverify restored bytes before use.'
+        Assert-Match $verify 'MainModule\.FileName' 'Runner setup must verify the actual step shell executable.'
+        Assert-Match $unixSetup 'chmod u\+x "\$install/pwsh"' 'Unix setup must use a portable chmod invocation on the absolute runtime path.'
+        Assert-NotMatch $setup 'continue-on-error' 'Runner setup must fail the job when provisioning fails.'
     }
 
     # Scenario: A pull request contains only excluded edits, or one upstream result differs from that skip case.
@@ -639,8 +654,9 @@ jobs:
         Assert-Match $unix '(?m)^name: Unix Core \(non-required\)$' 'Unix Core must identify itself as non-required.'
         Assert-Match $unix '(?m)^    name: \$\{\{ matrix\.display \}\} Core shard \$\{\{ matrix\.shard \}\}$' 'Unix Core shard checks must preserve platform and shard names.'
         Assert-Equal ([regex]::Matches($unix, '(?m)^    name: \$\{\{ matrix\.display \}\} Core$')).Count 1 'Unix Core must define one platform aggregate job template.'
-        Assert-Match $unix 'DDBC4A2D113BBD46D283CFEDCBCD117A70CAEFD7673F41F2B4E0000BADF103BC' 'Unix Core must bind the reviewed Linux x64 PowerShell hash.'
-        Assert-Match $unix '6DF833D094EBAC1C1A74340D7B3437F4AAF5E03CE640484A1C4359F3CE8B3DB1' 'Unix Core must bind the reviewed macOS arm64 PowerShell hash.'
+        $unixSetup = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot 'scripts/ci/Install-PowerShell.sh')
+        Assert-Match $unixSetup 'DDBC4A2D113BBD46D283CFEDCBCD117A70CAEFD7673F41F2B4E0000BADF103BC' 'Unix Core must bind the reviewed Linux x64 PowerShell hash.'
+        Assert-Match $unixSetup '6DF833D094EBAC1C1A74340D7B3437F4AAF5E03CE640484A1C4359F3CE8B3DB1' 'Unix Core must bind the reviewed macOS arm64 PowerShell hash.'
         Assert-Match $unix '(?m)^permissions:\r?\n  contents: read$' 'Unix Core must retain read-only contents permission.'
         Assert-Match $unix 'fail-fast:\s*false' 'Unix Core must allow all platform/file jobs to report.'
         Assert-Match $unix 'timeout-minutes: 150' 'Unix Core shard execution must have a bounded timeout.'
@@ -705,7 +721,7 @@ jobs:
             'authority-bypass-step' { $tampered = $workflow.Replace("      - name: Run the Standard v1 authority gate", "      - name: Bypass`n        run: exit 0`n`n      - name: Run the Standard v1 authority gate") }
             'pester-appended-step' { $tampered = $workflow.Replace("`n`n  fixtures:", "`n`n      - name: Appended shard step`n        run: exit 0`n`n  fixtures:") }
             'fixtures-deleted-step' { $tampered = [regex]::Replace($workflow, '(?ms)^      - name: Run offline routine semantic fixtures once\n.*?(?=^      - name: Upload Windows Core fixture evidence)', '') }
-            'plan-swapped-steps' { $tampered = [regex]::new('(?ms)(^      - name: Checkout\n.*?)(^      - name: Restore verified PowerShell archive cache\n.*?)(?=^      - name: Install verified latest stable PowerShell)').Replace($workflow, '${2}${1}', 1) }
+            'plan-swapped-steps' { $tampered = [regex]::new('(?ms)(^      - name: Checkout\n.*?)(^      - name: Provision CI runner prerequisites\n.*?)(?=^      - name: Calculate the Windows Core plan)').Replace($workflow, '${2}${1}', 1) }
             'extra-job' { $tampered = $workflow.TrimEnd() + "`n`n  extra:`n    name: Extra`n    runs-on: windows-latest`n    steps:`n      - run: exit 0`n" }
             'permissions-write' { $tampered = $workflow.Replace("permissions:`n  contents: read", "permissions:`n  contents: write") }
             'pull-request-target' { $tampered = $workflow.Replace("  workflow_dispatch:", "  pull_request_target:`n  workflow_dispatch:") }
@@ -762,6 +778,16 @@ jobs:
             Where-Object { $_.Extension -in @('.yml', '.yaml') } |
             ForEach-Object { [IO.Path]::GetRelativePath($script:RepositoryRoot, $_.FullName).Replace('\', '/') }))
         Assert-OrdinaryWorkflowInventory -Paths $workflowPaths
+        $windowsSetup = Get-Content -Raw -Encoding UTF8 (Join-Path $script:RepositoryRoot 'scripts/ci/Install-PowerShell.ps1')
+        $runtimeCheck = Get-Content -Raw -Encoding UTF8 (Join-Path $script:RepositoryRoot 'scripts/ci/Initialize-Runner.ps1')
+        Assert-Match $windowsSetup "version = '7\.6\.6'" 'Windows preflight must pin the reviewed latest stable PowerShell release.'
+        Assert-Match $windowsSetup '02FE458BE20493FBDF43F61EA20610B811EE6C738AB1676C61B9CFCD1A33C860' 'Windows preflight must verify the reviewed PowerShell ZIP SHA256.'
+        Assert-Match $windowsSetup 'Get-FileHash -LiteralPath \$archive -Algorithm SHA256' 'Windows preflight must hash the restored archive before use.'
+        Assert-Match $windowsSetup 'Expand-Archive -LiteralPath \$archive' 'Windows preflight must expand the verified portable archive.'
+        Assert-Match $windowsSetup 'GITHUB_PATH' 'Windows preflight must put portable pwsh first for later steps.'
+        Assert-Match $runtimeCheck 'MainModule\.FileName' 'Preflight must verify the actual shell process executable.'
+        Assert-Match $runtimeCheck '\$PSHOME' 'Preflight must verify the active PowerShell home.'
+        Assert-Match $runtimeCheck '\$PSVersionTable\.PSVersion' 'Preflight must verify the active runtime version.'
         $pullRequestWorkflows = New-Object 'System.Collections.Generic.List[string]'
         $pullRequestJobNames = New-Object 'System.Collections.Generic.List[string]'
         foreach ($relativePath in $workflowPaths) {
@@ -785,6 +811,7 @@ jobs:
             Assert-NotMatch $workflow 'windows-powershell-51|PowerShell 5\.1|Pester 3\.4\.0|shell:\s*powershell|shell:\s*bash' "Workflow '$relativePath' must not retain a retired PowerShell 5.1 lane."
             Assert-NotMatch $workflow '(?ms)^\s*&\s+\./scripts/[^\r\n]+\.ps1[^\r\n]*\r?\n\s*if\s*\(\s*\$LASTEXITCODE' "Workflow '$relativePath' must use PowerShell success state or exceptions after PowerShell script calls, not a stale native exit code."
             Assert-NotMatch $workflow 'Get-Module Pester -ListAvailable -Name Pester' "Workflow '$relativePath' must not pass Pester both positionally and through -Name."
+            Assert-Match $workflow '(?m)^        uses: \./(?:authority-source/)?\.github/actions/runner-prerequisites\r?$' "Workflow '$relativePath' must provision the verified PowerShell runtime through the shared preflight."
             if($relativePath -in @('.github/workflows/skill-tools-path-patch.yml')){
                 Assert-Match $workflow '(?s)windows-latest.*ubuntu-latest.*macos-latest' "The three-platform probe '$relativePath' must retain all three platform rows."
                 $expectedDriver = 'tests/Invoke-SkillToolsPathPatchProbe\.ps1'
@@ -804,14 +831,6 @@ jobs:
             }
             Assert-NotMatch $workflow 'runs-on:\s*ubuntu-latest' "Ordinary workflow '$relativePath' must not add a Linux CI lane."
             Assert-Match $workflow 'runs-on:\s*windows-latest' "Workflow '$relativePath' must run on Windows."
-            Assert-Match $workflow "version = '7\.6\.6'" "Workflow '$relativePath' must pin the reviewed latest stable PowerShell release."
-            Assert-Match $workflow '02FE458BE20493FBDF43F61EA20610B811EE6C738AB1676C61B9CFCD1A33C860' "Workflow '$relativePath' must verify the reviewed PowerShell ZIP SHA256."
-            Assert-Match $workflow 'Get-FileHash -LiteralPath \$archivePath -Algorithm SHA256' "Workflow '$relativePath' must hash the archive before use."
-            Assert-Match $workflow 'Expand-Archive -LiteralPath \$archivePath' "Workflow '$relativePath' must use the verified portable archive."
-            Assert-Match $workflow 'GITHUB_PATH' "Workflow '$relativePath' must put portable pwsh first for later steps."
-            Assert-Match $workflow 'MainModule\.FileName' "Workflow '$relativePath' must verify the actual shell process executable."
-            Assert-Match $workflow '\$PSHOME' "Workflow '$relativePath' must verify the active PowerShell home."
-            Assert-Match $workflow '\$PSVersionTable\.PSVersion' "Workflow '$relativePath' must verify the active runtime version."
             if ($relativePath -cne '.github/workflows/standards-conformance.yml' -and $relativePath -cne '.github/workflows/pr8-powershell-validation.yml') {
                 Assert-NotMatch $workflow '(?m)^\s+matrix:\s*$' "Ordinary workflow '$relativePath' must not add a platform matrix during the P5.6 diagnostic phase."
                 Assert-NotMatch $workflow 'runs-on:\s*\$\{\{' "Ordinary workflow '$relativePath' must retain a fixed Windows runner during the P5.6 diagnostic phase."
@@ -866,10 +885,14 @@ jobs:
         Assert-Equal ([regex]::Matches($diagnostic, '(?m)^\s+matrix:\s*$')).Count 1 'Standards Conformance must define exactly one matrix.'
         Assert-Equal ([regex]::Matches($diagnostic, '(?m)^\s+- platform:\s*(windows|linux|macos)\s*$')).Count 3 'Standards Conformance must define exactly three reviewed platform rows.'
         foreach ($matrixRow in @(
-            "- platform: windows`n            os: windows-latest`n            asset: PowerShell-7.6.6-win-x64.zip`n            sha256: 02FE458BE20493FBDF43F61EA20610B811EE6C738AB1676C61B9CFCD1A33C860",
-            "- platform: linux`n            os: ubuntu-latest`n            asset: powershell-7.6.6-linux-x64.tar.gz`n            sha256: DDBC4A2D113BBD46D283CFEDCBCD117A70CAEFD7673F41F2B4E0000BADF103BC",
-            "- platform: macos`n            os: macos-latest`n            asset: powershell-7.6.6-osx-arm64.tar.gz`n            sha256: 6DF833D094EBAC1C1A74340D7B3437F4AAF5E03CE640484A1C4359F3CE8B3DB1"
+            "- platform: windows`n            os: windows-latest`n            executable: pwsh.exe",
+            "- platform: linux`n            os: ubuntu-latest`n            executable: pwsh",
+            "- platform: macos`n            os: macos-latest`n            executable: pwsh"
         )) { Assert-True $diagnostic.Replace("`r`n", "`n").Contains($matrixRow) "Standards Conformance is missing reviewed matrix row '$($matrixRow.Split("`n")[0])'." }
+        $unixSetup = Get-Content -Raw -Encoding UTF8 (Join-Path $script:RepositoryRoot 'scripts/ci/Install-PowerShell.sh')
+        Assert-Match $windowsSetup 'PowerShell-\$version-win-x64\.zip' 'Diagnostics must use the reviewed Windows x64 archive.'
+        Assert-Match $unixSetup '(?s)Linux:X64\).*?asset=powershell-7\.6\.6-linux-x64\.tar\.gz\s+hash=DDBC4A2D113BBD46D283CFEDCBCD117A70CAEFD7673F41F2B4E0000BADF103BC' 'Diagnostics must use the reviewed Linux x64 archive and hash.'
+        Assert-Match $unixSetup '(?s)macOS:ARM64\).*?asset=powershell-7\.6\.6-osx-arm64\.tar\.gz\s+hash=6DF833D094EBAC1C1A74340D7B3437F4AAF5E03CE640484A1C4359F3CE8B3DB1' 'Diagnostics must use the reviewed macOS arm64 archive and hash.'
     }
 
     # Scenario: A temporary probe workflow is present on a probe branch, a pull request, or another ref.
@@ -908,15 +931,18 @@ jobs:
         foreach ($summaryToken in @('windows', 'linux', 'macos', 'GITHUB_RUN_ATTEMPT', 'needs.diagnostic.result', 'legStatus')) {
             Assert-Match $diagnostic ([regex]::Escape($summaryToken)) "The diagnostic summary must inspect '$summaryToken'."
         }
-        foreach ($stepId in @('install', 'runtime', 'pester', 'parse', 'whitespace', 'authority', 'core', 'syp214', 'offline')) {
+        foreach ($stepId in @('prerequisites', 'parse', 'whitespace', 'authority', 'core', 'syp214', 'offline')) {
             Assert-Match $diagnostic ([regex]::Escape("steps.$stepId.outcome")) "The receipt must capture the '$stepId' outcome."
         }
+        Assert-Match $diagnostic '(?m)^      - name: Provision CI runner prerequisites?
+        id: prerequisites?$' 'The combined prerequisite outcome must come from the provisioning step.'
+        Assert-Equal ([regex]::Matches($diagnostic, "steps\.prerequisites\.outcome == 'success'")).Count 6 'Each diagnostic test step must require successful preflight.'
         Assert-True $diagnostic.Contains("@('authorityResult', 'pesterSummary')") 'The diagnostic summary must require both evidence records.'
         Assert-True $diagnostic.Contains('is missing.') 'The diagnostic summary must report missing required evidence.'
         Assert-True $diagnostic.Contains('Write-Host "::error::$_"') 'The diagnostic summary must emit every failure as a GitHub annotation.'
         Assert-True (-not $diagnostic.Contains('ForEach-Object { Write-Error $_ }')) 'The diagnostic summary must not stop after the first Write-Error.'
         Assert-False $diagnostic.Contains('IsNullOrWhiteSpace([string]$evidenceProperty.Value.sha256)) { continue }') 'The diagnostic summary must not skip evidence records with missing SHA256 values.'
-        Assert-True $diagnostic.Contains("@('install', 'runtime', 'pester', 'parse', 'whitespace', 'authority', 'core', 'syp214', 'offline')") 'The diagnostic summary must require every diagnostic step outcome.'
+        Assert-True $diagnostic.Contains("@('prerequisites', 'parse', 'whitespace', 'authority', 'core', 'syp214', 'offline')") 'The diagnostic summary must require every diagnostic step outcome.'
         Assert-True $diagnostic.Contains('outcome is') 'The diagnostic summary must report unsuccessful or missing required step outcomes.'
         Assert-Match $diagnostic 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333\s+# v8\.0\.2' 'The diagnostic summary must use the reviewed immutable download-artifact action.'
     }
@@ -2359,5 +2385,174 @@ Describe 'SYP536 Unicode check required-context guard' -Tag 'SYP536' {
         $interface=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'consumer/consumer-gate-interface.json')|ConvertFrom-Json
 
         (@($interface.requiredContexts)-join '|')|Should -BeExactly 'repository-contract|skill-validator|skill-tools'
+    }
+}
+
+Describe 'CI runner prerequisite provisioning' {
+    BeforeAll {
+        Import-Module (Join-Path $PSScriptRoot '../scripts/ci/RunnerPrerequisites.psm1') -Force
+    }
+
+    # Scenario: jq reports the pinned version but returns it again when given JSON.
+    # Purpose: Prevent a version-only wrapper from satisfying report job preflight.
+    It 'UnitT01_rejects a jq wrapper that cannot evaluate JSON' {
+        $wrapper = Join-Path $TestDrive 'jq-version-only.ps1'
+        Set-Content -LiteralPath $wrapper -Value "'jq-1.7.1'; exit 0"
+        Get-RunnerNativeToolVersion jq $wrapper | Should -BeNullOrEmpty
+    }
+
+    # Scenario: The selected jq processes the JSON but exits unsuccessfully.
+    # Purpose: Require both the expected result and a successful process exit.
+    It 'UnitT02_rejects a jq probe with a nonzero exit status' {
+        $wrapper = Join-Path $TestDrive 'jq-nonzero.ps1'
+        Set-Content -LiteralPath $wrapper -Value @'
+if ($args[0] -ceq '--version') { 'jq-1.7.1'; exit 0 }
+42
+exit 2
+'@
+        Get-RunnerNativeToolVersion jq $wrapper | Should -BeNullOrEmpty
+    }
+
+    # Scenario: The same selected executable reports a version and processes the known probe.
+    # Purpose: Verify the complete jq probe succeeds with valid output.
+    It 'UnitT03_accepts a jq probe only when the known input yields the expected result' {
+        $wrapper = Join-Path $TestDrive 'jq-functional.ps1'
+        Set-Content -LiteralPath $wrapper -Value @'
+if ($args[0] -ceq '--version') { 'jq-1.7.1'; exit 0 }
+if ($args[0] -cne '-er' -or $args[1] -cne '.counts | add') { exit 2 }
+$payload = @($input)[0] | ConvertFrom-Json
+($payload.counts | Measure-Object -Sum).Sum.ToString()
+exit 0
+'@
+        (Get-RunnerNativeToolVersion jq $wrapper).ToString() | Should -BeExactly '1.7.1'
+    }
+
+    # Scenario: Git can report its version, but its execution path has no HTTPS helper.
+    # Purpose: Require the selected Git to start the helper and complete its offline capability handshake.
+    It 'UnitT04_rejects Git without its HTTPS transport helper' {
+        $git = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        $previousExecPath = $env:GIT_EXEC_PATH
+        $previousPath = $env:PATH
+        (Get-RunnerNativeToolVersion git $git) | Should -Not -BeNullOrEmpty
+        try {
+            $env:GIT_EXEC_PATH = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'empty-git-exec-path')).FullName
+            $env:PATH = $env:GIT_EXEC_PATH
+            (& $git --version) | Should -Match '^git version '
+            Get-RunnerNativeToolVersion git $git | Should -BeNullOrEmpty
+        } finally {
+            $env:GIT_EXEC_PATH = $previousExecPath
+            $env:PATH = $previousPath
+        }
+    }
+
+    # Scenario: Git reports its version and transport capabilities but cannot initialize a repository.
+    # Purpose: Require the selected executable to perform a local Git operation.
+    It 'UnitT07_rejects Git that cannot initialize a repository' {
+        Mock Test-RunnerGitHttps { $true } -ModuleName RunnerPrerequisites
+        $wrapper = Join-Path $TestDrive 'git-no-init.ps1'
+        Set-Content -LiteralPath $wrapper -Value @'
+if ($args[0] -ceq '--version') { 'git version 2.51.2'; exit 0 }
+exit 1
+'@
+        Get-RunnerNativeToolVersion git $wrapper | Should -BeNullOrEmpty
+    }
+
+    # Scenario: A Python wrapper reports a version but cannot run isolated Python code.
+    # Purpose: Require an interpreter that can execute the offline semantic suite's startup mode.
+    It 'UnitT05_rejects a Python wrapper that only reports its version' {
+        $wrapper = Join-Path $TestDrive 'python-version-only.ps1'
+        Set-Content -LiteralPath $wrapper -Value @'
+if ($args[0] -ceq '--version') { 'Python 3.12.10'; exit 0 }
+exit 1
+'@
+        Get-RunnerNativeToolVersion python $wrapper | Should -BeNullOrEmpty
+    }
+
+    if (-not $IsWindows) {
+        # Scenario: The Unix job PATH has a working python3 and no python or package manager.
+        # Purpose: Verify that preflight publishes and revalidates a python link to that interpreter offline.
+        It 'InterT06_provisions the missing Unix python name from python3' {
+            $initializer = Join-Path $PSScriptRoot '../scripts/ci/Initialize-Runner.ps1'
+            $python3 = (Get-Command python3 -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $expectedVersion = Get-RunnerNativeToolVersion python3 $python3
+            $root = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'python-alias')).FullName
+            $bin = (New-Item -ItemType Directory -Path (Join-Path $root 'bin')).FullName
+            $python3Link = (New-Item -ItemType SymbolicLink -Path (Join-Path $bin 'python3') -Target $python3).FullName
+            $previousPath = $env:PATH
+            $previousRunnerTemp = $env:RUNNER_TEMP
+            $previousGitHubPath = $env:GITHUB_PATH
+            try {
+                $env:PATH = $bin
+                $env:RUNNER_TEMP = $root
+                $env:GITHUB_PATH = Join-Path $root 'github-path'
+                & $initializer -Tools python
+                $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+                (Get-Item -LiteralPath $python).LinkTarget | Should -BeExactly $python3Link
+                (Get-RunnerNativeToolVersion python $python) | Should -Be $expectedVersion
+                (Get-Content -LiteralPath $env:GITHUB_PATH) | Should -BeExactly (Split-Path -Parent $python)
+            } finally {
+                $env:PATH = $previousPath
+                $env:RUNNER_TEMP = $previousRunnerTemp
+                $env:GITHUB_PATH = $previousGitHubPath
+            }
+        }
+    }
+
+    It 'uses a working tool without attempting installation' {
+        $state = @{ Repairs = 0 }
+        Invoke-RunnerPrerequisite 'fake tool' { '1.0' } { $state.Repairs++ } 'Install fake-package.'
+        $state.Repairs | Should -Be 0
+    }
+
+    It 'installs an absent tool and probes again before reporting success' {
+        $state = @{ Probes = 0; Repairs = 0 }
+        Invoke-RunnerPrerequisite 'fake tool' {
+            $state.Probes++
+            if ($state.Repairs -eq 1) { '1.0' }
+        } { $state.Repairs++ } 'Install fake-package.'
+        $state.Probes | Should -Be 2
+        $state.Repairs | Should -Be 1
+    }
+
+    It 'rejects a package install that leaves the tool unusable' {
+        $state = @{ Repairs = 0 }
+        $failure = try {
+            Invoke-RunnerPrerequisite 'fake tool' { $null } { $state.Repairs++ } 'Install fake-package.'
+        } catch { $_.Exception.Message }
+        $state.Repairs | Should -Be 1
+        $failure | Should -Match 'fake tool is missing or unusable'
+        $failure | Should -Match 'Install fake-package'
+    }
+
+    It 'includes the prerequisite and remediation when provisioning itself fails' {
+        $failure = try {
+            Invoke-RunnerPrerequisite 'fake tool' { $null } { throw 'package service unavailable' } 'Install fake-package.'
+        } catch { $_.Exception.Message }
+        $failure | Should -Match 'fake tool provisioning failed'
+        $failure | Should -Match 'Install fake-package'
+        $failure | Should -Match 'package service unavailable'
+    }
+
+    It 'recovers from transient installation failures with exponential backoff' {
+        $state = @{ Attempts = 0; Delays = [Collections.Generic.List[int]]::new() }
+        Invoke-RunnerInstallRetry 'Pester 4.10.1' {
+            $state.Attempts++
+            if ($state.Attempts -lt 3) { throw 'Package unavailable' }
+        } { param($Seconds) $state.Delays.Add($Seconds) }
+        $state.Attempts | Should -Be 3
+        ($state.Delays -join ',') | Should -Be '2,4'
+    }
+
+    It 'stops after four failed attempts and preserves the final failure' {
+        $state = @{ Attempts = 0; Delays = [Collections.Generic.List[int]]::new() }
+        $failure = try {
+            Invoke-RunnerInstallRetry 'Pester 4.10.1' {
+                $state.Attempts++
+                throw 'Package unavailable'
+            } { param($Seconds) $state.Delays.Add($Seconds) }
+        } catch { $_.Exception.Message }
+        $failure | Should -Be 'Package unavailable'
+        $state.Attempts | Should -Be 4
+        ($state.Delays -join ',') | Should -Be '2,4,8'
     }
 }

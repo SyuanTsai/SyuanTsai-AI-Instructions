@@ -32,11 +32,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup verified PowerShell
-        uses: ./.github/actions/setup-unix-core-pwsh
+      - name: Provision CI runner prerequisites
+        uses: ./.github/actions/runner-prerequisites
         with:
-          asset: powershell-7.6.6-linux-x64.tar.gz
-          sha256: DDBC4A2D113BBD46D283CFEDCBCD117A70CAEFD7673F41F2B4E0000BADF103BC
+          tools: git
 
       - name: Determine the Unix Core change scope
         id: scope
@@ -67,11 +66,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup verified PowerShell
-        uses: ./.github/actions/setup-unix-core-pwsh
+      - name: Provision CI runner prerequisites
+        uses: ./.github/actions/runner-prerequisites
         with:
-          asset: powershell-7.6.6-linux-x64.tar.gz
-          sha256: DDBC4A2D113BBD46D283CFEDCBCD117A70CAEFD7673F41F2B4E0000BADF103BC
+          tools: git
 
       - name: Calculate the Unix Core plan
         id: plan
@@ -106,13 +104,9 @@ jobs:
           - platform: linux
             display: Linux
             runner: ubuntu-latest
-            asset: powershell-7.6.6-linux-x64.tar.gz
-            sha256: DDBC4A2D113BBD46D283CFEDCBCD117A70CAEFD7673F41F2B4E0000BADF103BC
           - platform: macos
             display: macOS
             runner: macos-latest
-            asset: powershell-7.6.6-osx-arm64.tar.gz
-            sha256: 6DF833D094EBAC1C1A74340D7B3437F4AAF5E03CE640484A1C4359F3CE8B3DB1
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -120,27 +114,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup verified PowerShell
-        uses: ./.github/actions/setup-unix-core-pwsh
+      - name: Provision CI runner prerequisites
+        uses: ./.github/actions/runner-prerequisites
         with:
-          asset: ${{ matrix.asset }}
-          sha256: ${{ matrix.sha256 }}
-
-      - name: Ensure Pester 4.10.1
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $pesterModules = @(Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -eq [version]'4.10.1' })
-          if ($pesterModules.Count -eq 0) {
-            Install-Module Pester -RequiredVersion 4.10.1 -Scope CurrentUser -Force -SkipPublisherCheck
-            $pesterModules = @(Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -eq [version]'4.10.1' })
-          }
-          if ($pesterModules.Count -ne 1) { throw "Expected exactly one Pester 4.10.1 module; found $($pesterModules.Count)." }
-          $manifestPath = Join-Path ([string]$pesterModules[0].ModuleBase) 'Pester.psd1'
-          $manifestItem = Get-Item -Force -LiteralPath $manifestPath
-          if ($manifestItem.PSIsContainer -or ($manifestItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Pester manifest must be a regular non-reparse file.' }
-          $manifest = Import-PowerShellDataFile -LiteralPath $manifestPath -ErrorAction Stop
-          if ([version]$manifest.ModuleVersion -ne [version]'4.10.1') { throw 'Installed Pester manifest is not version 4.10.1.' }
+          tools: git,pester,python
 
       - name: Run the Standard v1 authority gate
         shell: pwsh
@@ -195,26 +172,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup verified PowerShell
-        uses: ./.github/actions/setup-unix-core-pwsh
+      - name: Provision CI runner prerequisites
+        uses: ./.github/actions/runner-prerequisites
         with:
-          asset: ${{ matrix.asset }}
-          sha256: ${{ matrix.sha256 }}
-
-      - name: Ensure Pester 4.10.1
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $pesterModules = @(Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -eq [version]'4.10.1' })
-          if ($pesterModules.Count -eq 0) {
-            Install-Module Pester -RequiredVersion 4.10.1 -Scope CurrentUser -Force -SkipPublisherCheck
-            $pesterModules = @(Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -eq [version]'4.10.1' })
-          }
-          if ($pesterModules.Count -ne 1) { throw "Expected exactly one Pester 4.10.1 module; found $($pesterModules.Count)." }
-          $manifestPath = Join-Path ([string]$pesterModules[0].ModuleBase) 'Pester.psd1'
-          $manifest = Import-PowerShellDataFile -LiteralPath $manifestPath -ErrorAction Stop
-          if ([version]$manifest.ModuleVersion -ne [version]'4.10.1') { throw 'Installed Pester manifest is not version 4.10.1.' }
-          [IO.File]::AppendAllText($env:GITHUB_ENV, 'SYP_PESTER_MODULE_PATH=' + $manifestPath + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+          tools: git,pester,python,test-host
 
       - name: Run the Unix Core shard
         id: shard
@@ -293,12 +254,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup verified PowerShell
+      - name: Provision CI runner prerequisites
         if: steps.scope.outputs.skip != 'true'
-        uses: ./.github/actions/setup-unix-core-pwsh
+        uses: ./.github/actions/runner-prerequisites
         with:
-          asset: powershell-7.6.6-linux-x64.tar.gz
-          sha256: DDBC4A2D113BBD46D283CFEDCBCD117A70CAEFD7673F41F2B4E0000BADF103BC
+          tools: git
 
       - name: Download Unix Core plan
         if: steps.scope.outputs.skip != 'true' && needs.plan.result == 'success'
