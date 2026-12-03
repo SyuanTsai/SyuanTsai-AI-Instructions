@@ -327,6 +327,64 @@ foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
         self.assertEqual(json.loads((bundle / "prepare.json").read_bytes())["activationEpoch"], "1")
 
 
+    # Scenario: C05 proof lands one commit before its matching Lock on central main.
+    # Purpose: Admit the repaired snapshot and descendants while recording the effective epoch.
+    def test_InterT37_admits_activation_when_lock_follows_proof(self):
+        self.publish_fixture("pre-activation")
+        inactive = deepcopy(self.state["activation"])
+        self.document["consumerCi"]["activationEpoch"] = "1"
+        self.state["activation"] = {"state": "active", "epoch": "1",
+                                    "lockRevision": reader.digest(raw(self.document)),
+                                    "mandatoryRepositories": ["1"]}
+        controls = "consumer/central-lock-admission.json"
+        write(self.central, controls, raw(self.state))
+        pending = commit(self.central)
+        with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
+            reader.prepare(self.central, self.root / "proof-only", self.binding, expected_source=pending)
+
+        repaired, _ = self.publish_fixture("matching-lock")
+        self.assertEqual(json.loads((repaired / "prepare.json").read_bytes())["activationEpoch"], "1")
+        write(self.central, "unrelated.txt", b"After activation")
+        descendant, _ = self.publish_fixture("after-matching-lock")
+        self.assertEqual(json.loads((descendant / "prepare.json").read_bytes())["activationEpoch"], "1")
+
+        self.document["consumerCi"]["activationEpoch"] = None
+        self.state["activation"] = inactive
+        with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
+            self.publish_fixture("rollback-after-matching-lock")
+
+
+    # Scenario: Higher epoch proof revisions disagree with the Lock or its mandatory rows.
+    # Purpose: Reject each mismatched candidate without raising the effective epoch.
+    def test_InterT38_ignores_unmatched_higher_epochs_in_history(self):
+        self.document["consumerCi"]["activationEpoch"] = "1"
+        self.state["activation"] = {"state": "active", "epoch": "1",
+                                    "lockRevision": reader.digest(raw(self.document)),
+                                    "mandatoryRepositories": ["1"]}
+        self.publish_fixture("active-1")
+        effective_lock = deepcopy(self.document)
+        effective_proof = self.state["activation"]
+
+        for name in ("epoch", "digest", "mandatory"):
+            with self.subTest(mismatch=name):
+                self.document = deepcopy(effective_lock)
+                if name != "epoch":
+                    self.document["consumerCi"]["activationEpoch"] = "2"
+                self.state["activation"] = {
+                    "state": "active", "epoch": "2",
+                    "lockRevision": (effective_proof["lockRevision"] if name == "digest"
+                                     else reader.digest(raw(self.document))),
+                    "mandatoryRepositories": ["1", "2"] if name == "mandatory" else ["1"],
+                }
+                with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
+                    self.publish_fixture(f"mismatched-{name}")
+
+        self.document = effective_lock
+        self.state["activation"] = effective_proof
+        bundle, _ = self.publish_fixture("still-active-1")
+        self.assertEqual(json.loads((bundle / "prepare.json").read_bytes())["activationEpoch"], "1")
+
+
     # Scenario: Both the Lock and its matching proof are reverted on central main.
     # Purpose: Reject a coherent rollback even after a subsequent unrelated commit.
     def test_InterT40_rejects_rollback_of_lock_and_activation_proof(self):

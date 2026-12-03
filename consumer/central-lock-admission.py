@@ -71,7 +71,7 @@ def verify_active_lock(activation, ci, lock_revision):
                     for key in activation["mandatoryRepositories"]), "activation-proof-mismatch")
 
 
-def historical_proofs(repo, source):
+def historical_snapshots(repo, source):
     # Reconstruct the three tree entries from their first-parent changes. Raw
     # diffs include the file mode, which cat-file alone cannot check.
     reason = "activation-history-unavailable"
@@ -86,14 +86,12 @@ def historical_proofs(repo, source):
             continue
         commit, *changes = record.split(b"\0")
         require(matches(SHA, commit.decode("ascii")) and len(changes) % 2 == 0, reason)
-        proof_changed = False
         for header, path in zip(changes[::2], changes[1::2]):
             _, mode, _, object_id, _ = header.split()
             require(path in entries, reason)
             entries[path] = mode, object_id
-            proof_changed |= path == control
-        if proof_changed and commit != source.encode("ascii") and entries[control][0] != b"000000":
-            require(entries[control][0] == b"100644", "admission-state-missing")
+        # Any of the three files can complete a previously unmatched snapshot.
+        if changes and commit != source.encode("ascii") and entries[control][0] == b"100644":
             yield entries[control][1], entries[lock], entries[catalog]
 
 
@@ -117,29 +115,43 @@ def read_history_blobs(repo, object_ids):
 
 
 def verify_epoch_history(repo, source, central, epoch):
-    # Check prior proof revisions so an unrelated commit cannot make an
-    # already-reverted snapshot admissible.
-    history = list(historical_proofs(repo, source))
+    # Only matching historical snapshots can establish an effective epoch.
+    history = list(historical_snapshots(repo, source))
     controls = read_history_blobs(repo, dict.fromkeys(proof for proof, _, _ in history))
-    active = {}
-    for proof_id, (lock_mode, lock_id), (catalog_mode, catalog_id) in history:
-        proof = read_state(controls[proof_id], central)["activation"]
-        base_epoch = activation_epoch(proof)
-        if base_epoch is None:
+    proofs = {}
+    for proof_id, raw in controls.items():
+        try:
+            proof = read_state(raw, central)["activation"]
+            if activation_epoch(proof) is not None:
+                proofs[proof_id] = proof
+        except Rejected:
             continue
-        require(lock_mode == b"100644", "lock-unavailable")
-        require(catalog_mode == b"100644", "invalid-catalog")
-        active[proof_id, lock_id, catalog_id] = proof
 
+    active = {(proof_id, lock_id, catalog_id)
+              for proof_id, (lock_mode, lock_id), (catalog_mode, catalog_id) in history
+              if proof_id in proofs and lock_mode == catalog_mode == b"100644"}
     blobs = read_history_blobs(repo, dict.fromkeys(oid for _, lock, catalog in active
                                                   for oid in (lock, catalog)))
-    for (_, lock_id, catalog_id), proof in active.items():
-        raw = blobs[lock_id]
-        verify_active_lock(proof, read_bridge(raw, blobs[catalog_id])["consumerCi"], digest(raw))
+    # Canonical decimal strings compare numerically by length and then by digit.
+    highest = (0, "")
+    for proof_id, lock_id, catalog_id in active:
+        proof = proofs[proof_id]
         base_epoch = proof["epoch"]
-        # Canonical decimal strings compare numerically by length and then by digit.
-        require(epoch is not None and (len(epoch), epoch) >= (len(base_epoch), base_epoch),
-                "activation-epoch-rollback")
+        rank = (len(base_epoch), base_epoch)
+        if rank <= highest:
+            continue
+        raw = blobs[lock_id]
+        revision = digest(raw)
+        if revision != proof["lockRevision"]:
+            continue
+        try:
+            verify_active_lock(proof, read_bridge(raw, blobs[catalog_id])["consumerCi"], revision)
+        except Rejected:
+            continue
+        highest = rank
+
+    candidate = epoch or ""
+    require((len(candidate), candidate) >= highest, "activation-epoch-rollback")
 
 
 def admission(repo, attempt):
