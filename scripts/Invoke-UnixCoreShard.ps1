@@ -95,7 +95,11 @@ try {
     $exitCode = 0
 }
 catch {
-    $outcome = [pscustomobject]@{ outcome = 'failure'; error = [string]$_.Exception.Message }
+    $outcome = [pscustomobject]@{
+        outcome = 'failure'; error = [string]$_.Exception.Message
+        failurePhase = [string]$_.Exception.Data['PesterShardFailurePhase']
+        failureMessage = [string]$_.Exception.Data['PesterShardFailureMessage']
+    }
     $exitCode = 1
 }
 [IO.File]::WriteAllText($OutcomePath, ($outcome | ConvertTo-Json -Compress) + "`n", [Text.UTF8Encoding]::new($false))
@@ -144,6 +148,8 @@ for ($fileIndex = 0; $fileIndex -lt $fileCount; $fileIndex++) {
 
     $executorOutcome = 'failure'
     $executorError = $null
+    $hostFailurePhase = 'executor-host'
+    $hostFailureMessage = 'The executor host failed. See executor-outcome.json for details, when available.'
     $process = $null
     Write-Host "::group::$PlatformId shard $ShardId [$position/$fileCount] $fileName"
     try {
@@ -157,19 +163,27 @@ for ($fileIndex = 0; $fileIndex -lt $fileCount; $fileIndex++) {
         $process = [Diagnostics.Process]::Start($startInfo)
         $process.WaitForExit()
         if (Test-Path -LiteralPath $outcomePath -PathType Leaf) {
-            $executorResult = Get-Content -Raw -Encoding UTF8 -LiteralPath $outcomePath | ConvertFrom-Json
+            $executorResult = Get-Content -Raw -Encoding UTF8 -LiteralPath $outcomePath | ConvertFrom-Json -AsHashtable
             $executorOutcome = [string]$executorResult.outcome
             $executorError = if ($null -eq $executorResult.error) { $null } else { [string]$executorResult.error }
+            if ($executorResult['failurePhase'] -and $executorResult['failureMessage']) {
+                $hostFailurePhase = [string]$executorResult['failurePhase']
+                $hostFailureMessage = [string]$executorResult['failureMessage']
+            }
         }
         elseif ($process.ExitCode -ne 0) {
             $executorError = "The executor host exited with code $($process.ExitCode) without an outcome."
+            $hostFailureMessage = $executorError
         }
         else {
             $executorError = 'The executor host did not write an outcome.'
+            $hostFailureMessage = $executorError
         }
         if ($process.ExitCode -ne 0 -and $executorOutcome -ceq 'success') {
             $executorOutcome = 'failure'
             $executorError = "The executor host exited with code $($process.ExitCode)."
+            $hostFailurePhase = 'executor-host'
+            $hostFailureMessage = $executorError
         }
     }
     catch {
@@ -184,40 +198,106 @@ for ($fileIndex = 0; $fileIndex -lt $fileCount; $fileIndex++) {
     $counts = [ordered]@{ total=0; passed=0; failed=0; skipped=0; pending=0; inconclusive=0 }
     $skippedTests = [string[]]@()
     $failedTests = [string[]]@()
-    $resultFiles = @(Get-ChildItem -LiteralPath $evidenceRoot -Filter 'pester-shard-*.json' -File -ErrorAction SilentlyContinue |
+    $failurePhase = $null
+    $failureMessage = $null
+    $result = $null
+    $passed = $false
+    $evidenceFiles = @(Get-ChildItem -LiteralPath $evidenceRoot -Filter 'pester-shard-*.json' -File -ErrorAction SilentlyContinue)
+    $resultFiles = @($evidenceFiles |
         Where-Object { $_.Name -notlike '*.process.json' -and $_.Name -notlike '*.cases.json' })
     if ($resultFiles.Count -ne 1) {
-        $failedTests = [string[]]@("[runner failure] expected exactly one Pester child result; found $($resultFiles.Count)")
-        $passed = $false
+        $failurePhase = 'read-pester-result'
+        $failureMessage = "expected exactly one Pester child result; found $($resultFiles.Count)"
+        $failedTests = [string[]]@("[runner failure] $failureMessage")
     }
     else {
+        $readPhase = 'read-pester-result'
         try {
-            $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $resultFiles[0].FullName | ConvertFrom-Json
-            $casePath = $resultFiles[0].FullName + '.cases.json'
-            $cases = if (Test-Path -LiteralPath $casePath -PathType Leaf) {
-                @((Get-Content -Raw -Encoding UTF8 -LiteralPath $casePath | ConvertFrom-Json).cases)
-            } else { @() }
-            $skippedTests = [string[]]@($cases | Where-Object result -ceq 'Skipped' |
-                ForEach-Object { "${fileName}::$($_.name)" } | Sort-Object -CaseSensitive)
-            $failedTests = [string[]]@($cases | Where-Object { $_.result -notin @('Passed','Skipped') } |
-                ForEach-Object { [string]$_.name } | Sort-Object -CaseSensitive)
-            if ($failedTests.Count -eq 0 -and [int]$result.FailedCount -gt 0) {
-                $failedTests = [string[]]@($(if ([string]::IsNullOrWhiteSpace([string]$result.failurePhase)) {
-                    '[runner failure]'
-                } else { '[runner failure] ' + [string]$result.failurePhase }))
-            }
+            $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $resultFiles[0].FullName | ConvertFrom-Json -AsHashtable
+            if ($result -isnot [Collections.IDictionary]) { throw 'Pester child result must be a JSON object.' }
             $counts = [ordered]@{
                 total=[int]$result.TotalCount; passed=[int]$result.PassedCount; failed=[int]$result.FailedCount
                 skipped=[int]$result.SkippedCount; pending=[int]$result.PendingCount; inconclusive=[int]$result.InconclusiveCount
             }
+            $readPhase = 'read-pester-cases'
+            $casePath = $resultFiles[0].FullName + '.cases.json'
+            $cases = @()
+            if (Test-Path -LiteralPath $casePath -PathType Leaf) {
+                $caseDocument = Get-Content -Raw -Encoding UTF8 -LiteralPath $casePath | ConvertFrom-Json -AsHashtable
+                if ($caseDocument -isnot [Collections.IDictionary] -or $caseDocument.cases -isnot [array]) {
+                    throw 'Pester case evidence must contain a cases array.'
+                }
+                $cases = $caseDocument.cases
+            }
+            $skippedTests = [string[]]@($cases | Where-Object result -ceq 'Skipped' |
+                ForEach-Object { "${fileName}::$($_.name)" } | Sort-Object -CaseSensitive)
+            $failedTests = [string[]]@($cases | Where-Object { $_.result -notin @('Passed','Skipped') } |
+                ForEach-Object { [string]$_.name } | Sort-Object -CaseSensitive)
             $skipInventoryMatches = (($fileExpectedSkips -join "`n") -ceq ($skippedTests -join "`n"))
             $passed = ($executorOutcome -ceq 'success' -and [string]$result.status -ceq 'completed' -and
-                [int]$result.FailedCount -eq 0 -and [int]$result.PendingCount -eq 0 -and
-                [int]$result.InconclusiveCount -eq 0 -and $skipInventoryMatches)
+                $counts.failed -eq 0 -and $counts.pending -eq 0 -and $counts.inconclusive -eq 0 -and $skipInventoryMatches)
+            if ($counts.failed -gt 0 -and @($cases | Where-Object result -ceq 'Failed').Count -eq 0) {
+                $failurePhase = 'pester-result'
+                $failureMessage = "Pester reported FailedCount=$($counts.failed), but case evidence contains no Failed case."
+            }
+            elseif (-not $skipInventoryMatches -and $failedTests.Count -eq 0) {
+                $failurePhase = 'skip-inventory'
+                $failureMessage = 'The Pester skipped cases differ from the shard plan.'
+            }
+            elseif (-not $passed -and $failedTests.Count -eq 0 -and ($counts.pending -gt 0 -or $counts.inconclusive -gt 0)) {
+                $failurePhase = 'pester-result'
+                $failureMessage = "Pester reported PendingCount=$($counts.pending) and InconclusiveCount=$($counts.inconclusive) without corresponding cases."
+            }
         }
         catch {
-            $failedTests = [string[]]@('[runner failure] ' + [string]$_.Exception.Message)
             $passed = $false
+            $failurePhase = $readPhase
+            $failureMessage = "Could not read valid JSON evidence for $readPhase."
+            if ($counts.failed -gt 0) { $failureMessage += " Pester reported FailedCount=$($counts.failed)." }
+        }
+    }
+
+    if ($result -is [Collections.IDictionary] -and $result['failurePhase']) {
+        $failurePhase = [string]$result['failurePhase']
+        if ($result['failureMessage']) { $failureMessage = [string]$result['failureMessage'] }
+        elseif ([string]::IsNullOrWhiteSpace($failureMessage)) { $failureMessage = 'The Pester child reported a failure without details.' }
+    }
+
+    if (-not $passed) {
+        # Prefer supervisor evidence for process failures. A child result may
+        # describe green tests even though the owner could not confirm cleanup.
+        $processFiles = @($evidenceFiles | Where-Object Name -like '*.process.json')
+        if ($resultFiles.Count -eq 1) {
+            $processPath = [IO.Path]::ChangeExtension($resultFiles[0].FullName, '.process.json')
+            $processFiles = @($processFiles | Where-Object FullName -ceq $processPath)
+        }
+        if ($processFiles.Count -eq 1) {
+            try {
+                $processEvidence = Get-Content -Raw -Encoding UTF8 -LiteralPath $processFiles[0].FullName | ConvertFrom-Json -AsHashtable
+                if ($processEvidence -isnot [Collections.IDictionary]) { throw 'Pester process evidence must be a JSON object.' }
+                $processStatus = [string]$processEvidence['status']
+                if ($processStatus -cin @('cleanup-failed','timed-out','cancelled','output-quota-exceeded','capture-failure','supervisor-failure','start-failed') -or
+                    ($processStatus -ceq 'failed' -and ($resultFiles.Count -eq 0 -or
+                        ($null -eq $failurePhase -and $failedTests.Count -eq 0) -or $processEvidence['failurePhase'] -ceq 'write-pester-result'))) {
+                    $failurePhase = if ($processEvidence['failurePhase']) { [string]$processEvidence['failurePhase'] } else { $processStatus }
+                    $failureMessage = if ($processEvidence['error']) { [string]$processEvidence['error'] } else { "The Pester supervisor reported status '$processStatus' (exit code $($processEvidence['exitCode']))." }
+                }
+            }
+            catch {
+                if ($null -eq $failurePhase) {
+                    $failurePhase = 'read-process-evidence'
+                    $failureMessage = 'Could not read valid JSON from the Pester process receipt.'
+                }
+            }
+        }
+        if ($executorOutcome -cne 'success' -and ($hostFailurePhase -cne 'executor-host' -and $resultFiles.Count -eq 0 -and $failurePhase -ceq 'read-pester-result' -or
+            ($null -eq $failurePhase -and $failedTests.Count -eq 0))) {
+            $failurePhase = $hostFailurePhase
+            $failureMessage = $hostFailureMessage
+        }
+        if ($null -eq $failurePhase -and $failedTests.Count -eq 0) {
+            $failurePhase = 'pester-result'
+            $failureMessage = 'The Pester child result did not report completed execution.'
         }
     }
 
@@ -226,6 +306,7 @@ for ($fileIndex = 0; $fileIndex -lt $fileCount; $fileIndex++) {
         schemaVersion = 2; platform = $PlatformId; shard = $ShardId; planSha256 = $PlanSha256
         file = $fileName; runId = $RunId; runAttempt = $RunAttempt; status = $status
         executorOutcome = $executorOutcome; error = $executorError
+        failurePhase = $failurePhase; failureMessage = $failureMessage
         counts = [pscustomobject]$counts
         expectedSkippedTests = $fileExpectedSkips; skippedTests = $skippedTests; failedTests = $failedTests
     }
@@ -235,7 +316,7 @@ for ($fileIndex = 0; $fileIndex -lt $fileCount; $fileIndex++) {
     Write-Host "[$position/$fileCount] $fileName : $label (passed $($counts.passed), failed $($counts.failed), skipped $($counts.skipped))"
     if (-not $passed) {
         $failedFiles.Add($fileName)
-        $failureText = if ($failedTests.Count -eq 0) { '[runner failure]' } else { $failedTests -join '; ' }
+        $failureText = if ($null -ne $failurePhase) { "[$failurePhase] $failureMessage" } else { $failedTests -join '; ' }
         if ($failureText.Length -gt 1000) { $failureText = $failureText.Substring(0, 1000) }
         Write-Host "::error title=Unix Core $PlatformId shard $ShardId::$(ConvertTo-UnixCoreCommandMessage "$fileName failed: $failureText")"
     }
@@ -262,7 +343,9 @@ if (-not [string]::IsNullOrWhiteSpace($StepSummaryPath)) {
     [void]$markdown.AppendLine('|---:|---|---|---:|---:|---:|---|')
     for ($index = 0; $index -lt $fileSummaries.Count; $index++) {
         $item = $fileSummaries[$index]
-        $failing = if (@($item.failedTests).Count -eq 0) { 'none' } else { @($item.failedTests) -join '; ' }
+        $failing = if ($item.failurePhase) { "[$($item.failurePhase)] $($item.failureMessage)" }
+        elseif (@($item.failedTests).Count -eq 0) { 'none' }
+        else { @($item.failedTests) -join '; ' }
         $cells = @([string]($index + 1), [string]$item.file, [string]$item.status,
             [string]$item.counts.passed, [string]$item.counts.failed, [string]$item.counts.skipped, $failing) |
             ForEach-Object { $_.Replace('|','\|').Replace("`r",' ').Replace("`n",' ') }

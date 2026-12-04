@@ -267,7 +267,7 @@ function Invoke-GateResolver([string]$PowerShell,[string]$AuthorityRoot,[string]
             '-PolicyPath',(Join-Path $AuthorityRoot 'docs/standards/validation-toolchain.json'),'-ToolName',$Tool,'-Install',
             '-InstallRoot',$InstallRoot,'-ExpectedGoRuntimeVersion',$GoVersion,'-RunId',$RunId,'-OutputPath',$OutputPath,
             '-AcquisitionTimeoutSeconds',([string]$budget.resolverAcquisitionSeconds))
-        $preservedNames=@('PATH','Path','PATHEXT','SystemRoot','WINDIR','TEMP','TMP','TMPDIR','HOME','USERPROFILE','PSModulePath',
+        $preservedNames=@('PATH','Path','PATHEXT','SystemRoot','WINDIR','TEMP','TMP','TMPDIR','RUNNER_TEMP','HOME','USERPROFILE','PSModulePath',
             'PSExecutionPolicyPreference','ProgramFiles','ProgramFiles(x86)','ProgramW6432','ProgramData','LOCALAPPDATA','APPDATA')
         $environment=New-GateChildEnvironment $preservedNames
         if(-not[string]::IsNullOrEmpty($Token)){$environment['STANDARD_VALIDATION_GITHUB_API_TOKEN']=$Token}

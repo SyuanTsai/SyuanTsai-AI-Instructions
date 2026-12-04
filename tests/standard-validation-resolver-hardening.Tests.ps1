@@ -2586,3 +2586,847 @@ Describe 'SYP536 Unicode check resolver boundary' -Tag 'SYP536' {
         $child|Should -Match ([regex]::Escape("[ValidateSet('package-adapter', 'skill-validator', 'skill-tools', 'static')][string] `$Mode"))
     }
 }
+
+Describe 'Consumer resolver acquisition stability' {
+    BeforeAll {
+        . (Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts/Resolve-StandardValidationTool.ps1') -ValidatePolicyOnly | Out-Null
+        $gallery = 'https://www.powershellgallery.com/api/v2'
+        function Assert-AcquisitionFailure([scriptblock] $Action, [string] $Pattern) {
+            $message = $null
+            try { & $Action | Out-Null }
+            catch { $message = $_.Exception.Message }
+            $message | Should -Match $Pattern
+        }
+    }
+
+    # Scenario: PSGallery is unregistered and its first payload download fails transiently.
+    # Purpose: Recover registration and the download, then validate warm and corrupted cache bytes.
+    It 'UnitT75_recovers_the_gallery_and_only_reuses_verified_Pester_payloads' {
+        $oldRunnerTemp = $env:RUNNER_TEMP
+        $env:RUNNER_TEMP = Join-Path $TestDrive 'runner'
+        $fixture = Join-Path $TestDrive 'fixture'
+        $version = '6.2.0'
+        $module = Join-Path $fixture "Pester/$version"
+        [void][IO.Directory]::CreateDirectory($module)
+        [IO.File]::WriteAllText((Join-Path $module 'Pester.psd1'), "@{ ModuleVersion = '$version'; RootModule = 'Pester.psm1'; FunctionsToExport = @('Invoke-Pester') }")
+        [IO.File]::WriteAllText((Join-Path $module 'Pester.psm1'), 'function Invoke-Pester {}')
+        [IO.File]::WriteAllText((Join-Path $module 'PSGetModuleInfo.xml'), '<fixture />')
+        $approval = @{ version = $version; sha256 = Get-ApprovedPesterPayloadSha256 (Get-DirectoryClosureIdentity $fixture) $version }
+        $state = @{ registered = $false; downloads = 0; lookups = 0; endpoint = $gallery; delays = [Collections.Generic.List[int]]::new() }
+        function Get-PSRepository {
+            [CmdletBinding()] param($Name)
+            if (-not $state.registered) {
+                $PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new(
+                    [InvalidOperationException]::new('repository absent'), 'SourceNotFound', 'ObjectNotFound', $Name))
+            }
+            [pscustomobject]@{ SourceLocation = $state.endpoint }
+        }
+        function Register-PSRepository { [CmdletBinding()] param([switch] $Default) $state.registered = [bool]$Default }
+        function Find-Module { [CmdletBinding()] param($Name, $Repository) $state.lookups++; [pscustomobject]@{ Version = $version } }
+        function Start-Sleep { param($Seconds) $state.delays.Add($Seconds) }
+        function Save-Module {
+            [CmdletBinding()] param($Name, $Repository, $RequiredVersion, $Path, [switch] $Force)
+            $state.downloads++
+            Test-Path (Join-Path $Path 'partial') | Should -Be $false
+            if ($state.downloads -eq 1) {
+                [IO.File]::WriteAllText((Join-Path $Path 'partial'), 'incomplete')
+                throw [Net.WebException]::new('fixture timeout', [Net.WebExceptionStatus]::Timeout)
+            }
+            Copy-Item -LiteralPath (Join-Path $fixture 'Pester') -Destination $Path -Recurse
+        }
+        try {
+            $install = Join-Path $TestDrive 'install'
+            $cold = Resolve-Pester $true $gallery $approval $install
+            $warm = Resolve-Pester $true $gallery $approval $install
+            $state.downloads | Should -Be 2
+            ($state.delays -join ',') | Should -Be '2'
+            $warm.approvedPayloadSha256 | Should -Be $approval.sha256
+            $warm.installRoot | Should -Not -Be $cold.installRoot
+            $cache = Get-ResolverCacheDirectory "pester-$version-$($approval.sha256)"
+            $cacheContent = Join-Path $cache "content/Pester/$version"
+            $metadata = Join-Path $cacheContent 'PSGetModuleInfo.xml'
+            $savedMetadata = [IO.File]::ReadAllBytes($metadata)
+            [IO.File]::WriteAllBytes($metadata, [byte[]]@())
+            Assert-AcquisitionFailure { Resolve-Pester $true $gallery $approval $install } 'Pester cache failed content verification'
+            [IO.File]::WriteAllBytes($metadata, $savedMetadata)
+            [IO.File]::AppendAllText((Join-Path $cacheContent 'Pester.psm1'), ' # tampered')
+            Assert-AcquisitionFailure { Resolve-Pester $true $gallery $approval $install } 'Unapproved Pester payload'
+            $state.downloads | Should -Be 2
+            $state.lookups | Should -Be 4
+            $state.endpoint = 'https://example.test/api/v2'
+            Assert-AcquisitionFailure { Resolve-Pester $true $gallery $approval $install } 'Untrusted PSGallery endpoint'
+            $state.lookups | Should -Be 4
+        }
+        finally { $env:RUNNER_TEMP = $oldRunnerTemp }
+    }
+
+    # Scenario: The gallery transport fails on every lookup.
+    # Purpose: Report exhaustion and cap exponential backoff to the scheduled attempts.
+    It 'UnitT76_fails_after_bounded_Pester_gallery_retries' {
+        $state = @{ attempts = 0; delays = [Collections.Generic.List[int]]::new() }
+        function Get-PSRepository { [CmdletBinding()] param($Name) [pscustomobject]@{ SourceLocation = $gallery } }
+        function Find-Module {
+            [CmdletBinding()] param($Name, $Repository)
+            $state.attempts++
+            throw [Net.WebException]::new('fixture timeout', [Net.WebExceptionStatus]::Timeout)
+        }
+        function Start-Sleep { param($Seconds) $state.delays.Add($Seconds) }
+        Assert-AcquisitionFailure { Resolve-Pester $false $gallery @{ version = '6.2.0' } } 'Pester latest-stable lookup exhausted retries'
+        $state.attempts | Should -Be 4
+        ($state.delays -join ',') | Should -Be '2,4,8'
+    }
+
+    # Scenario: npm sees temporary transport errors or a permanent integrity error.
+    # Purpose: Reuse the frozen arguments and deadline through retries and fail closed on integrity errors.
+    It 'UnitT78_retries_classified_npm_errors_and_fails_on_exhaustion_or_integrity' {
+        $state = @{ attempts = 0; failures = 1; code = 'ECONNRESET'; delays = [Collections.Generic.List[int]]::new() }
+        function Start-Sleep { param($Seconds) $state.delays.Add($Seconds) }
+        function Invoke-CheckedCommand {
+            param($Command, $Arguments, $TimeoutSeconds)
+            $TimeoutSeconds | Should -BeGreaterThan 0
+            $state.attempts++
+            $expectedFetchTimeout = $TimeoutSeconds * 1000
+            $Arguments -join ' ' | Should -Be "ci --ignore-scripts=true --fetch-retries=0 --fetch-timeout=$expectedFetchTimeout"
+            if ($state.attempts -le $state.failures) { throw "npm failed with exit code 1: npm error code $($state.code)" }
+            'success'
+        }
+        $AcquisitionTimeoutSeconds = 300
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Invoke-SkillToolsNpmAcquisition 'skill-tools locked install' $clock 'npm' @('ci', '--ignore-scripts=true') | Should -Be 'success'
+        $state.attempts | Should -Be 2
+        $state.attempts = 0; $state.failures = 4; $state.delays.Clear()
+        Assert-AcquisitionFailure { Invoke-SkillToolsNpmAcquisition 'skill-tools locked install' $clock 'npm' @('ci', '--ignore-scripts=true') } 'skill-tools locked install exhausted retries'
+        $state.attempts | Should -Be 4
+        ($state.delays -join ',') | Should -Be '2,4,8'
+        $state.attempts = 0; $state.code = 'EINTEGRITY'; $state.delays.Clear()
+        Assert-AcquisitionFailure { Invoke-SkillToolsNpmAcquisition 'skill-tools locked install' $clock 'npm' @('ci', '--ignore-scripts=true') } 'EINTEGRITY'
+        $state.attempts | Should -Be 1
+        $state.delays.Count | Should -Be 0
+    }
+
+    # Scenario: npm emits the same FETCH_ERROR code for a headers timeout and an invalid response.
+    # Purpose: Retry the timeout within the original deadline and fail fast on invalid responses.
+    It 'UnitT79_retries_only_timeout_fetch_errors_within_the_shared_budget' {
+        $state = @{ timeouts = [Collections.Generic.List[int]]::new(); delays = [Collections.Generic.List[int]]::new()
+            detail = 'network timeout at: https://registry.npmjs.org/skill-tools' }
+        function Start-Sleep { param($Seconds) $state.delays.Add($Seconds) }
+        function Invoke-CheckedCommand {
+            param($Command, $Arguments, $TimeoutSeconds)
+            $fetchTimeout = [int]($Arguments[-1] -replace '^--fetch-timeout=', '')
+            $fetchTimeout | Should -Be ($TimeoutSeconds * 1000)
+            ($TimeoutSeconds -le 300) | Should -Be $true
+            $state.timeouts.Add($fetchTimeout)
+            if ($state.timeouts.Count -eq 1) {
+                throw "npm failed with exit code 1: npm error code FETCH_ERROR`nnpm error $($state.detail)"
+            }
+            'success'
+        }
+        $AcquisitionTimeoutSeconds = 300
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Invoke-SkillToolsNpmAcquisition 'skill-tools version lookup' $clock 'npm' @('view') | Should -Be 'success'
+        $state.timeouts.Count | Should -Be 2
+        ($state.delays -join ',') | Should -Be '2'
+
+        $state.timeouts.Clear()
+        $state.delays.Clear()
+        $state.detail = 'invalid json response body at https://registry.npmjs.org/skill-tools'
+        Assert-AcquisitionFailure { Invoke-SkillToolsNpmAcquisition 'skill-tools version lookup' $clock 'npm' @('view') } 'invalid json response'
+        $state.timeouts.Count | Should -Be 1
+        $state.delays.Count | Should -Be 0
+    }
+
+    # Scenario: A cold registry returns valid metadata after 130 seconds on every request.
+    # Purpose: Accept the first response when it fits in the shared acquisition budget.
+    It 'UnitT80_allows_a_130_second_cold_registry_response' {
+        $state = @{ attempts = 0; delays = [Collections.Generic.List[int]]::new() }
+        $responseSeconds = 130
+        function Start-Sleep { param($Seconds) $state.delays.Add($Seconds) }
+        function Invoke-CheckedCommand {
+            param($Command, $Arguments, $TimeoutSeconds)
+            $state.attempts++
+            $TimeoutSeconds | Should -BeLessOrEqual 300
+            $fetchTimeout = [int]($Arguments[-1] -replace '^--fetch-timeout=', '')
+            if ($fetchTimeout -lt $responseSeconds * 1000 -or $TimeoutSeconds -lt $responseSeconds) {
+                throw "npm failed with exit code 1: npm error code FETCH_ERROR`nnpm error network timeout at: https://registry.npmjs.org/skill-tools"
+            }
+            '"1.2.3"'
+        }
+        $AcquisitionTimeoutSeconds = 300
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Invoke-SkillToolsNpmAcquisition 'skill-tools version lookup' $clock 'npm' @('view') | Should -Be '"1.2.3"'
+        $state.attempts | Should -Be 1
+        $state.delays.Count | Should -Be 0
+    }
+
+    # Scenario: npm reports registry HTTP errors, including HTTP 520, before a successful GET.
+    # Purpose: Preserve registry retry coverage while failing immediately on a permanent HTTP error.
+    It 'UnitT81_retries_registry_5xx_and_420_but_rejects_404' {
+        $state = @{ attempts = 0; code = ''; delays = [Collections.Generic.List[int]]::new() }
+        function Start-Sleep { param($Seconds) $state.delays.Add($Seconds) }
+        function Invoke-CheckedCommand {
+            param($Command, $Arguments, $TimeoutSeconds)
+            $state.attempts++
+            if ($state.attempts -eq 1) { throw "npm failed with exit code 1: npm error code $($state.code)" }
+            '"1.2.3"'
+        }
+        $AcquisitionTimeoutSeconds = 300
+        foreach ($code in @('E520', 'E501', 'E599', 'E420')) {
+            $state.code = $code
+            $state.attempts = 0
+            $state.delays.Clear()
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            Invoke-SkillToolsNpmAcquisition 'skill-tools version lookup' $clock 'npm' @('view') | Should -Be '"1.2.3"'
+            $state.attempts | Should -Be 2
+            ($state.delays -join ',') | Should -Be '2'
+        }
+
+        $state.code = 'E404'
+        $state.attempts = 0
+        $state.delays.Clear()
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Assert-AcquisitionFailure { Invoke-SkillToolsNpmAcquisition 'skill-tools version lookup' $clock 'npm' @('view') } 'E404'
+        $state.attempts | Should -Be 1
+        $state.delays.Count | Should -Be 0
+    }
+
+    # Scenario: npm reports a recognized temporary diagnostic, or an error outside that set.
+    # Purpose: Recover on retry, bound repeated temporary failures, and fail closed without delay otherwise.
+    It 'UnitT82_retries_only_recognized_temporary_npm_failures (<Code>: <Detail>)' -TestCases @(
+        @{ Code = 'EADDRINUSE'; Detail = 'bind failed'; Attempts = 2 }
+        @{ Code = 'ECONNRESET'; Detail = 'connection reset'; Attempts = 2 }
+        @{ Code = 'ECONNREFUSED'; Detail = 'connection refused'; Attempts = 2 }
+        @{ Code = 'ETIMEDOUT'; Detail = 'connection timed out'; Attempts = 2 }
+        @{ Code = 'ECONNECTIONTIMEOUT'; Detail = 'connection timeout'; Attempts = 2 }
+        @{ Code = 'EIDLETIMEOUT'; Detail = 'idle timeout'; Attempts = 2 }
+        @{ Code = 'ERESPONSETIMEOUT'; Detail = 'response timeout'; Attempts = 2 }
+        @{ Code = 'ETRANSFERTIMEOUT'; Detail = 'transfer timeout'; Attempts = 2 }
+        @{ Code = 'EPIPE'; Detail = 'broken pipe'; Attempts = 2 }
+        @{ Code = 'ENOTFOUND'; Detail = 'getaddrinfo ENOTFOUND'; Attempts = 2 }
+        @{ Code = 'EAI_AGAIN'; Detail = 'temporary DNS failure'; Attempts = 2 }
+        @{ Code = 'FETCH_ERROR'; Detail = 'request-timeout'; Attempts = 2 }
+        @{ Code = 'FETCH_ERROR'; Detail = 'network timeout at: https://registry.npmjs.org/skill-tools'; Attempts = 2 }
+        @{ Code = 'FETCH_ERROR'; Detail = 'socket hang up'; Attempts = 2 }
+        @{ Code = 'FETCH_ERROR'; Detail = 'request to https://registry.npmjs.org/skill-tools failed, reason: socket hang up'; Attempts = 2 }
+        @{ Code = 'FETCH_ERROR'; Detail = 'invalid json response body'; Attempts = 2 }
+        @{ Code = 'FETCH_ERROR'; Detail = 'invalid json response body at https://registry.npmjs.org/skill-tools reason: Unexpected end of JSON input'; Attempts = 2 }
+        @{ Code = 'FETCH_ERROR'; Detail = 'Unexpected end of JSON input'; Attempts = 2 }
+        @{ Code = 'E408'; Detail = 'Request Timeout'; Attempts = 2 }
+        @{ Code = 'E420'; Detail = 'Enhance Your Calm'; Attempts = 2 }
+        @{ Code = 'E425'; Detail = 'Too Early'; Attempts = 2 }
+        @{ Code = 'E429'; Detail = 'Too Many Requests'; Attempts = 2 }
+        @{ Code = 'E500'; Detail = 'Internal Server Error'; Attempts = 2 }
+        @{ Code = 'E502'; Detail = 'Bad Gateway'; Attempts = 2 }
+        @{ Code = 'E503'; Detail = 'Service Unavailable'; Attempts = 2 }
+        @{ Code = 'E504'; Detail = 'Gateway Timeout'; Attempts = 2 }
+        @{ Code = 'E520'; Detail = 'Unknown Error'; Attempts = 2 }
+        @{ Code = 'E400'; Detail = 'Bad Request'; Attempts = 1 }
+        @{ Code = 'E401'; Detail = 'Unauthorized'; Attempts = 1 }
+        @{ Code = 'EOTP'; Detail = 'One-time password required'; Attempts = 1 }
+        @{ Code = 'EAUTHIP'; Detail = 'Client IP rejected'; Attempts = 1 }
+        @{ Code = 'E403'; Detail = 'Forbidden'; Attempts = 1 }
+        @{ Code = 'E404'; Detail = 'Not Found'; Attempts = 1 }
+        @{ Code = 'E405'; Detail = 'Method Not Allowed'; Attempts = 1 }
+        @{ Code = 'ETARGET'; Detail = 'No matching version found'; Attempts = 1 }
+        @{ Code = 'EINTEGRITY'; Detail = 'Integrity check failed'; Attempts = 1 }
+        @{ Code = 'EACCES'; Detail = 'Permission denied'; Attempts = 1 }
+        @{ Code = 'EROFS'; Detail = 'Read-only file system'; Attempts = 1 }
+        @{ Code = 'CERT_HAS_EXPIRED'; Detail = 'Certificate has expired'; Attempts = 1 }
+        @{ Code = 'SELF_SIGNED_CERT_IN_CHAIN'; Detail = 'self-signed certificate in certificate chain'; Attempts = 1 }
+        @{ Code = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'; Detail = 'unable to verify the first certificate'; Attempts = 1 }
+        @{ Code = 'FETCH_ERROR'; Detail = 'request to https://registry.npmjs.org/skill-tools failed, reason: certificate has expired'; Attempts = 1 }
+        @{ Code = 'FETCH_ERROR'; Detail = 'request to https://example.test/socket%20hang%20up failed, reason: unknown'; Attempts = 1 }
+        @{ Code = 'FETCH_ERROR'; Detail = 'unknown fetch failure'; Attempts = 1 }
+        @{ Code = 'EJSONPARSE'; Detail = 'Unexpected end of JSON input'; Attempts = 1 }
+        @{ Code = 'EUNKNOWN'; Detail = 'socket hang up'; Attempts = 1 }
+    ) {
+        param($Code, $Detail, $Attempts)
+        $state = @{ count = 0; delays = [Collections.Generic.List[int]]::new(); failEveryAttempt = $false }
+        function Start-Sleep { param($Seconds) $state.delays.Add($Seconds) }
+        function Invoke-CheckedCommand {
+            param($Command, $Arguments, $TimeoutSeconds)
+            $state.count++
+            if ($state.count -eq 1 -or $state.failEveryAttempt) { throw "npm failed with exit code 1: npm error code $Code`nnpm error $Detail" }
+            'success'
+        }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        if ($Attempts -eq 1) {
+            Assert-AcquisitionFailure { Invoke-SkillToolsNpmAcquisition 'skill-tools version lookup' $clock npm @('view') } "skill-tools version lookup failed: .*$Code"
+            $state.delays.Count | Should -Be 0
+        }
+        else {
+            Invoke-SkillToolsNpmAcquisition 'skill-tools version lookup' $clock npm @('view') | Should -Be 'success'
+            ($state.delays -join ',') | Should -Be '2'
+        }
+        $state.count | Should -Be $Attempts
+        if ($Attempts -eq 2) {
+            $state.count = 0
+            $state.delays.Clear()
+            $state.failEveryAttempt = $true
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            Assert-AcquisitionFailure { Invoke-SkillToolsNpmAcquisition 'skill-tools version lookup' $clock npm @('view') } "skill-tools version lookup exhausted retries or the acquisition deadline after 4 attempt\(s\): .*${Code}"
+            $state.count | Should -Be 4
+            ($state.delays -join ',') | Should -Be '2,4,8'
+        }
+    }
+
+    # Scenario: A locked tarball is absent when publishing, or a formerly published inventory already omits it.
+    # Purpose: Permit omission only for optional packages whose lock metadata excludes this platform.
+    It 'UnitT83_requires_missing_tarballs_unless_the_optional_entry_excludes_the_platform' -TestCases @(
+        @{ Metadata = '"optional":true,"os":["darwin"]'; Libc = 'glibc'; Excluded = $true }
+        @{ Metadata = '"optional":true,"cpu":"!x64"'; Libc = 'glibc'; Excluded = $true }
+        @{ Metadata = '"optional":true,"libc":["musl"]'; Libc = 'glibc'; Excluded = $true }
+        @{ Metadata = '"optional":true,"os":["linux","!linux"]'; Libc = 'glibc'; Excluded = $true }
+        @{ Metadata = '"optional":true,"os":["linux"],"cpu":["x64"],"libc":["glibc"]'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"optional":true,"os":["!darwin"],"cpu":["any"]'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"optional":true'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"optional":true,"os":["darwin",null]'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"optional":"true","os":["darwin"]'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"os":["darwin"]'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"optional":true,"libc":["glibc"]'; Libc = $null; Excluded = $true }
+        @{ Metadata = '"optional":true,"libc":["any"]'; Libc = $null; Excluded = $true }
+        @{ Metadata = '"optional":true'; Libc = $null; Excluded = $false }
+        @{ Metadata = '"libc":["glibc"]'; Libc = $null; Excluded = $false }
+    ) {
+        param($Metadata, $Libc, $Excluded)
+        $rootBytes = [Text.Encoding]::UTF8.GetBytes('skill-tools fixture')
+        $sha = [Security.Cryptography.SHA512]::Create()
+        try {
+            $hash = $sha.ComputeHash($rootBytes)
+            $rootIntegrity = 'sha512-' + [Convert]::ToBase64String($hash)
+            $missingIntegrity = 'sha512-' + [Convert]::ToBase64String($sha.ComputeHash([byte[]]@(1)))
+        }
+        finally { $sha.Dispose() }
+        $hex = ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+        $caseRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $seed = Join-Path $caseRoot 'seed'
+        $rootContent = Join-Path $seed "$($hex.Substring(0, 2))/$($hex.Substring(2, 2))/$($hex.Substring(4))"
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $rootContent))
+        [IO.File]::WriteAllBytes($rootContent, $rootBytes)
+        $lockPath = Join-Path $caseRoot 'package-lock.json'
+        [IO.File]::WriteAllText($lockPath, @"
+{"lockfileVersion":3,"packages":{
+  "":{"dependencies":{"skill-tools":"1.0.0"}},
+  "node_modules/skill-tools":{"version":"1.0.0","resolved":"https://registry.npmjs.org/skill-tools/-/skill-tools-1.0.0.tgz","integrity":"$rootIntegrity","bin":{"skill-tools":"entry.js"}},
+  "node_modules/fixture-missing":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture-missing/-/fixture-missing-1.0.0.tgz","integrity":"$missingIntegrity",$Metadata}}}
+"@)
+        $platform = @{ os = 'linux'; cpu = 'x64'; libc = $Libc }
+        $locked = Get-NpmLockIdentity -LockPath $lockPath -ApprovedRegistry 'https://registry.npmjs.org/' -ExpectedRootIntegrity $rootIntegrity -ExpectedVersion '1.0.0' -Platform $platform
+        $staging = Join-Path $caseRoot 'staging'
+        $cache = Join-Path $caseRoot 'published'
+        $restored = Join-Path $caseRoot 'restored'
+        $rootOnlyInventory = Get-BytesSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes("node_modules/skill-tools`t$rootIntegrity`n"))
+        if ($Excluded) {
+            $digest = Copy-SkillToolsTarballCache $seed $staging $locked
+            $digest | Should -Be $rootOnlyInventory
+            Publish-ResolverCache -Source $staging -Destination $cache -ContentSha256 $digest
+            Copy-SkillToolsTarballCache (Join-Path $cache 'content') $restored $locked -ExpectedContentSha256 $digest | Should -Be $digest
+        }
+        else {
+            Assert-AcquisitionFailure {
+                $digest = Copy-SkillToolsTarballCache $seed $staging $locked
+                Publish-ResolverCache -Source $staging -Destination $cache -ContentSha256 $digest
+            } "missing locked tarball for 'node_modules/fixture-missing'"
+            Test-Path -LiteralPath $cache | Should -Be $false
+            Assert-AcquisitionFailure {
+                Copy-SkillToolsTarballCache $seed $restored $locked -ExpectedContentSha256 $rootOnlyInventory
+            } "missing locked tarball for 'node_modules/fixture-missing'"
+        }
+    }
+
+    # Scenario: npm ci can succeed after an optional package or its tarball is omitted.
+    # Purpose: Check cold and warm installs, including exclusive and shared dependencies of a platform-excluded package.
+    It 'UnitT84_validates_locked_tarballs_and_installed_packages (<Expected>; warm=<Warm>)' -TestCases @(
+        @{ OptionalOs = 'linux'; Expected = "missing locked tarball for 'node_modules/fixture-optional'"; ReachesLs = $false }
+        @{ OptionalOs = 'darwin'; Expected = 'fixture reached npm ls'; ReachesLs = $true }
+        @{ OptionalOs = 'linux'; Expected = "missing installed locked package 'node_modules/fixture-optional'"; SeedOptional = $true; RunnerTemp = $true }
+        @{ OptionalOs = 'linux'; Expected = "missing installed locked package 'node_modules/fixture-optional'"; SeedOptional = $true; RunnerTemp = $true; Warm = $true }
+        @{ OptionalOs = 'darwin'; Expected = 'fixture reached npm ls'; ReachesLs = $true; ChildPath = 'node_modules/@fixture/leaf' }
+        @{ OptionalOs = 'darwin'; Expected = 'fixture reached npm ls'; ReachesLs = $true; ChildPath = 'node_modules/fixture-optional/node_modules/@fixture/leaf'; RunnerTemp = $true; Warm = $true }
+        @{ OptionalOs = 'darwin'; Expected = "missing locked tarball for 'node_modules/@fixture/leaf'"; ChildPath = 'node_modules/@fixture/leaf'; Shared = 'required' }
+        @{ OptionalOs = 'darwin'; Expected = "missing locked tarball for 'node_modules/@fixture/leaf'"; ChildPath = 'node_modules/@fixture/leaf'; Shared = 'optional'; RunnerTemp = $true; Warm = $true }
+    ) {
+        param($OptionalOs, $Expected, $ReachesLs = $false, $SeedOptional = $false, $RunnerTemp = $false,
+            $Warm = $false, $ChildPath, $Shared)
+        $rootBytes = [Text.Encoding]::UTF8.GetBytes('skill-tools fixture')
+        $sha = [Security.Cryptography.SHA512]::Create()
+        try {
+            $hash = $sha.ComputeHash($rootBytes)
+            $rootIntegrity = 'sha512-' + [Convert]::ToBase64String($hash)
+            $optionalHash = $sha.ComputeHash([byte[]]@(1))
+            $missingIntegrity = 'sha512-' + [Convert]::ToBase64String($optionalHash)
+        }
+        finally { $sha.Dispose() }
+        $hex = ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+        $optionalHex = ([BitConverter]::ToString($optionalHash) -replace '-', '').ToLowerInvariant()
+        $toolDependencies = if ($Shared -eq 'required') { ',"dependencies":{"@fixture/leaf":"1.0.0"}' }
+        $sharedOptional = if ($Shared -eq 'optional') { ',"@fixture/leaf":"1.0.0"' }
+        $optionalDependencies = if ($ChildPath) { ',"dependencies":{"@fixture/leaf":"1.0.0"}' }
+        $childOptional = if ($Shared -ne 'required') { ',"optional":true' }
+        $childEntry = if ($ChildPath) {
+            @"
+,"$($ChildPath)":{"version":"1.0.0","resolved":"https://registry.npmjs.org/@fixture/leaf/-/leaf.tgz","integrity":"$missingIntegrity"$childOptional}
+"@
+        }
+        $installPath = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($installPath)
+        $fixtureLock = @"
+{"lockfileVersion":3,"packages":{
+  "":{"dependencies":{"skill-tools":"1.0.0"}},
+  "node_modules/skill-tools":{"version":"1.0.0","resolved":"https://registry.npmjs.org/skill-tools/-/skill-tools-1.0.0.tgz","integrity":"$rootIntegrity","bin":{"skill-tools":"entry.js"},"optionalDependencies":{"fixture-optional":"1.0.0"$sharedOptional}$toolDependencies},
+  "node_modules/fixture-optional":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture-optional/-/fixture-optional-1.0.0.tgz","integrity":"$missingIntegrity","optional":true,"os":["$OptionalOs"]$optionalDependencies}$childEntry}}
+"@
+        function Write-FixtureNpmContent([string] $Destination) {
+            $rootContent = Join-Path $Destination "$($hex.Substring(0, 2))/$($hex.Substring(2, 2))/$($hex.Substring(4))"
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $rootContent))
+            [IO.File]::WriteAllBytes($rootContent, $rootBytes)
+            if ($SeedOptional) {
+                $optionalContent = Join-Path $Destination "$($optionalHex.Substring(0, 2))/$($optionalHex.Substring(2, 2))/$($optionalHex.Substring(4))"
+                [void][IO.Directory]::CreateDirectory((Split-Path -Parent $optionalContent))
+                [IO.File]::WriteAllBytes($optionalContent, [byte[]]@(1))
+            }
+        }
+        $state = @{ ci = 0; ls = 0 }
+        function Assert-NpmCommand { 'npm' }
+        function Assert-Command { param($Name) $Name }
+        function New-RunOwnedInstallDirectory { $installPath }
+        function Assert-NoConflictingNpmEnvironment {}
+        function Assert-ApprovedNpmRegistry { param($NpmCommand, $ExpectedRegistry) $ExpectedRegistry }
+        function Get-SkillToolsNpmPlatform { @{ os = 'linux'; cpu = 'x64'; libc = 'glibc' } }
+        function Invoke-SkillToolsNpmAcquisition {
+            param($Stage, $Clock, $Command, $Arguments, [switch]$CacheHit, $LockPath, $LockSha256)
+            switch ($Stage) {
+                'skill-tools version lookup' { '"1.0.0"' }
+                'skill-tools integrity lookup' { ConvertTo-Json -InputObject $rootIntegrity -Compress }
+                'skill-tools lock generation' {
+                    [IO.File]::WriteAllText((Join-Path $installPath 'package-lock.json'), $fixtureLock)
+                }
+                'skill-tools locked install' {
+                    $CacheHit.IsPresent | Should -Be $Warm
+                    $content = Join-Path $env:NPM_CONFIG_CACHE '_cacache/content-v2/sha512'
+                    if (-not $Warm) { Write-FixtureNpmContent $content }
+                    $installedManifest = Join-Path $installPath 'node_modules/skill-tools/package.json'
+                    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $installedManifest))
+                    [IO.File]::WriteAllText($installedManifest, '{"name":"skill-tools","version":"1.0.0","bin":{"skill-tools":"entry.js"}}')
+                    $state.ci++
+                }
+                default { throw "Unexpected acquisition stage '$Stage'." }
+            }
+        }
+        function Invoke-CheckedCommand {
+            param($Command, $Arguments)
+            $Arguments[0] | Should -Be 'ls'
+            $state.ls++
+            throw 'fixture reached npm ls'
+        }
+        $policyPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'docs/standards/validation-toolchain.json'
+        $distribution = (Get-Content -Raw -LiteralPath $policyPath | ConvertFrom-Json).tools.'skill-tools'.npmDistribution
+        $oldRunnerTemp = $env:RUNNER_TEMP
+        try {
+            $env:RUNNER_TEMP = if ($RunnerTemp) { (New-Item -ItemType Directory -Path (Join-Path $TestDrive ('runner-' + [guid]::NewGuid().ToString('N'))) -Force).FullName }
+            $cacheDirectory = $null
+            if ($RunnerTemp) {
+                $lockHash = Get-BytesSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($fixtureLock))
+                $cacheDirectory = Get-ResolverCacheDirectory "skill-tools-$lockHash"
+                if ($Warm) {
+                    $seed = Join-Path $installPath 'seed'
+                    Write-FixtureNpmContent $seed
+                    $inventory = "node_modules/skill-tools" + [char]9 + $rootIntegrity + [char]10
+                    if ($SeedOptional) { $inventory = ("node_modules/fixture-optional" + [char]9 + $missingIntegrity + [char]10) + $inventory }
+                    $digest = Get-BytesSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($inventory))
+                    Publish-ResolverCache -Source $seed -Destination $cacheDirectory -ContentSha256 $digest
+                }
+            }
+            Assert-AcquisitionFailure { Resolve-SkillTools $true 'https://registry.npmjs.org/' $distribution } $Expected
+            $state.ci | Should -Be $(if ($Warm -and $Shared -eq 'optional') { 0 } else { 1 })
+            if ($cacheDirectory) { Test-Path -LiteralPath $cacheDirectory | Should -Be $Warm }
+            $state.ls | Should -Be ([int]$ReachesLs)
+        }
+        finally { $env:RUNNER_TEMP = $oldRunnerTemp }
+    }
+
+    # Scenario: A dependency GET returns a cacheable HTTP 200 with incomplete JSON, then a valid packument.
+    # Purpose: Real npm must contact the registry again while generating the lock with the same private cache.
+    It 'InterT80_revalidates_cached_incomplete_json_during_lock_generation' {
+        $npm = Assert-NpmCommand
+        $node = Assert-Command -Name 'node'
+        $project = Join-Path $TestDrive 'json-retry'
+        [void][IO.Directory]::CreateDirectory($project)
+        $serverPath = Join-Path $project 'registry.cjs'
+        $requests = Join-Path $project 'requests.log'
+        [IO.File]::WriteAllText((Join-Path $project 'package.json'), '{"name":"fixture","version":"1.0.0","dependencies":{"fixture-json":"1.0.0"}}')
+        [IO.File]::WriteAllText($serverPath, @'
+const http = require('node:http')
+const fs = require('node:fs')
+let count = 0
+const server = http.createServer((req, res) => {
+  fs.appendFileSync('requests.log', req.method + ' ' + req.url + '\n')
+  if (req.method !== 'GET' || req.url !== '/fixture-json') {
+    res.writeHead(404).end()
+    return
+  }
+  count++
+  const origin = 'http://127.0.0.1:' + server.address().port
+  const manifest = { name: 'fixture-json', version: '1.0.0', dist: {
+    tarball: origin + '/fixture-json/-/fixture-json-1.0.0.tgz',
+  } }
+  const body = count === 1 ? '{"name":"fixture-json","versions":{' : JSON.stringify({
+    name: 'fixture-json', 'dist-tags': { latest: '1.0.0' }, versions: { '1.0.0': manifest },
+  })
+  res.writeHead(200, {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'public, max-age=3600',
+    'Content-Length': Buffer.byteLength(body),
+    ETag: '"' + count + '"',
+  }).end(body)
+})
+server.listen(0, '127.0.0.1', () => console.log(server.address().port))
+'@)
+        $start = [Diagnostics.ProcessStartInfo]::new($node)
+        $start.ArgumentList.Add($serverPath)
+        $start.WorkingDirectory = $project
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $server = [Diagnostics.Process]::Start($start)
+        try {
+            $ready = $server.StandardOutput.ReadLineAsync()
+            if (-not $ready.Wait(10000) -or $ready.Result -notmatch '^\d+$') {
+                throw 'The loopback npm registry did not start.'
+            }
+            $state = @{ delays = [Collections.Generic.List[int]]::new() }
+            function Start-Sleep { param($Seconds) $state.delays.Add($Seconds) }
+            $npmArgs = @('install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund',
+                '--update-notifier=false', '--prefer-offline=false', '--prefer-online=false', '--offline=false', "--prefix=$project",
+                '--workspaces=false', '--global=false',
+                "--registry=http://127.0.0.1:$($ready.Result)/", "--cache=$(Join-Path $project 'cache')",
+                "--userconfig=$(Join-Path $project 'user.npmrc')", "--globalconfig=$(Join-Path $project 'global.npmrc')")
+            Push-Location -LiteralPath $project
+            try {
+                Invoke-SkillToolsNpmAcquisition 'skill-tools lock generation' ([Diagnostics.Stopwatch]::StartNew()) $npm $npmArgs | Out-Null
+            }
+            finally { Pop-Location }
+            ($state.delays -join ',') | Should -Be '2'
+            ((Get-Content -LiteralPath $requests) -join ',') | Should -Be 'GET /fixture-json,GET /fixture-json'
+            $lock = Get-Content -Raw -LiteralPath (Join-Path $project 'package-lock.json') | ConvertFrom-Json -AsHashtable
+            $lock.packages.'node_modules/fixture-json'.version | Should -Be '1.0.0'
+        }
+        finally {
+            if (-not $server.HasExited) {
+                $server.Kill()
+                [void]$server.WaitForExit(5000)
+            }
+            $server.Dispose()
+        }
+    }
+
+    # Scenario: The installed npm bundles make-fetch-happen, or its source is unavailable to the test host.
+    # Purpose: Catch drift in the resolver's allowlist against npm's declared transport and HTTP retry criteria.
+    It 'UnitT86_preserves_npm_fetch_retry_criteria_and_the_explicit_resolver_extensions' {
+        $npmCommand = Get-Command npm -ErrorAction SilentlyContinue
+        $remoteSource = $null
+        if ($npmCommand.Path) {
+            $launcher = Get-Item -LiteralPath $npmCommand.Path
+            $npmDirectory = $launcher.DirectoryName
+            $target = $launcher.ResolveLinkTarget($true)
+            $npmRoots = @(Join-Path $npmDirectory 'node_modules/npm'; Join-Path $npmDirectory '../lib/node_modules/npm')
+            if ($target) { $npmRoots += Split-Path -Parent $target.DirectoryName }
+            foreach ($root in $npmRoots) {
+                $candidate = Join-Path $root 'node_modules/make-fetch-happen/lib/remote.js'
+                $remoteSource = Get-Content -LiteralPath $candidate -Raw -ErrorAction SilentlyContinue
+                if ($remoteSource) { break }
+            }
+        }
+        if ($remoteSource) {
+            $errno = [regex]::Match($remoteSource, '(?s)const RETRY_ERRORS\s*=\s*\[([^\]]+)\]')
+            $types = [regex]::Match($remoteSource, '(?s)const RETRY_TYPES\s*=\s*\[([^\]]+)\]')
+            $http = [regex]::Match($remoteSource, '\[([\d,\s]+)\]\.includes\(res\.status\)\s*\|\|\s*res\.status\s*>=\s*500')
+            $errno.Success | Should -Be $true
+            $types.Success | Should -Be $true
+            $http.Success | Should -Be $true
+            $npmErrno = @([regex]::Matches($errno.Groups[1].Value, "(?m)^\s*'([A-Z_]+)'") | ForEach-Object { $_.Groups[1].Value })
+            $npmTypes = @([regex]::Matches($types.Groups[1].Value, "(?m)^\s*'([a-z-]+)'") | ForEach-Object { $_.Groups[1].Value })
+            $npmHttp = @($http.Groups[1].Value -split ',\s*' | ForEach-Object { [int]$_ })
+            $npmErrno.Count | Should -BeGreaterThan 0
+            $npmTypes.Count | Should -BeGreaterThan 0
+        }
+        else {
+            # npm 11.20.0 / make-fetch-happen 15.0.6 remote.js snapshot for hosts without readable npm source.
+            $npmErrno = @('ECONNRESET', 'ECONNREFUSED', 'EADDRINUSE', 'ETIMEDOUT', 'ECONNECTIONTIMEOUT', 'EIDLETIMEOUT', 'ERESPONSETIMEOUT', 'ETRANSFERTIMEOUT')
+            $npmTypes = @('request-timeout')
+            $npmHttp = @(408, 420, 429)
+        }
+        foreach ($code in ($npmErrno + @('EPIPE', 'ENOTFOUND', 'EAI_AGAIN') | Sort-Object -Unique)) {
+            Test-SkillToolsNpmTransientError "npm failed with exit code 1: npm ERR! code $code" | Should -Be $true
+        }
+        foreach ($type in $npmTypes) {
+            Test-SkillToolsNpmTransientError "npm failed with exit code 1:`r`nnpm ERR! code FETCH_ERROR`r`nnpm ERR! $type" | Should -Be $true
+        }
+        foreach ($status in 400..600) {
+            $expected = $status -in ($npmHttp + @(425)) -or ($status -ge 500 -and $status -lt 600)
+            Test-SkillToolsNpmTransientError "npm failed with exit code 1: npm error code E$status" | Should -Be $expected
+        }
+    }
+
+    # Scenario: Root and optional tarballs are restored under an HTTPS lock with platform- and engine-excluded entries.
+    # Purpose: Verify offline npm consumes valid bytes and that cache restoration rejects lost or altered published bytes.
+    It 'InterT79_installs_a_locked_tarball_offline_and_rejects_corrupt_content (with engines=<WithEngines>)' -TestCases @(
+        @{ WithEngines = $false }
+        @{ WithEngines = $true }
+    ) {
+        param([bool] $WithEngines)
+        $npm = Assert-NpmCommand
+        $fixtureRoot = Join-Path $TestDrive "offline-$WithEngines"
+        $source = Join-Path $fixtureRoot 'package'
+        $project = Join-Path $fixtureRoot 'project'
+        $seed = Join-Path $fixtureRoot 'seed'
+        $restored = Join-Path $fixtureRoot 'restored'
+        $optionalSource = Join-Path $fixtureRoot 'optional'
+        foreach ($dir in @($source, $project, $seed, $restored, $optionalSource)) { [void][IO.Directory]::CreateDirectory($dir) }
+        $optionalDependencies = '"fixture-optional":"1.0.0","fixture-other-platform":"1.0.0"'
+        $compatibleEngines = ''
+        if ($WithEngines) {
+            $optionalDependencies += ',"fixture-node-engine":"1.0.0","fixture-npm-engine":"1.0.0"'
+            $compatibleEngines = ',"engines":{"node":"^0.0.1 || >=1","npm":">=1 <1000"}'
+        }
+        [IO.File]::WriteAllText((Join-Path $source 'package.json'), "{`"name`":`"skill-tools`",`"version`":`"1.0.0`",`"bin`":{`"skill-tools`":`"entry.js`"},`"optionalDependencies`":{$optionalDependencies}}")
+        [IO.File]::WriteAllText((Join-Path $optionalSource 'package.json'), "{`"name`":`"fixture-optional`",`"version`":`"1.0.0`"$compatibleEngines}")
+        [IO.File]::WriteAllText((Join-Path $source 'entry.js'), "#!/usr/bin/env node`n")
+        $config = @('--offline', '--ignore-scripts', '--no-audit', '--no-fund', '--update-notifier=false',
+            "--userconfig=$(Join-Path $fixtureRoot 'user.npmrc')", "--globalconfig=$(Join-Path $fixtureRoot 'global.npmrc')")
+        & $npm pack $source "--pack-destination=$seed" "--cache=$seed" @config 2>$null | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        $tarball = Join-Path $seed 'skill-tools-1.0.0.tgz'
+        & $npm cache add $tarball "--cache=$seed" @config 2>$null | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        & $npm pack $optionalSource "--pack-destination=$seed" "--cache=$seed" @config 2>$null | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        $optionalTarball = Join-Path $seed 'fixture-optional-1.0.0.tgz'
+        & $npm cache add $optionalTarball "--cache=$seed" @config 2>$null | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        $sha = [Security.Cryptography.SHA512]::Create()
+        try {
+            $integrity = 'sha512-' + [Convert]::ToBase64String($sha.ComputeHash([IO.File]::ReadAllBytes($tarball)))
+            $optionalIntegrity = 'sha512-' + [Convert]::ToBase64String($sha.ComputeHash([IO.File]::ReadAllBytes($optionalTarball)))
+            $excludedIntegrity = 'sha512-' + [Convert]::ToBase64String($sha.ComputeHash([byte[]]@(1)))
+        }
+        finally { $sha.Dispose() }
+        [IO.File]::WriteAllText((Join-Path $project 'package.json'), '{"name":"fixture","version":"1.0.0","dependencies":{"skill-tools":"1.0.0"}}')
+        $lockPath = Join-Path $project 'package-lock.json'
+        $engineEntries = if ($WithEngines) {
+            @"
+  "node_modules/fixture-node-engine":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture-node-engine/-/fixture-node-engine-1.0.0.tgz","integrity":"$excludedIntegrity","optional":true,"engines":{"node":"<1","npm":"*"},"dependencies":{"fixture-engine-leaf":"1.0.0"}},
+  "node_modules/fixture-npm-engine":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture-npm-engine/-/fixture-npm-engine-1.0.0.tgz","integrity":"$excludedIntegrity","optional":true,"engines":{"node":"*","npm":"<1"}},
+  "node_modules/fixture-engine-leaf":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture-engine-leaf/-/fixture-engine-leaf-1.0.0.tgz","integrity":"$excludedIntegrity","optional":true},
+"@
+        }
+        [IO.File]::WriteAllText($lockPath, @"
+{"name":"fixture","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{
+  "":{"name":"fixture","version":"1.0.0","dependencies":{"skill-tools":"1.0.0"}},
+  "node_modules/skill-tools":{"version":"1.0.0","resolved":"https://registry.npmjs.org/skill-tools/-/skill-tools-1.0.0.tgz","integrity":"$integrity","bin":{"skill-tools":"entry.js"},"optionalDependencies":{$optionalDependencies}},
+  "node_modules/fixture-optional":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture-optional/-/fixture-optional-1.0.0.tgz","integrity":"$optionalIntegrity","optional":true$compatibleEngines},
+$engineEntries
+  "node_modules/fixture-other-platform":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture-other-platform/-/fixture-other-platform-1.0.0.tgz","integrity":"$excludedIntegrity","optional":true,"os":["unsupported-platform"]}}}
+"@)
+        $platform = Get-SkillToolsNpmPlatform -NodeCommand (Assert-Command -Name 'node') -NpmCommand $npm -LockPath $lockPath -TimeoutSeconds 30
+        $locked = Get-NpmLockIdentity -LockPath $lockPath -ApprovedRegistry 'https://registry.npmjs.org/' -ExpectedRootIntegrity $integrity -ExpectedVersion '1.0.0' -Platform $platform
+        $excludedPackages = @('fixture-other-platform')
+        if ($WithEngines) { $excludedPackages += @('fixture-node-engine', 'fixture-npm-engine', 'fixture-engine-leaf') }
+        $expectedExcluded = $excludedPackages | ForEach-Object { "node_modules/$_" } | Sort-Object
+        ($locked.platformExcludedPaths | Sort-Object) -join ',' | Should -Be ($expectedExcluded -join ',')
+        $content = '_cacache/content-v2/sha512'
+        $cache = Join-Path $fixtureRoot 'published'
+        $staging = Join-Path $fixtureRoot 'staging'
+        $contentSha256 = Copy-SkillToolsTarballCache (Join-Path $seed $content) $staging $locked
+        Publish-ResolverCache -Source $staging -Destination $cache -ContentSha256 $contentSha256
+        $publishedContent = Join-Path $cache 'content'
+        $expectedSha256 = Get-ResolverCacheContentSha256 -CacheDirectory $cache
+        Copy-SkillToolsTarballCache $publishedContent (Join-Path $restored $content) $locked -ExpectedContentSha256 $expectedSha256 |
+            Should -Be $contentSha256
+        & $npm ci "--prefix=$project" "--cache=$restored" @config 2>$null | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        Test-Path (Join-Path $project 'node_modules/skill-tools/entry.js') | Should -Be $true
+        Test-Path (Join-Path $project 'node_modules/fixture-optional/package.json') | Should -Be $true
+        foreach ($name in $excludedPackages) {
+            Test-Path (Join-Path $project "node_modules/$name/package.json") | Should -Be $false
+        }
+        Assert-SkillToolsInstalledPackages -InstallPath $project -LockIdentity $locked
+        $optionalHash = (Get-FileHash -LiteralPath $optionalTarball -Algorithm SHA512).Hash
+        $optionalContent = Get-ChildItem -LiteralPath $publishedContent -File -Recurse | Where-Object Name -eq $optionalHash.Substring(4)
+        Remove-Item -LiteralPath $optionalContent.FullName
+        Assert-AcquisitionFailure {
+            Copy-SkillToolsTarballCache $publishedContent (Join-Path $fixtureRoot 'incomplete') $locked -ExpectedContentSha256 $expectedSha256
+        } 'skill-tools cache failed content verification'
+
+        $missingOptional = Get-ChildItem -LiteralPath (Join-Path $restored $content) -File -Recurse | Where-Object Name -eq $optionalHash.Substring(4)
+        $optionalBytes = [IO.File]::ReadAllBytes($missingOptional.FullName)
+        Remove-Item -LiteralPath $missingOptional.FullName
+        & $npm ci "--prefix=$project" "--cache=$restored" @config 2>$null | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        Test-Path (Join-Path $project 'node_modules/fixture-optional/package.json') | Should -Be $false
+        $incompleteCache = Join-Path $fixtureRoot 'incomplete-publication'
+        Assert-AcquisitionFailure {
+            $digest = Copy-SkillToolsTarballCache (Join-Path $restored $content) (Join-Path $fixtureRoot 'incomplete-staging') $locked
+            Publish-ResolverCache -Source (Join-Path $TestDrive 'incomplete-staging') -Destination $incompleteCache -ContentSha256 $digest
+        } "missing locked tarball for 'node_modules/fixture-optional'"
+        Test-Path -LiteralPath $incompleteCache | Should -Be $false
+
+        $rootHash = (Get-FileHash -LiteralPath $tarball -Algorithm SHA512).Hash
+        $cacheFile = Get-ChildItem (Join-Path $restored $content) -File -Recurse | Where-Object Name -eq $rootHash.Substring(4)
+        [IO.File]::WriteAllBytes($missingOptional.FullName, $optionalBytes)
+        Remove-Item -LiteralPath $cacheFile.FullName
+        Assert-AcquisitionFailure {
+            Copy-SkillToolsTarballCache (Join-Path $restored $content) (Join-Path $fixtureRoot 'never-published') $locked
+        } "missing locked tarball for 'node_modules/skill-tools'"
+        [IO.File]::WriteAllText($cacheFile.FullName, 'different bytes')
+        Assert-AcquisitionFailure {
+            Copy-SkillToolsTarballCache (Join-Path $restored $content) (Join-Path $fixtureRoot 'never-published') $locked -ExpectedContentSha256 $expectedSha256
+        } 'SHA-512 verification'
+        & $npm ci "--prefix=$project" "--cache=$restored" @config 2>$null | Out-Null
+        $LASTEXITCODE | Should -Not -Be 0
+    }
+
+    # Scenario: npm ci swallows an HTTP 503 for a locked optional tarball.
+    # Purpose: Recover on the second GET or explicitly reject the still-incomplete install.
+    It 'InterT81_retries_optional_tarball_GET_before_verifying_the_install (always503=<AlwaysUnavailable>)' -TestCases @(
+        @{ AlwaysUnavailable = $false }
+        @{ AlwaysUnavailable = $true }
+    ) {
+        param([bool] $AlwaysUnavailable)
+        $npm = Assert-NpmCommand
+        $node = Assert-Command -Name 'node'
+        $project = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $source = Join-Path $project 'optional'
+        [void][IO.Directory]::CreateDirectory($source)
+        $cache = Join-Path $project 'cache'
+        $config = @('--ignore-scripts', '--no-audit', '--no-fund', '--update-notifier=false',
+            "--userconfig=$(Join-Path $project 'user.npmrc')",
+            "--globalconfig=$(Join-Path $project 'global.npmrc')")
+        [IO.File]::WriteAllText((Join-Path $source 'package.json'), '{"name":"fixture-optional","version":"1.0.0"}')
+        & $npm pack $source "--pack-destination=$project" --offline @config "--cache=$(Join-Path $project 'pack-cache')" 2>$null | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        $sha = [Security.Cryptography.SHA512]::Create()
+        try {
+            $integrity = 'sha512-' + [Convert]::ToBase64String($sha.ComputeHash(
+                [IO.File]::ReadAllBytes((Join-Path $project 'fixture-optional-1.0.0.tgz'))))
+        }
+        finally { $sha.Dispose() }
+
+        $serverPath = Join-Path $project 'registry.cjs'
+        [IO.File]::WriteAllText($serverPath, @'
+const http = require('node:http')
+const fs = require('node:fs')
+const tarball = 'fixture-optional-1.0.0.tgz'
+const alwaysUnavailable = process.argv[2] === 'True'
+let count = 0
+const server = http.createServer((req, res) => {
+  fs.appendFileSync('requests.log', req.method + ' ' + req.url + '\n')
+  if (req.method !== 'GET' || req.url !== '/' + tarball) {
+    res.writeHead(404).end()
+    return
+  }
+  if (++count === 1 || alwaysUnavailable) {
+    res.writeHead(503).end()
+    return
+  }
+  res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(fs.readFileSync(tarball))
+})
+server.listen(0, '127.0.0.1', () => console.log(server.address().port))
+'@)
+        $start = [Diagnostics.ProcessStartInfo]::new($node)
+        $start.Arguments = '"{0}" {1}' -f $serverPath, $AlwaysUnavailable
+        $start.WorkingDirectory = $project
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $server = [Diagnostics.Process]::Start($start)
+        try {
+            $ready = $server.StandardOutput.ReadLineAsync()
+            if (-not $ready.Wait(10000) -or $ready.Result -notmatch '^\d+$') {
+                throw 'The loopback npm registry did not start.'
+            }
+            $registry = "http://127.0.0.1:$($ready.Result)/"
+            $lockPath = Join-Path $project 'package-lock.json'
+            $package = '{"name":"fixture","version":"1.0.0","optionalDependencies":{"fixture-optional":"1.0.0"}}'
+            [IO.File]::WriteAllText((Join-Path $project 'package.json'), $package)
+            [IO.File]::WriteAllText($lockPath, @"
+{"name":"fixture","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{
+  "":$package,
+  "node_modules/fixture-optional":{"version":"1.0.0","resolved":"${registry}fixture-optional-1.0.0.tgz","integrity":"$integrity","optional":true}}}
+"@)
+            $lockSha256 = Get-FileSha256 -Path $lockPath
+            # Use the production acquisition and integrity checks with a loopback HTTP fixture.
+            $locked = @{
+                entries = @(@{ path = 'node_modules/fixture-optional'; integrity = $integrity })
+                platformExcludedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            }
+            $AcquisitionTimeoutSeconds = 300
+            $npmArgs = @('ci', "--prefix=$project", "--registry=$registry", '--replace-registry-host=never',
+                '--offline=false', '--prefer-offline=false', "--cache=$cache") + $config
+            [void](Invoke-SkillToolsNpmAcquisition -Stage 'skill-tools locked install' -Clock ([Diagnostics.Stopwatch]::StartNew()) `
+                -Command $npm -Arguments $npmArgs -LockPath $lockPath -LockSha256 $lockSha256)
+            $content = Join-Path $cache '_cacache/content-v2/sha512'
+            if ($AlwaysUnavailable) {
+                Assert-AcquisitionFailure { Copy-SkillToolsTarballCache $content $null $locked } "missing locked tarball for 'node_modules/fixture-optional'"
+                Assert-AcquisitionFailure { Assert-SkillToolsInstalledPackages $project $locked } "missing installed locked package 'node_modules/fixture-optional'"
+            }
+            else {
+                Copy-SkillToolsTarballCache $content $null $locked | Should -Match '^[a-f0-9]{64}$'
+                Assert-SkillToolsInstalledPackages $project $locked
+            }
+            @(Get-Content -LiteralPath (Join-Path $project 'requests.log')) -join ',' |
+                Should -Be 'GET /fixture-optional-1.0.0.tgz,GET /fixture-optional-1.0.0.tgz'
+        }
+        finally {
+            if (-not $server.HasExited) {
+                $server.Kill()
+                [void]$server.WaitForExit(5000)
+            }
+            $server.Dispose()
+        }
+    }
+
+    # Scenario: The caller is in an unrelated npm project with its own registry configuration.
+    # Purpose: The resolver's real npm launch uses its isolated working directory and generates the lock only at the install prefix.
+    It 'InterT82_generates_the_lock_at_the_install_prefix_from_an_unrelated_project' {
+        $caller = Join-Path $TestDrive 'unrelated-project'
+        $work = Join-Path $TestDrive 'isolated-npm-work'
+        $project = Join-Path $TestDrive 'isolated-npm-install'
+        [void][IO.Directory]::CreateDirectory($caller)
+        [void][IO.Directory]::CreateDirectory($project)
+        $callerManifest = '{"name":"unrelated-caller","version":"1.0.0"}'
+        [IO.File]::WriteAllText((Join-Path $caller 'package.json'), $callerManifest)
+        [IO.File]::WriteAllText((Join-Path $caller '.npmrc'), '@fixture:registry=https://example.test/')
+        [IO.File]::WriteAllText((Join-Path $project 'package.json'), '{"name":"isolated-install","version":"1.0.0"}')
+        $npm = Assert-NpmCommand
+        $node = Assert-Command -Name 'node'
+        $previousEnvironment = foreach ($name in (@(Get-ProcessNpmEnvironmentNames) + @(Get-ProcessNodeEnvironmentNames))) {
+            [pscustomobject]@{ name = $name; value = [Environment]::GetEnvironmentVariable($name) }
+        }
+
+        Push-Location -LiteralPath $caller
+        try {
+            foreach ($entry in $previousEnvironment) {
+                [Environment]::SetEnvironmentVariable($entry.name, $null)
+            }
+            Invoke-WithApprovedNpmEnvironment -NpmCommand $npm -ApprovedRegistry 'https://registry.npmjs.org/' -WorkPath $work -Action {
+                param($registry)
+                Invoke-CheckedCommand -Command $node -Arguments @('-p', "require('./package.json').name") |
+                    Should -Be 'standard-validation-npm-work'
+                $npmArgs = @('install', '--package-lock-only', '--offline', '--workspaces=false', '--global=false',
+                    "--prefix=$project", "--registry=$registry")
+                Invoke-SkillToolsNpmAcquisition 'skill-tools lock generation' ([Diagnostics.Stopwatch]::StartNew()) $npm $npmArgs | Out-Null
+                Test-Path -LiteralPath (Join-Path $work 'package-lock.json') | Should -Be $false
+            }
+            (Get-Location).Path | Should -Be $caller
+        }
+        finally {
+            foreach ($entry in $previousEnvironment) {
+                [Environment]::SetEnvironmentVariable($entry.name, $entry.value)
+            }
+            Pop-Location
+        }
+
+        $lock = Get-Content -Raw -LiteralPath (Join-Path $project 'package-lock.json') | ConvertFrom-Json -AsHashtable
+        $lock.packages[''].name | Should -Be 'isolated-install'
+        Test-Path -LiteralPath (Join-Path $caller 'package-lock.json') | Should -Be $false
+        [IO.File]::ReadAllText((Join-Path $caller 'package.json')) | Should -Be $callerManifest
+    }
+}

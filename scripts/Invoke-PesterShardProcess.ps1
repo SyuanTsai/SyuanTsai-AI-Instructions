@@ -107,7 +107,7 @@ function Get-PesterShardCanonicalHash {
 function Import-PesterShardRuntime {
     param([string]$Root, [Collections.Generic.List[IDisposable]]$Guards)
     # Trust anchor belongs to this reviewed entry point, never to a candidate manifest.
-    $manifestSha256 = 'd45134beaf483e6967da085415511aafc73aec61756feb45f3482c771585ea47'
+    $manifestSha256 = '5d93af3fb29ce81a359179257e8dff273149a2bc7b87b15b29b2c8b48a17b9ae'
     $manifestPath = Join-Path $Root 'platform-runtime.psd1'
     Assert-PesterShardPathAncestorsNoReparse $manifestPath 'runtime manifest'
     if ((Get-PesterShardCanonicalHash ([IO.File]::ReadAllBytes($manifestPath))) -cne $manifestSha256) { throw 'INVALID|Untrusted platform runtime manifest.' }
@@ -279,6 +279,15 @@ function ConvertTo-PesterShardProcessState {
     return 'completed'
 }
 
+function Set-PesterShardUnreportedFailure {
+    param([Collections.IDictionary]$Summary, [object[]]$Cases)
+    if ($Summary.FailedCount -gt 0 -and @($Cases | Where-Object result -ceq 'Failed').Count -eq 0) {
+        $Summary.failureKind = 'failed-count-without-cases'
+        $Summary.failurePhase = 'pester-result'
+        $Summary.failureMessage = "Pester reported FailedCount=$($Summary.FailedCount), but case evidence contains no Failed case."
+    }
+}
+
 function Get-PesterShardStartupCleanupEvidence {
     param([Parameter(Mandatory = $true)][Exception]$Exception)
     $cleanup = $null
@@ -433,6 +442,7 @@ function Invoke-PesterShardProcess {
                 -Environment $Environment -WorkingDirectoryLease $directory -Deadline ([DateTimeOffset]::UtcNow.AddSeconds($TimeoutSeconds)) `
                 -IsolationRequirement $IsolationRequirement -StdoutPath $StdoutPath -StderrPath $StderrPath -OutputLimitCharacters $script:PesterShardChildOutputQuotaCharacters
             $processId=$lease.Pid; $identity=$lease.StartIdentity
+            $phase = 'wait-owned-process'
             while (-not $lease.HasExited -and $null -eq $lease.Cleanup) {
                 if ($CancellationToken.IsCancellationRequested) { $cancelled=$true; break }
                 [void]$lease.WaitForExit([TimeSpan]::FromMilliseconds(50))
@@ -457,23 +467,55 @@ function Invoke-PesterShardProcess {
             try { $guards[$i].Dispose() }
             catch { $status='cleanup-failed'; $failure += ' dispose-input-lease: ' + (Format-PesterShardException $_.Exception) }
         }
-        if ($status -ceq 'cleanup-failed' -and [string]::IsNullOrWhiteSpace($failure)) {
-            $failure = 'Process cleanup unconfirmed: ' + (ConvertTo-PesterShardSanitizedDiagnosticText ([string]$cleanup.Uncertainty))
-            $failure += '; cleanedUp=' + $cleanup.CleanedUp + '; captureReadersStopped=' + $cleanup.CaptureReadersStopped + '; captureResourcesClosed=' + $cleanup.CaptureResourcesClosed
+        $failurePhase = switch -CaseSensitive ($status) {
+            'completed' { $null }
+            'start-failed' { $phase }
+            'failed' {
+                if ($failure) { $phase }
+                elseif ($exitCode -eq 4) { 'write-pester-result' }
+                else { 'child-exit' }
+            }
+            default { $status }
+        }
+        if ([string]::IsNullOrWhiteSpace($failure)) {
+            $failure = switch -CaseSensitive ($status) {
+                'cleanup-failed' {
+                    'Process cleanup unconfirmed: ' + (ConvertTo-PesterShardSanitizedDiagnosticText ([string]$cleanup.Uncertainty)) +
+                        '; cleanedUp=' + $cleanup.CleanedUp + '; captureReadersStopped=' + $cleanup.CaptureReadersStopped +
+                        '; captureResourcesClosed=' + $cleanup.CaptureResourcesClosed +
+                        '; remainingPids=' + (@($cleanup.RemainingPids) -join ',')
+                }
+                'timed-out' { 'The Pester child reached its execution deadline.' }
+                'cancelled' { 'The Pester shard was cancelled.' }
+                'output-quota-exceeded' { 'The Pester child exceeded its per-stream output quota.' }
+                'capture-failure' { 'The supervisor could not capture Pester child output.' }
+                'supervisor-failure' { "The process supervisor failed (termination reason: '$reason')." }
+                'failed' {
+                    if ($exitCode -eq 4) { 'The Pester child could not write its result JSON (exit code 4).' }
+                    elseif ($null -eq $exitCode) { 'The supervisor could not verify the Pester child exit code.' }
+                    else { "The Pester child exited with code $exitCode (natural exit: $naturalExit)." }
+                }
+                default { '' }
+            }
         }
         if ($failure.Length -gt 4096) { $failure=$failure.Substring(0,4096) }
         $diagnostic = [ordered]@{
             schemaVersion=1; status=$status; exitCode=$exitCode; resultPath=$ResultPath; stdoutPath=$StdoutPath; stderrPath=$StderrPath
             processStarted=($null -ne $processId); rootProcessId=$processId; startIdentity=$identity
             outputQuotaExceeded=$quota; terminationReason=$reason; cleanup=$cleanup
-            failureSummary=Get-PesterShardFailureSummary -Paths @($StderrPath,$StdoutPath) -OutputQuotaExceeded:$quota; error=$failure
+            failureSummary=Get-PesterShardFailureSummary -Paths @($StderrPath,$StdoutPath) -OutputQuotaExceeded:$quota
+            failurePhase=$failurePhase; error=$failure
             platformReceipt=$script:PesterShardCapabilities; artifactsRetained=$true
             caseDiagnosticsPath=($ResultPath+'.cases.json'); childScriptPath=$ChildScriptPath
         }
         if (-not [System.OperatingSystem]::IsWindows()) {
             $diagnostic['unixAdoptedProcessDiagnostics'] = @(Get-PesterShardUnixAdoptedProcessDiagnostics -Cleanup $cleanup)
         }
-        Write-PesterShardJson $ProcessEvidencePath $diagnostic
+        try { Write-PesterShardJson $ProcessEvidencePath $diagnostic }
+        catch {
+            $_.Exception.Data['PesterShardFailurePhase'] = 'write-process-evidence'
+            throw
+        }
     }
     if ($quota) {
         # Report promptly after the owner's cleanup attempt. The raw captures
@@ -1287,6 +1329,7 @@ function Assert-PesterShardResultCounts {
 }
 
 $runtimeGuards = [Collections.Generic.List[IDisposable]]::new()
+$executorPhase = 'prepare-executor'
 try {
 Import-PesterShardRuntime $PSScriptRoot $runtimeGuards
 Open-PesterShardInput $PSCommandPath $runtimeGuards | Out-Null
@@ -1348,7 +1391,7 @@ Write-Host "Pester shard plan: full=$($shards.Count) partition=$ShardPartitionIn
 $childPowerShell = [IO.Path]::GetFullPath([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName)
 $childScript = @(
     '$ErrorActionPreference = ''Stop'''
-    $(foreach ($name in @('Get-PesterShardCanonicalHash','Import-PesterShardRuntime','Resolve-PesterShardFileSystemPath','Test-PesterShardReparseItem','Assert-PesterShardPathAncestorsNoReparse','Open-PesterShardDirectory','Open-PesterShardInput','Write-PesterShardJson','Write-PesterShardBytes','ConvertTo-PesterShardSanitizedDiagnosticText')) { 'function '+$name+' {'; (Get-Command $name -CommandType Function).Definition; '}' })
+    $(foreach ($name in @('Get-PesterShardCanonicalHash','Import-PesterShardRuntime','Resolve-PesterShardFileSystemPath','Test-PesterShardReparseItem','Assert-PesterShardPathAncestorsNoReparse','Open-PesterShardDirectory','Open-PesterShardInput','Write-PesterShardJson','Write-PesterShardBytes','ConvertTo-PesterShardSanitizedDiagnosticText','Set-PesterShardUnreportedFailure')) { 'function '+$name+' {'; (Get-Command $name -CommandType Function).Definition; '}' })
     '$childGuards = [Collections.Generic.List[IDisposable]]::new()'
     'Import-PesterShardRuntime $env:SYP154_PESTER_RUNTIME_ROOT $childGuards'
     '# Keep independently invocable references to the verified P2 commands. A test may remove the module from the session, but it must not disable supervisor evidence writes.'
@@ -1471,6 +1514,7 @@ $childScript = @(
     '        PendingCount = $result.PendingCount'
     '        InconclusiveCount = $result.InconclusiveCount'
     '    }'
+    '    Set-PesterShardUnreportedFailure -Summary $summary -Cases ($cases.ToArray())'
     '}'
     'catch {'
     '    $childExitCode = 3'
@@ -1513,6 +1557,7 @@ $failedShardProcess = $false
 $completedShardSummaries = New-Object 'System.Collections.Generic.List[object]'
 $caseEvidenceDocuments = New-Object 'System.Collections.Generic.List[object]'
 foreach ($shard in @($selectedShards.ToArray())) {
+    $executorPhase = 'prepare-shard'
     foreach ($guard in $runtimeGuards) {
         Assert-PlatformFileIdentity -Lease $guard -Expected $guard.Observation -SingleLink:($guard.Observation.Kind -ceq 'file') | Out-Null
     }
@@ -1530,16 +1575,23 @@ foreach ($shard in @($selectedShards.ToArray())) {
     $environment['SYP154_PESTER_MODULE_PATH'] = $PesterModulePath
     $environment['SYP154_PESTER_RESULT_PATH'] = $resultPath
     $environment['SYP154_PESTER_RUNTIME_ROOT'] = $PSScriptRoot
+    $executorPhase = 'supervise-child'
     $shardRun = Invoke-PesterShardProcess -Paths $shard.Paths -ModulePath $PesterModulePath -Version $PesterVersion `
         -ChildPowerShell $childPowerShell -ChildScriptPath $childScriptPath -ResultPath $resultPath `
         -ProcessEvidencePath $processEvidencePath -StdoutPath $stdoutPath -StderrPath $stderrPath `
         -TimeoutSeconds $OuterTimeoutSeconds -WorkingDirectory $repositoryRoot -Environment $environment `
         -CancellationToken $CancellationToken -IsolationRequirement $IsolationRequirement
     $resultPath = [string]$shardRun.resultPath
+    $executorPhase = 'read-pester-result'
     $summary = Read-PesterShardJson $resultPath
+    if ($summary.PSObject.Properties['failurePhase'] -and $summary.PSObject.Properties['failureMessage']) {
+        Write-Host "Pester shard result failure [$($summary.failurePhase)]: $($summary.failureMessage)"
+    }
     if ($SummarySchemaVersion -eq 2 -or $compareExpectedSkippedTests) {
+        $executorPhase = 'read-pester-cases'
         $caseEvidenceDocuments.Add((Read-PesterShardJson ($resultPath + '.cases.json')))
     }
+    $executorPhase = 'verify-shard-result'
     $processEvidence = Read-PesterShardJson ([string]$shardRun.processEvidencePath)
     $shardOutputQuotaExceeded = $false
     if ($shardRun.PSObject.Properties.Name -contains 'outputQuotaExceeded') {
@@ -1582,6 +1634,7 @@ foreach ($shard in @($selectedShards.ToArray())) {
     if ($shardProcessStatusInvalid -or [int]$shardRun.exitCode -ne 0) { $failedShardProcess = $true }
 }
 
+$executorPhase = 'verify-execution-summary'
 if ($failedShardProcess) { throw 'At least one isolated Pester shard exited nonzero.' }
 $aggregateSummary = [pscustomobject][ordered]@{
     TotalCount = $total
@@ -1606,6 +1659,7 @@ if ($SummarySchemaVersion -eq 2 -and $actualSkippedTests.Count -ne $skipped) {
 if ($ExpectedSkippedCount -ge 0 -and $skipped -ne $ExpectedSkippedCount) { throw "Pester expected exactly $ExpectedSkippedCount platform/version skips; got $skipped." }
 Write-Host "Aggregate - Total: $total Passed: $passed Failed: $failed Skipped: $skipped Pending: $pending Inconclusive: $inconclusive"
 if (-not [string]::IsNullOrWhiteSpace($resolvedSummaryOutputPath)) {
+    $executorPhase = 'publish-execution-summary'
     foreach ($guard in $runtimeGuards) {
         Assert-PlatformFileIdentity -Lease $guard -Expected $guard.Observation -SingleLink:($guard.Observation.Kind -ceq 'file') | Out-Null
     }
@@ -1640,4 +1694,10 @@ if (-not [string]::IsNullOrWhiteSpace($resolvedSummaryOutputPath)) {
     Write-PesterShardExecutionSummary -SummaryPath $resolvedSummaryOutputPath -SummaryObject $executionSummary
 }
 
+} catch {
+    if (-not $_.Exception.Data.Contains('PesterShardFailurePhase')) {
+        $_.Exception.Data['PesterShardFailurePhase'] = $executorPhase
+    }
+    $_.Exception.Data['PesterShardFailureMessage'] = Format-PesterShardException $_.Exception
+    throw
 } finally { for ($i=$runtimeGuards.Count-1;$i -ge 0;$i--) { $runtimeGuards[$i].Dispose() } }

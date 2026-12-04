@@ -1042,10 +1042,35 @@ public static class UnixObservationFixture
     {
         return pid => {
             var table = (IDictionary)state["Table"];
+            var reads = state["StatReads"] as IList;
+            if (reads != null) reads.Add(pid);
             if (!table.Contains(pid)) throw new System.IO.FileNotFoundException();
             var error = table[pid] as Exception;
             if (error != null) throw error;
             return (string)table[pid];
+        };
+    }
+    public static Func<int, string> ReadDuringCandidateRace(Hashtable state)
+    {
+        var read = Read(state);
+        var table = (IDictionary)state["Table"];
+        int reads = 0;
+        return pid => {
+            if (pid == 500)
+            {
+                if (++reads == 2)
+                {
+                    if (state["ParentZombie"] == null) table.Remove(300);
+                    else table[300] = state["ParentZombie"];
+                    table[pid] = state["BoundCandidate"];
+                }
+                if (reads == 3)
+                {
+                    if (state["CandidateAfterBind"] == null) table.Remove(pid);
+                    else table[pid] = state["CandidateAfterBind"];
+                }
+            }
+            return read(pid);
         };
     }
     public static Func<int, byte[]> BsdInfo(Hashtable state)
@@ -1084,6 +1109,8 @@ public static class UnixObservationFixture
             Set-UnixTestField $control '<StartIdentity>k__BackingField' 'root'
             Set-UnixTestField $control listLinuxPids ([Func[int[]]]{ return ,$state.Pids }.GetNewClosure())
             Set-UnixTestField $control readStat ([UnixObservationFixture]::Read($state))
+            $state.ChildWait = [Tuple]::Create(-1,10)
+            Set-UnixTestField $control peekLinuxChildren ([Func[Tuple[int,int]]]{ return $state.ChildWait }.GetNewClosure())
             $state.Pidfds = @{}; $state.PidfdStarts = @{}; $state.ClosedPidfds = [Collections.Generic.List[int]]::new()
             $state.PidfdSignals = [Collections.Generic.List[string]]::new()
             Set-UnixTestField $control openPidfd ([Func[int,Tuple[int,int]]]{ param($id) $state.Pidfds[$id + 1000] = $id; $state.PidfdStarts[$id + 1000] = ($state.Table[$id] -split ' ')[-1]; return [Tuple]::Create(($id + 1000),0) }.GetNewClosure())
@@ -1868,6 +1895,345 @@ public static class UnixObservationFixture
         $state.PidfdSignals | Should Not Contain '1300:9'
         $state.ClosedPidfds | Should Contain 1300
         $f.Control.Uncertainty | Should Match 'owned-attribution-lost'
+    }
+
+    # Scenario: A PPID edge changes during candidate pidfd binding.
+    # Purpose: Follow a freshly verified owned parent and refuse a reused, inaccessible or unrelated one.
+    It 'UnitT265_revalidates_reparented_children_<mode>' -TestCases @(
+        @{ mode = 'owned'; expectedOwned = $true }
+        @{ mode = 'reused'; expectedOwned = $false }
+        @{ mode = 'denied'; expectedOwned = $false }
+        @{ mode = 'unrelated'; expectedOwned = $false }
+    ) {
+        param($mode, $expectedOwned)
+        $f = New-UnixObservationFixture
+        $state = $f.State
+        $state.Pids = [int[]]@(100, 200, 300, 400)
+        $state.Table[300] = New-UnixTestStat 300 200 200 'old-parent'
+        $state.Table[400] = New-UnixTestStat 400 200 200 'new-parent'
+        Invoke-UnixTestMethod $f.Control Poll
+        $state.Pids += 500
+        $state.Table[500] = New-UnixTestStat 500 300 500 'leaf'
+        $state.NewLeaf = if ($mode -eq 'unrelated') { New-UnixTestStat 500 100 500 'leaf' } else { New-UnixTestStat 500 400 500 'leaf' }
+        $state.Replacement = New-UnixTestStat 400 100 400 'replacement'
+        Set-UnixTestField $f.Control openPidfd ([Func[int,Tuple[int,int]]]{
+            param($pidValue)
+            $state.Table[500] = $state.NewLeaf
+            if ($mode -eq 'reused') { $state.Table[400] = $state.Replacement }
+            if ($mode -eq 'denied') { $state.Table[400] = [UnauthorizedAccessException]::new('fixture denied') }
+            $state.Pidfds[1500] = $pidValue
+            $state.PidfdStarts[1500] = 'leaf'
+            return [Tuple]::Create(1500, 0)
+        }.GetNewClosure())
+        Invoke-UnixTestMethod $f.Control Poll
+        $f.Owned.ContainsKey(500) | Should -Be $expectedOwned
+        Invoke-UnixTestMethod $f.Control Signal @($true) | Out-Null
+        if ($expectedOwned) {
+            $state.PidfdSignals | Should -Contain '1500:9'
+            $f.Control.Uncertainty | Should -BeNullOrEmpty
+            $state.Table[500] = New-UnixTestStat 500 100 500 'leaf' 'Z'
+            Invoke-UnixTestMethod $f.Control Poll
+            $state.Waited | Should -Contain 500
+            $f.Owned.ContainsKey(500) | Should -Be $false
+            $state.ClosedPidfds | Should -Contain 1500
+        }
+        else {
+            $state.PidfdSignals | Should -Not -Contain '1500:9'
+            $state.ClosedPidfds | Should -Contain 1500
+            $f.Control.Uncertainty | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    # Scenario: An escaped leaf's parent exits after the leaf's pidfd is bound.
+    # Purpose: Re-observe the same identity and require positive ownership before signalling or reaping it.
+    It 'UnitT266_refreshes_the_bound_leaf_when_its_parent_exits_<mode>' -TestCases @(
+        @{ mode = 'owned-parent'; newParent = 400; expectedOwned = $true }
+        @{ mode = 'supervisor'; newParent = 100; expectedOwned = $false }
+        @{ mode = 'inventory-error'; newParent = 0; expectedOwned = $false }
+    ) {
+        param($mode, $newParent, $expectedOwned)
+        $f = New-UnixObservationFixture
+        $state = $f.State
+        $state.Pids = [int[]]@(100, 200, 300, 400)
+        $state.Table[300] = New-UnixTestStat 300 200 200 'old-parent'
+        $state.Table[400] = New-UnixTestStat 400 200 200 'new-parent'
+        Invoke-UnixTestMethod $f.Control Poll
+        $state.Pids += 500
+        $state.Table[500] = New-UnixTestStat 500 300 500 'leaf'
+        $state.ReparentedLeaf = if ($mode -eq 'inventory-error') { [IO.IOException]::new('fixture-candidate-inventory-error', 5) }
+        else { New-UnixTestStat 500 $newParent 500 'leaf' 'Z' }
+        $state.OriginalProbeCount = 0
+        Set-UnixTestField $f.Control sendPidfdSignal ([Func[int,int,int]]{
+            param($fd,$signal)
+            $state.PidfdSignals.Add("${fd}:$signal")
+            if ($fd -eq 1300 -and $signal -eq 0) {
+                $state.OriginalProbeCount++
+                $state.Table.Remove(300)
+                $state.Table[500] = $state.ReparentedLeaf
+                return 3
+            }
+            return 0
+        }.GetNewClosure())
+
+        if ($mode -eq 'inventory-error') {
+            { Invoke-UnixTestMethod $f.Control Poll } | Should -Throw
+            $f.Owned.ContainsKey(500) | Should -Be $false
+            $state.ClosedPidfds | Should -Contain 1500
+            $f.Control.Uncertainty | Should -Match 'inventory-incomplete'
+            return
+        }
+        Invoke-UnixTestMethod $f.Control Poll
+        $state.OriginalProbeCount | Should -Be 1
+        $f.Owned.ContainsKey(500) | Should -Be $expectedOwned
+        Invoke-UnixTestMethod $f.Control Signal @($true) | Out-Null
+        if ($expectedOwned) {
+            $state.PidfdSignals | Should -Contain '1500:9'
+            $f.Control.Uncertainty | Should -BeNullOrEmpty
+            $state.Table[500] = New-UnixTestStat 500 100 500 'leaf' 'Z'
+            Invoke-UnixTestMethod $f.Control Poll
+            $state.Waited | Should -Contain 500
+        }
+        else {
+            $state.PidfdSignals | Should -Not -Contain '1500:9'
+            $state.Waited | Should -Not -Contain 500
+            $f.Control.Uncertainty | Should -Match 'owned-attribution-lost: 500.*parent=100'
+        }
+        $state.ClosedPidfds | Should -Contain 1500
+    }
+
+    # Scenario: A bound candidate disappears or changes identity, and its descendants may evade a later census.
+    # Purpose: Require evidence for the original pidfd and confirm no children remain before accepting cleanup.
+    It 'UnitT267_proves_disappearing_candidate_cleanup_<mode>' -TestCases @(
+        @{ mode = 'externally-reaped'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = $null }
+        @{ mode = 'parent-reaped-candidate-unconfirmed'; parentErrno = 3; probeErrno = 0; waitPid = 0; waitErrno = 0; failure = 'candidate-no-longer-observed' }
+        @{ mode = 'candidate-stat-denied'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'permission-denied' }
+        @{ mode = 'descendant-unconfirmed'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-descendant-unconfirmed' }
+        @{ mode = 'late-descendant-denied'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'owned-process-inventory-permission-denied: 501' }
+        @{ mode = 'late-descendant-adopted'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'unattributed-adopted-child: 501' }
+        @{ mode = 'late-descendant-after-vanished-parent'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'owned-process-inventory-permission-denied: 502' }
+        @{ mode = 'hidden-descendant'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-cleanup-census-pending' }
+        @{ mode = 'child-probe-denied'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-cleanup-census-pending' }
+        @{ mode = 'child-census-resolves'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = $null }
+        @{ mode = 'child-census-times-out'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-cleanup-census-pending' }
+        @{ mode = 'child-census-resolves-after-deadline'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-cleanup-census-pending' }
+        @{ mode = 'candidate-pid-reused'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-start-identity-changed' }
+        @{ mode = 'pidfd-probe-denied'; parentErrno = 0; probeErrno = 1; waitPid = -1; waitErrno = 10; failure = 'candidate-no-longer-observed' }
+        @{ mode = 'exited-but-still-waitable'; parentErrno = 0; probeErrno = 0; waitPid = 500; waitErrno = 0; failure = 'candidate-no-longer-observed' }
+        @{ mode = 'waitid-state-unknown'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 22; failure = 'candidate-no-longer-observed' }
+    ) {
+        param($mode, $parentErrno, $probeErrno, $waitPid, $waitErrno, $failure)
+        $f = New-UnixObservationFixture
+        $state = $f.State
+        $state.Pids = [int[]]@(100, 200, 300)
+        $state.Table[300] = New-UnixTestStat 300 200 200 'original-parent'
+        Invoke-UnixTestMethod $f.Control Poll
+        $state.Pids += 500
+        $state.Table[500] = New-UnixTestStat 500 300 500 'candidate'
+        $state.BoundCandidate = New-UnixTestStat 500 100 500 'candidate'
+        $state.ParentZombie = if ($parentErrno -eq 0) { New-UnixTestStat 300 200 200 'original-parent' 'Z' }
+        $state.CandidateAfterBind = switch ($mode) {
+            'candidate-stat-denied' { [SyuanTsai.AIInstructions.PlatformRuntime.PlatformErrnoException]::new('fixture-stat',13) }
+            'candidate-pid-reused' { New-UnixTestStat 500 1 500 'replacement' }
+        }
+        if ($mode -eq 'descendant-unconfirmed') {
+            $state.Pids += 501
+            $state.Table[501] = New-UnixTestStat 501 500 501 'descendant'
+        }
+        Set-UnixTestField $f.Control readStat ([UnixObservationFixture]::ReadDuringCandidateRace($state))
+        Set-UnixTestField $f.Control sendPidfdSignal ([Func[int,int,int]]{
+            param($fd,$signal)
+            $state.PidfdSignals.Add("${fd}:$signal")
+            if ($fd -eq 1300) { return [int]$parentErrno }
+            if ($fd -eq 1500) { return [int]$probeErrno }
+            return 0
+        }.GetNewClosure())
+        $state.CandidateWaits = [Collections.Generic.List[string]]::new()
+        Set-UnixTestField $f.Control waitPidfd ([Func[int,int,bool,Tuple[int,int,int]]]{
+            param($id,$fd,$peek)
+            $state.CandidateWaits.Add("${id}:${fd}:$peek")
+            return [Tuple]::Create([int]$waitPid,0,[int]$waitErrno)
+        }.GetNewClosure())
+
+        Invoke-UnixTestMethod $f.Control Poll
+        $lateDescendant = $mode -in @('late-descendant-denied','late-descendant-adopted')
+        $retryChildCensus = $mode -in @('child-census-resolves','child-census-times-out','child-census-resolves-after-deadline')
+        $kernelCheck = $retryChildCensus -or $mode -in @('late-descendant-after-vanished-parent','hidden-descendant','child-probe-denied')
+        if ($null -eq $failure -or $lateDescendant -or $kernelCheck) { $f.Control.Uncertainty | Should -Be 'candidate-cleanup-census-pending' }
+        else { $f.Control.Uncertainty | Should -Match $failure }
+        $f.Owned.ContainsKey(500) | Should -Be $false
+        $state.ClosedPidfds | Should -Contain 1500
+        $state.CandidateWaits | Should -Not -Contain '500:1500:False'
+        if ($mode -in @('candidate-stat-denied','candidate-pid-reused')) {
+            $state.CandidateWaits.Count | Should -Be 0
+        } else {
+            $state.CandidateWaits | Should -Contain '500:1500:True'
+            $state.PidfdSignals | Should -Contain '1500:0'
+        }
+        $state.PidfdSignals | Should -Not -Contain '1500:9'
+
+        $state.Pids = [int[]]@(100, 200)
+        $state.Table.Remove(300)
+        $state.Table[200] = New-UnixTestStat 200 100 200 'root' 'Z'
+        $state.GroupErrno = 3
+        if ($lateDescendant) {
+            # PID 501 appeared after the first enumeration and escaped the root group.
+            $state.Pids = [int[]]@(100, 501)
+            $state.Table[501] = if ($mode -eq 'late-descendant-denied') {
+                [SyuanTsai.AIInstructions.PlatformRuntime.PlatformErrnoException]::new('fixture-stat',13)
+            } else { New-UnixTestStat 501 100 501 'adopted-descendant' }
+            # An externally reaped root and an empty root group leave no remaining
+            # owned PIDs. Only the descendant census can prevent false acceptance.
+            $state.Table.Remove(200)
+            $state.Peek = [Tuple]::Create(-1,0,10)
+        }
+        if ($kernelCheck) {
+            $state.Table.Remove(200)
+            $state.Peek = [Tuple]::Create(-1,0,10)
+            $state.StatReads = [Collections.Generic.List[int]]::new()
+            $state.Pids = [int[]]@(100)
+            $state.ChildWait = if ($mode -eq 'child-probe-denied') { [Tuple]::Create(-1,13) } else { [Tuple]::Create(0,0) }
+            if ($mode -ne 'child-probe-denied') {
+                $state.Table[502] = [SyuanTsai.AIInstructions.PlatformRuntime.PlatformErrnoException]::new('fixture-stat',13)
+            }
+            if ($mode -eq 'late-descendant-after-vanished-parent') {
+                # A is listed then exits before stat. Its child B is visible on the next census.
+                $state.Pids = [int[]]@(100,501)
+                $state.NextPids = [int[]]@(100,502)
+                Set-UnixTestField $f.Control listLinuxPids ([Func[int[]]]{
+                    $listed = $state.Pids
+                    $state.Pids = $state.NextPids
+                    return ,$listed
+                }.GetNewClosure())
+            }
+        }
+        if ($retryChildCensus) {
+            # Even with no visible PIDs, the kernel can report a live child for several polls.
+            $state.ChildProbeCount = 0
+            Set-UnixTestField $f.Control peekLinuxChildren ([Func[Tuple[int,int]]]{
+                $state.ChildProbeCount++
+                $state.LastChildProbe = [DateTimeOffset]::UtcNow
+                if ($mode -eq 'child-census-resolves' -and $state.ChildProbeCount -eq 4) {
+                    $state.ChildWait = [Tuple]::Create(-1,10)
+                }
+                if ($mode -eq 'child-census-resolves-after-deadline') {
+                    if ($state.ChildProbeCount -eq 2) {
+                        # Keep the last in-loop census pending until Stop observes the cutoff.
+                        while ([DateTimeOffset]::UtcNow -lt $state.ProcessUntil) { [Threading.Thread]::Sleep(1) }
+                    } elseif ($state.ChildProbeCount -gt 2 -and $state.LastChildProbe -ge $state.ProcessUntil) {
+                        $state.ChildWait = [Tuple]::Create(-1,10)
+                    }
+                }
+                return $state.ChildWait
+            }.GetNewClosure())
+        }
+        $type = [SyuanTsai.AIInstructions.PlatformRuntime.OwnedProcessLease]
+        $flags = [Reflection.BindingFlags]'Instance,NonPublic'
+        $lease = [Activator]::CreateInstance($type,$flags,$null,[object[]]@([DateTimeOffset]::UtcNow.AddSeconds(10),[long]4096),$null)
+        $type.GetField('control',$flags).SetValue($lease,$f.Control)
+        $type.GetField('captureClosed',$flags).SetValue($lease,$true)
+        try {
+            $stopUntil = [DateTimeOffset]::UtcNow.AddSeconds(1)
+            $state.ProcessUntil = $stopUntil.AddMilliseconds(-100)
+            $receipt = $lease.Stop([TimeSpan]::Zero,$stopUntil,$null)
+            $receipt.CleanedUp | Should -Be ($null -eq $failure)
+            $receipt.RemainingPids.Count | Should -Be 0
+            $receipt.UnixObservation.InventoryComplete | Should -Be $true
+            if ($lateDescendant -or ($kernelCheck -and $null -ne $failure)) {
+                $receipt.Uncertainty | Should -Match $failure
+                $receipt.UnixObservation.GroupProbeErrno | Should -Be 3
+                $state.PidfdSignals | Should -Not -Contain '1501:9'
+                $state.Waited | Should -Not -Contain 501
+            }
+            if ($kernelCheck) {
+                $receipt.UnixObservation.CandidateCleanupWaitResult | Should -Be $state.ChildWait.Item1
+                $receipt.UnixObservation.CandidateCleanupWaitErrno | Should -Be $state.ChildWait.Item2
+                $receipt.UnixObservation.CandidateCleanupWaitBinding | Should -Be 'waitid-P_ALL-WNOWAIT-__WALL'
+                $state.PidfdSignals | Should -Not -Contain '1502:9'
+                $state.Waited | Should -Not -Contain 502
+                if ($mode -eq 'late-descendant-after-vanished-parent') {
+                    $state.StatReads | Should -Contain 501
+                    $state.StatReads | Should -Contain 502
+                } else {
+                    $state.StatReads | Should -Not -Contain 502
+                }
+            }
+            if ($mode -eq 'externally-reaped') {
+                $receipt.UnixObservation.CandidateCleanupWaitResult | Should -Be -1
+                $receipt.UnixObservation.CandidateCleanupWaitErrno | Should -Be 10
+            }
+            if ($mode -eq 'child-census-resolves') {
+                $state.ChildProbeCount | Should -Be 4
+                ($state.LastChildProbe -lt $stopUntil.AddMilliseconds(-100)) | Should -BeTrue
+                $receipt.UnixObservation.CandidateCleanupWaitResult | Should -Be -1
+                $receipt.UnixObservation.CandidateCleanupWaitErrno | Should -Be 10
+            } elseif ($mode -eq 'child-census-times-out') {
+                ($state.LastChildProbe -ge $stopUntil.AddMilliseconds(-100)) | Should -BeTrue
+                $receipt.UnixObservation.CandidateCleanupWaitResult | Should -Be 0
+                $receipt.UnixObservation.CandidateCleanupWaitErrno | Should -Be 0
+            } elseif ($mode -eq 'child-census-resolves-after-deadline') {
+                $state.ChildProbeCount | Should -Be 3
+                ($state.LastChildProbe -ge $state.ProcessUntil) | Should -BeTrue
+                $receipt.UnixObservation.CandidateCleanupWaitResult | Should -Be -1
+                $receipt.UnixObservation.CandidateCleanupWaitErrno | Should -Be 10
+            }
+            $wire = @{ cleanup = $receipt } | ConvertTo-Json -Depth 16 | ConvertFrom-Json
+            $events = @($wire.cleanup.UnixObservation.CandidateEvents | Where-Object Pid -eq 500)
+            $events[0].Stage | Should -Be 'nominated'
+            $events[0].ParentPid | Should -Be 300
+            $events[0].GroupId | Should -Be 500
+            $events[0].State | Should -Be 'S'
+            $events[0].Observed.StartIdentity | Should -Be 'original-parent'
+            $events[1].Stage | Should -Be 'bound'
+            $events[1].StartIdentity | Should -Be 'candidate'
+            $events[1].ParentPid | Should -Be 100
+            $events.Stage | Should -Contain 'anchor-recheck'
+            for ($i = 1; $i -lt $events.Count; $i++) { $events[$i].Sequence | Should -BeGreaterThan $events[$i - 1].Sequence }
+            $stat = $events | Where-Object Stage -eq 'candidate-recheck'
+            if ($mode -eq 'candidate-stat-denied') {
+                $stat.StatClassification | Should -Be 'denied'
+                $stat.StatErrno | Should -Be 13
+            } elseif ($mode -eq 'candidate-pid-reused') {
+                $stat.StatClassification | Should -Be 'replacement'
+                $stat.Observed.StartIdentity | Should -Be 'replacement'
+            } else {
+                $stat.StatClassification | Should -Be 'absent'
+                $stat.StatErrno | Should -Be 2
+                $exitProbe = $events | Where-Object Stage -eq 'exit-probe'
+                $exitProbe.PidfdProbeErrno | Should -Be $probeErrno
+                $exitProbe.WaitErrno | Should -Be $waitErrno
+                $exitProbe.WaitResult | Should -Be $(if ($waitPid -eq -1) { -1 } else { 0 })
+                $exitProbe.WaitPid | Should -Be ([Math]::Max(0,$waitPid))
+                $exitProbe.WaitBinding | Should -Be 'waitid-P_PIDFD'
+                $exitProbe.Result | Should -Be $(if ($probeErrno -eq 3 -and $waitErrno -eq 10) { 'externally-reaped' } elseif ($waitPid -eq 500) { 'exited' } else { 'unconfirmed' })
+            }
+        } finally { $lease.Dispose() }
+    }
+
+    # Scenario: A census verifies enough candidates to exceed the receipt's event budget.
+    # Purpose: Keep recent sequencing and verified reap evidence without serializing proc stat text.
+    It 'UnitT268_bounds_candidate_events_and_records_verified_reaps' {
+        $f = New-UnixObservationFixture
+        $state = $f.State
+        $state.Pids += 300..399
+        foreach ($candidateId in 300..399) {
+            $state.Table[$candidateId] = (New-UnixTestStat $candidateId 200 200 "start-$candidateId") -replace '\(fixture\)', '(private-process-name)'
+        }
+        try {
+            Invoke-UnixTestMethod $f.Control Poll
+            $state.Table[399] = New-UnixTestStat 399 100 200 'start-399' 'Z'
+            Invoke-UnixTestMethod $f.Control Poll
+            $wire = (Invoke-UnixTestMethod $f.Control get_Observation) | ConvertTo-Json -Depth 16 -Compress
+            $observation = $wire | ConvertFrom-Json
+            $events = $observation.CandidateEvents
+            $events.Count | Should -Be 256
+            $observation.CandidateEventsDropped | Should -BeGreaterThan 0
+            $events[0].Sequence | Should -Be ($observation.CandidateEventsDropped + 1)
+            $events[-1].Stage | Should -Be 'owned-reap'
+            $events[-1].Pid | Should -Be 399
+            $events[-1].WaitPid | Should -Be 399
+            $events[-1].Result | Should -Be 'reaped'
+            $wire | Should -Not -Match 'private-process-name'
+        } finally { Invoke-UnixTestMethod $f.Control ClosePidfds }
     }
 
     # Scenario: Signalling one bound process throws while another owned descendant remains live.

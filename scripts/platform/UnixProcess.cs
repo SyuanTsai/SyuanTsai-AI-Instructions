@@ -30,6 +30,48 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
         public bool InventoryComplete { get; internal set; }
         public string WaitBinding { get; internal set; }
         public string ExitCodeSource { get; internal set; }
+        public UnixCandidateEvent[] CandidateEvents { get; internal set; }
+        public long CandidateEventsDropped { get; internal set; }
+        public int? CandidateCleanupWaitCensus { get; internal set; }
+        public string CandidateCleanupWaitBinding { get; internal set; }
+        public int? CandidateCleanupWaitResult { get; internal set; }
+        public int? CandidateCleanupWaitErrno { get; internal set; }
+    }
+
+    [Serializable]
+    public sealed class UnixCandidateIdentity
+    {
+        public int Pid { get; internal set; }
+        public string StartIdentity { get; internal set; }
+        public int ParentPid { get; internal set; }
+        public int GroupId { get; internal set; }
+        public string State { get; internal set; }
+    }
+
+    [Serializable]
+    public sealed class UnixCandidateEvent
+    {
+        public long Sequence { get; internal set; }
+        public int CensusGeneration { get; internal set; }
+        public string Stage { get; internal set; }
+        public string Result { get; internal set; }
+        public int Pid { get; internal set; }
+        public string StartIdentity { get; internal set; }
+        public int ParentPid { get; internal set; }
+        public int GroupId { get; internal set; }
+        public string State { get; internal set; }
+        public int? AnchorPid { get; internal set; }
+        public UnixCandidateIdentity Observed { get; internal set; }
+        public string StatClassification { get; internal set; }
+        public int? StatErrno { get; internal set; }
+        public int? PidfdOpenErrno { get; internal set; }
+        public int? PidfdProbeErrno { get; internal set; }
+        public string WaitBinding { get; internal set; }
+        public int? WaitResult { get; internal set; }
+        public int? WaitPid { get; internal set; }
+        public int? WaitErrno { get; internal set; }
+        public int? WaitSiCode { get; internal set; }
+        public int? WaitStatus { get; internal set; }
     }
 
     internal sealed class UnixProcessControl : IOwnedProcessControl
@@ -119,6 +161,8 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
         // Linux-only, fixed-arity libc APIs. No syscall-number or variadic ABI assumptions.
         [DllImport("libc", SetLastError = true)] private static extern int pidfd_open(int pid, uint flags);
         [DllImport("libc", SetLastError = true)] private static extern int pidfd_send_signal(int fd, int signal, IntPtr info, uint flags);
+        [DllImport("libc", SetLastError = true)] private static extern int openat(int fd, string path, int flags, uint mode);
+        [DllImport("libc", SetLastError = true)] private static extern IntPtr read(SafeFd fd, [Out] byte[] buffer, UIntPtr count);
         [DllImport("libc", SetLastError = true)] private static extern int getpgid(int pid);
         [DllImport("libc")] private static extern uint geteuid();
         [DllImport("/usr/lib/libproc.dylib", SetLastError = true)] private static extern int proc_pidinfo(int pid, int flavor, ulong arg, IntPtr buffer, int size);
@@ -127,7 +171,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
         private sealed class Identity
         {
             internal int Pid, Parent, Group;
-            internal string Start;
+            internal string Start, State;
             internal bool Zombie;
         }
         private sealed class Vector : IDisposable
@@ -165,6 +209,9 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
         private readonly HashSet<string> excluded = new HashSet<string>();
         private readonly HashSet<string> unboundSignals = new HashSet<string>();
         private readonly Dictionary<string, int> boundPidfds = new Dictionary<string, int>();
+        private const int CandidateEventLimit = 256;
+        private readonly Queue<UnixCandidateEvent> candidateEvents = new Queue<UnixCandidateEvent>();
+        private long candidateEventSequence;
         private string uncertainty;
         private Dictionary<int, Identity> last = new Dictionary<int, Identity>();
         private bool released, cleanupStarted, rootReaped;
@@ -174,6 +221,8 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
         private int groupSignalsSent;
         private int startupSignalsSent;
         private int censusGeneration, exitObservedCensus = -1;
+        private int candidateReapedCensus = -1;
+        private int? candidateCleanupWaitCensus, candidateCleanupWaitResult, candidateCleanupWaitErrno;
         private SafeFd exitQueue;
         private string rootInventory, exitInventory, exitCodeSource;
         private int? waitIdResult, waitIdPid, waitIdErrno, waitPidResult, waitPidErrno, kqueueExitStatus, groupProbeErrno;
@@ -183,7 +232,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
         { peekChild = pid => mac ? PeekDarwinChild(pid) : WaitOwnedLinuxChild(pid, true); waitForChild = WaitOwnedChild; readExitEvent = ReadExitEvent; }
         // Instance-local syscall boundaries allow deterministic race regression tests.
         // No global hooks, environment switches or public injection API.
-        private Func<int, string> readStat = pid => File.ReadAllText("/proc/" + pid.ToString(CultureInfo.InvariantCulture) + "/stat");
+        private Func<int, string> readStat = ReadLinuxStat;
         private Func<int, byte[]> readBsdInfo = ReadBsdInfo;
         private Func<uint> effectiveUid = geteuid;
         private Func<int[]> listLinuxPids = ListLinuxPids;
@@ -195,6 +244,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
         private Action<int> closePidfd = fd => UnixNative.Close(fd);
         private Func<int, Tuple<int, int, int>> waitForChild;
         private Func<int, int, bool, Tuple<int, int, int>> waitPidfd = WaitLinuxPidfd;
+        private Func<Tuple<int, int>> peekLinuxChildren = PeekLinuxChildren;
         private Func<int, uint, IntPtr, int, Tuple<int, int>> waitDarwin = (kind, pid, info, options) =>
         { int result = waitid(kind, pid, info, options); return Tuple.Create(result, result < 0 ? Marshal.GetLastWin32Error() : 0); };
         public int Pid { get; private set; }
@@ -202,11 +252,13 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
         public string Isolation { get { return mac ? "macos-process-group" : "linux-process-group-subreaper"; } }
         public bool Exited { get; private set; }
         public int? ExitCode { get; private set; }
+        internal bool CandidateCleanupCensusPending { get { return candidateReapedCensus >= 0; } }
         public string Uncertainty
         {
             get
             {
                 if (uncertainty != null) return uncertainty;
+                if (CandidateCleanupCensusPending) return "candidate-cleanup-census-pending";
                 foreach (Identity value in owned.Values)
                     if (unboundSignals.Contains(Key(value))) return "macos-unbound-pid-signal-refused: " + value.Pid.ToString(CultureInfo.InvariantCulture);
                 if (mac && rootAnchorLost)
@@ -222,11 +274,46 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
             get { return new UnixProcessObservation { RootInventory = rootInventory, ExitInventory = exitInventory, WaitIdResult = waitIdResult, WaitIdPid = waitIdPid, WaitIdErrno = waitIdErrno,
                 WaitPidResult = waitPidResult, WaitPidErrno = waitPidErrno, KqueueExitStatus = kqueueExitStatus, GroupProbeErrno = groupProbeErrno, ExitCodeSource = exitCodeSource,
                 RootReserved = rootReserved, GroupSignalsSent = groupSignalsSent,
-                InventoryComplete = !inventoryIncomplete, WaitBinding = mac ? "kqueue-exit-with-waitid-WNOWAIT-reservation" : "waitid-P_PIDFD" }; }
+                InventoryComplete = !inventoryIncomplete, WaitBinding = mac ? "kqueue-exit-with-waitid-WNOWAIT-reservation" : "waitid-P_PIDFD",
+                CandidateEvents = candidateEvents.ToArray(), CandidateEventsDropped = candidateEventSequence - candidateEvents.Count,
+                CandidateCleanupWaitCensus = candidateCleanupWaitCensus,
+                CandidateCleanupWaitBinding = candidateCleanupWaitCensus.HasValue ? "waitid-P_ALL-WNOWAIT-__WALL" : null,
+                CandidateCleanupWaitResult = candidateCleanupWaitResult, CandidateCleanupWaitErrno = candidateCleanupWaitErrno }; }
         }
         private static string Key(Identity value) { return value.Pid.ToString(CultureInfo.InvariantCulture) + ":" + value.Start; }
         private static void Check(int result, string operation) { if (result != 0) throw new PlatformErrnoException(operation, result); }
         private void Unknown(string reason) { if (uncertainty == null) uncertainty = reason; }
+
+        private UnixCandidateEvent RecordCandidateEvent(Identity candidate, string stage)
+        {
+            var evidence = new UnixCandidateEvent
+            {
+                Sequence = ++candidateEventSequence, CensusGeneration = censusGeneration, Stage = stage,
+                Pid = candidate.Pid, StartIdentity = candidate.Start, ParentPid = candidate.Parent,
+                GroupId = candidate.Group, State = candidate.State
+            };
+            if (candidateEvents.Count == CandidateEventLimit) candidateEvents.Dequeue();
+            candidateEvents.Enqueue(evidence);
+            return evidence;
+        }
+
+        private static void RecordCandidateWait(UnixCandidateEvent evidence, Tuple<int, int, int> wait)
+        {
+            evidence.WaitBinding = "waitid-P_PIDFD";
+            evidence.WaitResult = wait.Item1 < 0 ? -1 : 0;
+            evidence.WaitPid = Math.Max(0, wait.Item1);
+            evidence.WaitErrno = wait.Item3;
+            if (wait.Item1 <= 0) return;
+            int signal = wait.Item2 & 127;
+            evidence.WaitSiCode = signal == 0 ? 1 : (wait.Item2 & 128) != 0 ? 3 : 2;
+            evidence.WaitStatus = signal == 0 ? (wait.Item2 >> 8) & 255 : signal;
+        }
+
+        private static UnixCandidateIdentity CandidateIdentityEvidence(Identity value)
+        {
+            return new UnixCandidateIdentity { Pid = value.Pid, StartIdentity = value.Start,
+                ParentPid = value.Parent, GroupId = value.Group, State = value.State };
+        }
 
         private void ProbePidfd()
         {
@@ -262,6 +349,13 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
 
         private bool BindIdentity(Identity expected)
         {
+            Identity current;
+            return BindIdentityWithObservation(expected, out current);
+        }
+
+        private bool BindIdentityWithObservation(Identity expected, out Identity current, bool candidate = false)
+        {
+            current = expected;
             if (mac) return false;
             if (boundPidfds.ContainsKey(Key(expected))) return true;
             try
@@ -269,6 +363,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                 Tuple<int, int> opened = openPidfd(expected.Pid);
                 if (opened.Item1 < 0)
                 {
+                    if (candidate) RecordCandidateEvent(expected, "bind-failed").PidfdOpenErrno = opened.Item2;
                     if (opened.Item2 != 3) Unknown("pidfd-open-failed: " + opened.Item2);
                     return false;
                 }
@@ -277,10 +372,24 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                 {
                     // Open first, then verify. After verification the descriptor
                     // continues to address this process even if the PID is reused.
-                    Identity current = ReadObserved(expected.Pid, true);
+                    UnixCandidateEvent evidence = null;
+                    if (candidate)
+                    {
+                        evidence = RecordCandidateEvent(expected, "bind-stat");
+                        evidence.PidfdOpenErrno = 0;
+                        current = ReadCandidateStat(evidence, expected.Pid, expected);
+                    }
+                    else current = ReadObserved(expected.Pid, true);
                     if (current == null) return false;
                     if (current.Start != expected.Start) { RetireReplacement(expected, current); return false; }
                     boundPidfds.Add(Key(expected), opened.Item1); retained = true;
+                    if (evidence != null)
+                    {
+                        evidence.Stage = "bound";
+                        evidence.ParentPid = current.Parent;
+                        evidence.GroupId = current.Group;
+                        evidence.State = current.State;
+                    }
                     return true;
                 }
                 finally { if (!retained) closePidfd(opened.Item1); }
@@ -346,7 +455,21 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                 int code = Marshal.ReadInt32(info, 8), status = Marshal.ReadInt32(info, 24);
                 if (child != pid || Marshal.ReadInt32(info, 0) != 17 || code < 1 || code > 3)
                     throw new IOException("waitid SIGCHLD ABI mismatch.");
-                return Tuple.Create(child, code == 1 ? status << 8 : status & 127, 0);
+                return Tuple.Create(child, code == 1 ? status << 8 : (status & 127) | (code == 3 ? 128 : 0), 0);
+            }
+            finally { Marshal.FreeHGlobal(info); }
+        }
+
+        private static Tuple<int, int> PeekLinuxChildren()
+        {
+            const int PAll = 0, WNoHang = 1, WExited = 4, WNowait = 0x01000000, WAll = 0x40000000;
+            IntPtr info = Marshal.AllocHGlobal(256);
+            try
+            {
+                // Include clone children and children of other threads in this
+                // supervisor. WNOWAIT preserves every child's wait status.
+                int result = waitid(PAll, 0, info, WNoHang | WExited | WNowait | WAll);
+                return Tuple.Create(result, result < 0 ? Marshal.GetLastWin32Error() : 0);
             }
             finally { Marshal.FreeHGlobal(info); }
         }
@@ -423,28 +546,71 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
             finally { Marshal.FreeHGlobal(buffer); }
         }
 
+        private static string ReadLinuxStat(int pid)
+        {
+            // Keep the kernel errno before .NET can map EACCES/EPERM or ESRCH
+            // to an exception that loses the original value.
+            string path = "/proc/" + pid.ToString(CultureInfo.InvariantCulture) + "/stat";
+            int fd, errno;
+            do
+            {
+                fd = openat(-100, path, 0x80000, 0); // AT_FDCWD, O_RDONLY | O_CLOEXEC
+                errno = fd < 0 ? Marshal.GetLastWin32Error() : 0;
+            } while (errno == 4);
+            if (fd < 0) throw new PlatformErrnoException("proc-stat-open", errno);
+            using (var stat = new SafeFd(fd))
+            {
+                // procfs emits stat as a single record, well under one page.
+                var bytes = new byte[4096];
+                long length;
+                do
+                {
+                    length = read(stat, bytes, new UIntPtr((uint)bytes.Length)).ToInt64();
+                    errno = length < 0 ? Marshal.GetLastWin32Error() : 0;
+                } while (errno == 4);
+                if (length < 0) throw new PlatformErrnoException("proc-stat-read", errno);
+                if (length == bytes.Length) throw new IOException("Oversized proc stat identity.");
+                return Encoding.UTF8.GetString(bytes, 0, (int)length);
+            }
+        }
+
         private Identity Read(int pid)
         {
+            int? errno;
+            return ReadWithStatErrno(pid, out errno);
+        }
+
+        private Identity ReadWithStatErrno(int pid, out int? errno)
+        {
+            errno = null;
             if (!mac)
             {
                 string value;
                 try { value = readStat(pid); }
-                catch (FileNotFoundException) { return null; }
-                catch (DirectoryNotFoundException) { return null; }
+                catch (PlatformErrnoException ex)
+                {
+                    errno = ex.Errno;
+                    if (ex.Errno == 2 || ex.Errno == 3) return null;
+                    throw;
+                }
+                catch (FileNotFoundException) { errno = 2; return null; }
+                catch (DirectoryNotFoundException) { errno = 2; return null; }
                 catch (IOException ex)
                 {
                     // .NET Unix uses raw errno for some read failures; some runtimes
                     // encode it as HRESULT_FROM_WIN32. Classify only ENOENT/ESRCH.
-                    if (ex.HResult == 2 || ex.HResult == 3 || ex.HResult == unchecked((int)0x80070002) || ex.HResult == unchecked((int)0x80070003)) return null;
+                    if (ex.HResult == 2 || ex.HResult == 3 || ex.HResult == unchecked((int)0x80070002) || ex.HResult == unchecked((int)0x80070003))
+                    { errno = ex.HResult & 0xffff; return null; }
                     throw;
                 }
+                errno = 0;
                 // comm may contain spaces, ')' or newlines. Fields after the LAST ')'
                 // begin at state (field 3); starttime is field 22, offset 19.
                 int end = value.LastIndexOf(')');
                 if (end < 0) throw new IOException("Malformed proc stat identity.");
                 string[] fields = value.Substring(end + 2).Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
                 if (fields.Length < 20) throw new IOException("Truncated proc stat identity.");
-                return new Identity { Pid = pid, Parent = Int32.Parse(fields[1], CultureInfo.InvariantCulture), Group = Int32.Parse(fields[2], CultureInfo.InvariantCulture), Start = fields[19], Zombie = fields[0] == "Z" || fields[0] == "X" };
+                return new Identity { Pid = pid, Parent = Int32.Parse(fields[1], CultureInfo.InvariantCulture), Group = Int32.Parse(fields[2], CultureInfo.InvariantCulture), Start = fields[19], State = fields[0], Zombie = fields[0] == "Z" || fields[0] == "X" };
             }
             byte[] info = readBsdInfo(pid);
             if (info == null) return null;
@@ -506,17 +672,47 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
 
         private Identity ReadObserved(int pid, bool required)
         {
-            try { return Read(pid); }
+            int? errno;
+            return ReadObservedWithStatErrno(pid, required, out errno);
+        }
+
+        private Identity ReadObservedWithStatErrno(int pid, bool required, out int? errno)
+        {
+            errno = null;
+            try { return ReadWithStatErrno(pid, out errno); }
             catch (UnauthorizedAccessException) { }
             catch (PlatformErrnoException ex) { if (ex.Errno != 1 && ex.Errno != 13) throw; }
             if (required) { unreadable.Add(pid); Unknown("owned-process-inventory-permission-denied: " + pid.ToString(CultureInfo.InvariantCulture)); }
             return null;
         }
 
+        private Identity ReadCandidateStat(UnixCandidateEvent evidence, int pid, Identity expected)
+        {
+            int? errno = null;
+            evidence.StatClassification = "error";
+            try
+            {
+                Identity current = ReadObservedWithStatErrno(pid, true, out errno);
+                if (current == null)
+                    evidence.StatClassification = errno == 2 || errno == 3 ? "absent" : "denied";
+                else
+                {
+                    evidence.StatClassification = current.Start == expected.Start ? "same-identity" : "replacement";
+                    evidence.Observed = CandidateIdentityEvidence(current);
+                }
+                return current;
+            }
+            finally { evidence.StatErrno = errno; }
+        }
+
         private Dictionary<int, Identity> Snapshot()
         {
             unreadable.Clear();
             var pids = new HashSet<int>(mac ? listDarwinPids(4, effectiveUid()) : listLinuxPids());
+            // After a candidate is reaped, an unreadable PID could be a newly
+            // adopted descendant outside the root group. Its stat is required
+            // until a later census verifies adoption and completes successfully.
+            bool verifyCandidateCleanup = candidateReapedCensus >= 0;
             // The UID census is a discovery aid, never proof that an owned PID exited.
             // An owned process can change credentials or be omitted by a racing census.
             foreach (int pid in owned.Keys) pids.Add(pid);
@@ -524,7 +720,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
             var result = new Dictionary<int, Identity>();
             foreach (int pid in pids)
             {
-                Identity value = ReadObserved(pid, owned.ContainsKey(pid) || pid == supervisor);
+                Identity value = ReadObserved(pid, verifyCandidateCleanup || owned.ContainsKey(pid) || pid == supervisor);
                 if (value != null) result[pid] = value;
             }
             if (mac && Pid > 0)
@@ -723,7 +919,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
         private void CleanupFailedStart(TimeSpan timeout)
         {
             startupSignalsSent = 0;
-            if (Pid <= 0 || (rootReaped && owned.Count == 0)) return;
+            if (Pid <= 0 || (rootReaped && owned.Count == 0 && candidateReapedCensus < 0)) return;
             if (String.IsNullOrEmpty(StartIdentity)) { Unknown("startup-identity-unavailable"); return; }
             try
             {
@@ -741,7 +937,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                         // census. Terminate those bindings before attempting to reap.
                         startupSignalsSent += Signal(true);
                         ReapBoundAfterInventoryFailure();
-                        if (rootReaped && owned.Count == 0) return; // final receipt also probes the group
+                        if (rootReaped && owned.Count == 0 && (candidateReapedCensus < 0 || uncertainty != null)) return;
                         if (watch.Elapsed >= timeout) return;
                         Thread.Sleep(10);
                     } while (true);
@@ -884,6 +1080,8 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
             Identity ownedRoot, actualRoot;
             bool anchor = !rootReaped && !rootGroupLost && owned.TryGetValue(Pid, out ownedRoot) &&
                 (rootReserved || (last.TryGetValue(Pid, out actualRoot) && actualRoot.Start == ownedRoot.Start && actualRoot.Group == Pid));
+            var unattributed = new Dictionary<int, string>();
+            var reapedCandidates = new HashSet<int>();
             bool changed;
             do
             {
@@ -897,28 +1095,65 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                     {
                         if (!mac)
                         {
-                            if (!BindIdentity(value)) continue;
-                            // Bind the candidate first; only then check that the
-                            // original authority still exists. A reused root/group
-                            // or parent PID cannot authorize this acquired identity.
-                            int authorityFd; bool attributed = false;
-                            Identity root;
-                            if (value.Group == Pid && owned.TryGetValue(Pid, out root) && boundPidfds.TryGetValue(Key(root), out authorityFd))
-                                attributed = sendPidfdSignal(authorityFd, 0) == 0;
-                            if (!attributed && descendant && boundPidfds.TryGetValue(Key(parent), out authorityFd))
-                                attributed = sendPidfdSignal(authorityFd, 0) == 0;
-                            if (!attributed)
+                            // The census only nominates candidates. Follow the
+                            // relationship observed when binding the candidate.
+                            // A parent may have exited while we were binding it.
+                            UnixCandidateEvent nomination = RecordCandidateEvent(value, "nominated");
+                            int nominator = descendant ? value.Parent : Pid;
+                            nomination.AnchorPid = nominator;
+                            nomination.Result = descendant ? "parent" : "root-group";
+                            Identity observedAnchor;
+                            if (last.TryGetValue(nominator, out observedAnchor))
+                                nomination.Observed = CandidateIdentityEvidence(observedAnchor);
+                            Identity current;
+                            if (!BindIdentityWithObservation(value, out current, true)) continue;
+                            string attributionFailure;
+                            bool attributed = false, reaped;
+                            try
                             {
-                                int candidateFd = boundPidfds[Key(value)]; boundPidfds.Remove(Key(value)); closePidfd(candidateFd);
-                                Unknown("owned-attribution-lost: " + value.Pid); continue;
+                                attributionFailure = ConfirmLinuxCandidateAttribution(ref current, anchor, out reaped);
+                                attributed = attributionFailure == null && !reaped;
                             }
+                            finally
+                            {
+                                if (!attributed)
+                                {
+                                    string candidateKey = Key(value);
+                                    int candidateFd = boundPidfds[candidateKey];
+                                    boundPidfds.Remove(candidateKey);
+                                    closePidfd(candidateFd);
+                                }
+                            }
+                            if (reaped)
+                            {
+                                // This census started before the proof. A later
+                                // census must also account for newly adopted children.
+                                candidateReapedCensus = censusGeneration;
+                                reapedCandidates.Add(value.Pid);
+                                unattributed.Remove(value.Pid);
+                                last.Remove(value.Pid);
+                                continue;
+                            }
+                            if (!attributed) { unattributed[value.Pid] = attributionFailure; continue; }
+                            unattributed.Remove(value.Pid);
+                            last[value.Pid] = current;
+                            owned.Add(value.Pid, current); changed = true; continue;
                         }
                         owned.Add(value.Pid, value); changed = true;
                     }
                 }
             } while (changed);
+            foreach (var candidate in unattributed)
+                Unknown("owned-attribution-lost: " + candidate.Key.ToString(CultureInfo.InvariantCulture) + " (" + candidate.Value + ")");
             foreach (Identity value in last.Values)
             {
+                // A census is not atomic. A child of a just-reaped candidate can
+                // still appear under its old PPID and outside the owned group.
+                if (reapedCandidates.Contains(value.Parent) && !owned.ContainsKey(value.Pid) && !baseline.Contains(Key(value)))
+                {
+                    RecordCandidateEvent(value, "descendant-unconfirmed").AnchorPid = value.Parent;
+                    Unknown("candidate-descendant-unconfirmed: " + value.Pid.ToString(CultureInfo.InvariantCulture));
+                }
                 if (!mac && value.Parent == supervisor && !owned.ContainsKey(value.Pid) && !baseline.Contains(Key(value)))
                     Unknown("unattributed-adopted-child: " + value.Pid.ToString(CultureInfo.InvariantCulture));
                 // Darwin promises group cleanup and tracking of observed owned
@@ -961,6 +1196,12 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                     }
                     Tuple<int, int, int> wait = waitForChild(value.Pid);
                     if (value.Pid == Pid) { waitPidResult = wait.Item1; waitPidErrno = wait.Item3; }
+                    else if (!mac)
+                    {
+                        UnixCandidateEvent evidence = RecordCandidateEvent(value, "owned-reap");
+                        RecordCandidateWait(evidence, wait);
+                        evidence.Result = wait.Item1 == value.Pid ? "reaped" : "unconfirmed";
+                    }
                     if (wait.Item1 == value.Pid)
                     {
                         ForgetOwned(value.Pid); last.Remove(value.Pid);
@@ -976,6 +1217,93 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                     else if (wait.Item1 < 0 && wait.Item3 != 4) Unknown("owned-waitpid-failed: " + wait.Item3); // EINTR retries next poll
                 }
             }
+            if (candidateReapedCensus >= 0 && candidateReapedCensus < censusGeneration &&
+                rootReaped && owned.Count == 0 && !inventoryIncomplete && unreadable.Count == 0 && uncertainty == null)
+            {
+                // After the root is reaped, a surviving descendant must still
+                // have a direct ancestor (or be a direct child) under this
+                // subreaper. A procfs census can miss that child across forks,
+                // reparenting or visibility restrictions. Only the kernel's
+                // ECHILD result establishes that there are no children left.
+                Tuple<int, int> wait = peekLinuxChildren();
+                candidateCleanupWaitCensus = censusGeneration;
+                candidateCleanupWaitResult = wait.Item1;
+                candidateCleanupWaitErrno = wait.Item2;
+                if (wait.Item1 == -1 && wait.Item2 == 10) candidateReapedCensus = -1;
+            }
+        }
+
+        private string ConfirmLinuxCandidateAttribution(ref Identity candidate, bool rootGroupAnchored, out bool reaped)
+        {
+            reaped = false;
+            if (HasLinuxCandidateAnchor(candidate, rootGroupAnchored)) return null;
+
+            // The parent can exit after we sample the candidate's PPID but
+            // before we validate that parent. Retry against the same pidfd and
+            // a fresh relationship. Adoption by the supervisor alone proves
+            // neither ownership nor cleanup.
+            UnixCandidateEvent evidence = RecordCandidateEvent(candidate, "candidate-recheck");
+            Identity refreshed = ReadCandidateStat(evidence, candidate.Pid, candidate);
+            if (refreshed == null)
+            {
+                if (unreadable.Contains(candidate.Pid)) return "candidate-unreadable";
+                if (evidence.StatClassification == "absent")
+                    reaped = ConfirmCandidateAlreadyReaped(candidate);
+                return reaped ? null : "candidate-no-longer-observed";
+            }
+            if (refreshed.Start != candidate.Start) return "candidate-start-identity-changed";
+            int errno = sendPidfdSignal(boundPidfds[Key(candidate)], 0);
+            evidence.PidfdProbeErrno = errno;
+            if (errno != 0) return "candidate-pidfd-probe-errno=" + errno.ToString(CultureInfo.InvariantCulture);
+            candidate = refreshed;
+            if (HasLinuxCandidateAnchor(candidate, rootGroupAnchored)) return null;
+            return "no-verified-anchor, parent=" + candidate.Parent.ToString(CultureInfo.InvariantCulture) +
+                ", group=" + candidate.Group.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private bool ConfirmCandidateAlreadyReaped(Identity candidate)
+        {
+            // Keep the original binding through both probes. WNOWAIT observes
+            // exit without consuming another waiter's status. ECHILD alone only
+            // describes waitability. Require ESRCH on this exact pidfd as well
+            // as the caller's explicit stat absence before retiring the row.
+            int fd = boundPidfds[Key(candidate)];
+            UnixCandidateEvent evidence = RecordCandidateEvent(candidate, "exit-probe");
+            int errno = sendPidfdSignal(fd, 0);
+            evidence.PidfdProbeErrno = errno;
+            Tuple<int, int, int> wait = waitPidfd(candidate.Pid, fd, true);
+            RecordCandidateWait(evidence, wait);
+            bool reaped = errno == 3 && wait.Item1 == -1 && wait.Item3 == 10;
+            evidence.Result = reaped ? "externally-reaped" : wait.Item1 == candidate.Pid ? "exited" : "unconfirmed";
+            return reaped;
+        }
+
+        private bool HasLinuxCandidateAnchor(Identity candidate, bool rootGroupAnchored)
+        {
+            return (rootGroupAnchored && candidate.Group == Pid && HasLinuxAttributionAnchor(candidate, Pid, true)) ||
+                HasLinuxAttributionAnchor(candidate, candidate.Parent, false);
+        }
+
+        private bool HasLinuxAttributionAnchor(Identity candidate, int pid, bool requireRootGroup)
+        {
+            UnixCandidateEvent evidence = RecordCandidateEvent(candidate, "anchor-recheck");
+            evidence.AnchorPid = pid;
+            Identity expected; int fd;
+            if (!owned.TryGetValue(pid, out expected) || !boundPidfds.TryGetValue(Key(expected), out fd))
+            {
+                evidence.Result = "unbound";
+                return false;
+            }
+            Identity current = ReadCandidateStat(evidence, pid, expected);
+            if (current == null || current.Start != expected.Start || (requireRootGroup && current.Group != Pid))
+            {
+                evidence.Result = "unverified";
+                return false;
+            }
+            int errno = sendPidfdSignal(fd, 0);
+            evidence.PidfdProbeErrno = errno;
+            evidence.Result = errno == 0 ? "verified" : "unverified";
+            return errno == 0;
         }
 
         private void RetireReplacement(Identity expected, Identity actual)

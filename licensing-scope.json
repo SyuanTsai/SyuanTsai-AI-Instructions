@@ -192,7 +192,19 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "RCA-OUT-OF-SCOPE.md",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "RCA-REPORT.md",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "SYP-794-CI216-RESULT.md",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "SYP-794-FIX2-RESULT.md",
       "license": "Apache-2.0"
     },
     {
