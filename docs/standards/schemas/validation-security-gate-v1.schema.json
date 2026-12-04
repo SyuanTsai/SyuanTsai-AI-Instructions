@@ -267,7 +267,64 @@
                     "GroupSignalsSent": {
                       "type": "integer",
                       "minimum": 0
-                    }
+                    },
+                    "CandidateEvents": {
+                      "type": "array",
+                      "maxItems": 256,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "Sequence", "CensusGeneration", "Stage", "Result", "Pid", "StartIdentity",
+                          "ParentPid", "GroupId", "State", "AnchorPid", "Observed", "StatClassification",
+                          "StatErrno", "PidfdOpenErrno", "PidfdProbeErrno", "WaitBinding", "WaitResult",
+                          "WaitPid", "WaitErrno", "WaitSiCode", "WaitStatus"
+                        ],
+                        "properties": {
+                          "Sequence": {"type": "integer", "minimum": 1},
+                          "CensusGeneration": {"type": "integer", "minimum": 0},
+                          "Stage": {
+                            "enum": ["nominated", "bind-failed", "bind-stat", "bound", "candidate-recheck", "anchor-recheck", "exit-probe", "descendant-unconfirmed", "owned-reap"]
+                          },
+                          "Result": {
+                            "enum": [null, "parent", "root-group", "unbound", "unverified", "verified", "externally-reaped", "exited", "reaped", "unconfirmed"]
+                          },
+                          "Pid": {"type": "integer", "minimum": 1},
+                          "StartIdentity": {"type": "string", "minLength": 1},
+                          "ParentPid": {"type": "integer", "minimum": 0},
+                          "GroupId": {"type": "integer", "minimum": 0},
+                          "State": {"type": "string", "minLength": 1},
+                          "AnchorPid": {"type": ["integer", "null"], "minimum": 0},
+                          "Observed": {
+                            "type": ["object", "null"],
+                            "additionalProperties": false,
+                            "required": ["Pid", "StartIdentity", "ParentPid", "GroupId", "State"],
+                            "properties": {
+                              "Pid": {"type": "integer", "minimum": 1},
+                              "StartIdentity": {"type": "string", "minLength": 1},
+                              "ParentPid": {"type": "integer", "minimum": 0},
+                              "GroupId": {"type": "integer", "minimum": 0},
+                              "State": {"type": "string", "minLength": 1}
+                            }
+                          },
+                          "StatClassification": {"enum": [null, "error", "absent", "denied", "same-identity", "replacement"]},
+                          "StatErrno": {"type": ["integer", "null"], "minimum": 0},
+                          "PidfdOpenErrno": {"type": ["integer", "null"], "minimum": 0},
+                          "PidfdProbeErrno": {"type": ["integer", "null"], "minimum": 0},
+                          "WaitBinding": {"enum": [null, "waitid-P_PIDFD"]},
+                          "WaitResult": {"enum": [null, -1, 0]},
+                          "WaitPid": {"type": ["integer", "null"], "minimum": 0},
+                          "WaitErrno": {"type": ["integer", "null"], "minimum": 0},
+                          "WaitSiCode": {"enum": [null, 1, 2, 3]},
+                          "WaitStatus": {"type": ["integer", "null"], "minimum": 0, "maximum": 255}
+                        }
+                      }
+                    },
+                    "CandidateEventsDropped": {"type": "integer", "minimum": 0},
+                    "CandidateCleanupWaitCensus": {"type": ["integer", "null"], "minimum": 0},
+                    "CandidateCleanupWaitBinding": {"enum": [null, "waitid-P_ALL-WNOWAIT-__WALL"]},
+                    "CandidateCleanupWaitResult": {"enum": [null, -1, 0]},
+                    "CandidateCleanupWaitErrno": {"type": ["integer", "null"], "minimum": 0}
                   }
                 }
               ]

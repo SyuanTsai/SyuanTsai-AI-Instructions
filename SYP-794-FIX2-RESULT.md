@@ -1,5 +1,30 @@
 # SYP-794 FIX2 下游 consumer gate 準備穩定性
 
+## 第 11 次修正 · PR #217 Linux Core shard 02 收據 schema
+
+`InterT20_preparation_preserves_streams_exit_and_ownership_receipt` 在準備階段驗證 `processOwnership` 時，拒絕了第 9、10 次修正新增的六個 `cleanup.UnixObservation` 欄位。
+
+- 在 `preparationProcessOwnership` 補齊候選事件陣列、捨棄計數與四個等待欄位。陣列上限為 256，事件與巢狀程序身分各自列出固定欄位並拒絕未知欄位。事件種類、結果、stat 分類及 wait binding 採用 runtime 實際輸出值。等待結果限於 `null`、`-1`、`0`。
+- 新欄位可省略，以保留舊版觀測收據的相容性。Windows Job 及 Unix 的隔離能力條件沿用原 schema。
+- Core 與完整驗證的 `processOwnership` 是另一組一致的 schema，已接受包含新欄位的 `UnixObservation`。Shard runner 的 `executor-outcome.json` 讀取執行結果，`*.process.json` 讀取狀態與錯誤，兩者均未套用準備收據 schema。未找到須同步的 schema 副本或內容雜湊釘選，既有 `licensing-scope.json` 路徑與授權項目適用。
+
+### 本機離線驗證
+
+- `Test-Json` 修正前重現新版 Linux 與 macOS 收據遭拒。修正後 21 項合成案例均符合預期，涵蓋 Windows Job、舊版 Linux、空事件與 null 等待欄位、含候選事件與 `ECHILD` 的 Linux 收據，以及未知欄位、錯誤型別、非法等待結果、超出事件上限與隔離能力不符的負例。
+- Windows 實際 Job 收據通過同一 schema。子程序使用 `Write-Output` 和 `Write-Error` 驗證 stdout、stderr 與退出碼 23。
+- Core 與完整驗證 schema 均通過含候選事件的 Linux 合成收據。Gate descriptor 通過 schema 驗證，相關 Pester 契約與 validator 實體收據測試通過 3/3，licensing scope 通過 5/5，Unix Core aggregate 通過 18/18。
+
+### 已知限制
+
+- WSL 回報 `Wsl/E_ACCESSDENIED`。Linux Core shard 02 的實機驗證仍待 Linux CI。
+- Windows 沙箱限制子程序呼叫 `[Console]`，既有 `InterT20` 在 stdout 斷言停止。同組的 `InterT10` 與 `InterT30` 通過。另以實際 Windows Job 收據完成 schema 驗證。
+- Unix Core shard 測試通過 18/19。實體 executor 案例 `UnitT06` 在 Windows 沙箱的 `prepare-executor` 階段缺少 `owned-process` 能力。
+
+### 變更檔案
+
+- `docs/standards/schemas/validation-security-gate-v1.schema.json`
+- `SYP-794-FIX2-RESULT.md`
+
 ## 第 10 次修正 · Linux 清理輪詢提前停止
 
 - `OwnedProcessLease.Stop()` 檢查 Linux 候選回收清冊是否仍待確認。即使 `RemainingPids` 已空，`waitid(P_ALL)` 回傳 `(0,0)` 時仍繼續輪詢。在程序清理期限 `processUntil` 前取得 `ECHILD` 可解除待確認狀態。期限屆滿時若清冊仍待確認，收據維持 `CleanedUp=false` 與 `candidate-cleanup-census-pending`。期限後取得的 `ECHILD` 仍會寫入最後一次探測的診斷欄位。
