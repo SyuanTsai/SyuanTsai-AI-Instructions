@@ -3244,7 +3244,7 @@ function Merge-StandardValidationProcessStderr {
 function Initialize-StandardValidationPlatformRuntime {
     if ($null -ne (Get-Variable StandardValidationPlatformBinding -Scope Script -ErrorAction SilentlyContinue)) { return }
     $manifestPath = Join-Path $PSScriptRoot 'platform-runtime.psd1'
-    $pin = 'c7b2632a203f8386cfc7f5271a44fcc105e4872aff62409b3eb825f07e886562'
+    $pin = '5d93af3fb29ce81a359179257e8dff273149a2bc7b87b15b29b2c8b48a17b9ae'
     $canonicalHash = {
         param([string]$Path)
         $bytes = [IO.File]::ReadAllBytes($Path)

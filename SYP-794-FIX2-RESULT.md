@@ -1,5 +1,62 @@
 # SYP-794 FIX2 下游 consumer gate 準備穩定性
 
+## 第 10 次修正 · Linux 清理輪詢提前停止
+
+- `OwnedProcessLease.Stop()` 檢查 Linux 候選回收清冊是否仍待確認。即使 `RemainingPids` 已空，`waitid(P_ALL)` 回傳 `(0,0)` 時仍繼續輪詢。在程序清理期限 `processUntil` 前取得 `ECHILD` 可解除待確認狀態。期限屆滿時若清冊仍待確認，收據維持 `CleanedUp=false` 與 `candidate-cleanup-census-pending`。期限後取得的 `ECHILD` 仍會寫入最後一次探測的診斷欄位。
+- 在 `Stop()` 的停止條件檢查待確認狀態，讓收據在沒有觀測到剩餘程序時仍可回報空的 `RemainingPids`。`CleanedUp` 仍依第 9 次的清冊、歸屬、剩餘程序與 capture 條件判定。兩份原生來源變更對應的 runtime 清冊、四個入口的 manifest 信任錨點與 v3 bundle 範例已同步更新。
+- pidfd 替身無法驗證探測與關閉的先後，詳見 [KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md)。
+
+### 本機離線驗證
+
+- 審查修正前，Pester 6.2.0 的 `UnitT267` 為 15/16。唯一失敗的新案例讓迴圈最後一次探測維持 `(0,0)`，再於期限後的最後一次探測回傳 `ECHILD`，重現 `CleanedUp=true` 的錯誤放行。修正後 `UnitT267` 與 `UnitT268` 共 17/17 通過。三次 `(0,0)` 後在期限內取得 `ECHILD` 時清理成功。持續 `(0,0)` 或只在期限後取得 `ECHILD` 時，收據保留清理失敗。
+- Pester 4.10.1 的 Unix 程序觀測群組通過 72/72，含第 9 次既有 69 項與本次新增的三項期限案例。Windows 沙箱禁止建立測試登錄機碼，本機測試停用 Pester TestRegistry。第 10 次修正早期曾在並行執行時遇到既有 `UnitT285` 的 150 ms 清理預算逾時，該案例在當時重跑與本次審查修正後的 72 項驗證均通過。
+- Runtime bundle 合約通過 280/280，Unix Core aggregate 通過 18/18，licensing scope 通過 5/5。Unix Core shard 通過 18/19，`UnitT06` 的實體 executor 在 Windows 沙箱於 `prepare-executor` 回報缺少 `owned-process` 能力，與第 9 次結果相同。
+- 6 個 PowerShell 檔案語法、原生程式編譯及 source fingerprint、16 項 runtime 與 18 項 bundle 清冊雜湊、bundle 摘要、4 個 manifest 信任錨點及 `git diff --check` 均通過。
+- Windows 離線驗證透過 syscall 替身模擬 Linux 清理時序。真實 Linux 核心的 pidfd、subreaper 與回收時序仍待 Linux runner 驗證。
+
+### 變更檔案
+
+**未提交。** Git 無法建立 `.git/worktrees/fix2/index.lock`，回報 `Permission denied`。以下 11 個檔案留在 `fix2` 工作樹，HEAD 為 `f1235674`。
+
+- 清理輪詢與回歸測試為 `scripts/platform/OwnedProcess.cs`、`scripts/platform/UnixProcess.cs`、`tests/platform-runtime.Tests.ps1`。
+- Runtime 清冊與 bundle 範例為 `scripts/platform-runtime.psd1`、`catalog/examples/runtime-bundle-v3.example.json`。
+- Manifest 信任錨點為 `scripts/Invoke-PesterShardProcess.ps1`、`scripts/Invoke-StandardValidation.ps1`、`scripts/StandardSemanticBridge.psm1`、`scripts/install-ai-instructions-bootstrap.ps1`。
+- 交付紀錄為 `SYP-794-FIX2-RESULT.md`、`KNOWN-LIMITATIONS.md`。
+
+## 第 9 次修正 · Linux Core shard 01、04
+
+PR #217 的兩個 shard 分別通過 104/104 與 20/20，根程序均以 0 結束並已回收。兩份 PR 收據在候選消失後記錄 `owned-attribution-lost (candidate-no-longer-observed)`，對照的 main 收據均完成。歷史資料缺少候選的 pidfd 與 waitid 觀測，無法確認當時由誰回收。
+
+- Linux 複查候選 stat 明確回報不存在時，保留原先以 PID 和 start identity 核對過的 pidfd，執行 signal 0 與非回收的 `waitid(P_PIDFD, WNOWAIT)`。同一 pidfd 分別回報 `ESRCH` 和 `ECHILD`，才以該候選已由其他等待者回收處理。可回收的自家子程序仍由既有歸屬驗證和原 pidfd 等待路徑處理。
+- 存取拒絕、PID 重用、pidfd 狀態不明、清冊失敗或後代歸屬不明仍會使清理失敗。候選的原 pidfd 證明已回收後，必須完成後續清冊及歸屬、接管與回收檢查。根程序已回收且追蹤清空後，再由 Linux subreaper 呼叫 `waitid(P_ALL, WEXITED | WNOHANG | WNOWAIT | __WALL)`，只有 `ECHILD` 才解除 `candidate-cleanup-census-pending`。這項探測保留任何子程序的等待狀態，並獨立於 `/proc` 的可見性。若先列到 A、讀 stat 前 A 已回收，B 在下一輪才可見且拒讀，待確認狀態會保留到拒讀被記錄。若 B 一直被 `hidepid=2` 隱藏，核心仍看到子程序或無法確認時，收據會拒絕接受清理。
+- `cleanup.UnixObservation.CandidateEvents` 保存最近 256 筆帶序號和清冊代次的事件，涵蓋提名、綁定、權威複查、stat 消失、pidfd 探測、退出及回收。欄位包含 PID、start identity、PPID、PGID、程序狀態、stat 分類和原始 errno，以及 pidfd 和 waitid 的結果。`CandidateEventsDropped` 記錄截斷數。`CandidateCleanupWaitCensus`、`CandidateCleanupWaitBinding`、`CandidateCleanupWaitResult` 與 `CandidateCleanupWaitErrno` 記錄最後一次 subreaper 探測的清冊代次、等待方式、回傳值與 errno。證據隨 `*.process.json` 進入 Unix Core shard artifact，僅收錄程序身分與 syscall 欄位。
+
+### 本機離線驗證
+
+- 本輪先以修正前的工作樹重現 A 消失後 B 才列出且 stat 拒讀、B 全程不可見，以及 subreaper 探測遭拒。三種情況原本都回報 `CleanedUp=true`。修正後，Unix 程序觀測群組在 Pester 4.10.1 通過 69/69，`UnitT267` 與 `UnitT268` 在 Pester 6.2.0 定向通過 14/14。三項負例皆維持清理失敗，原候選已回收且核心確認無子程序的正例通過。
+- 本輪核對 6 個 PowerShell 檔案語法、16 項 runtime 與 18 項 bundle 清冊雜湊、bundle 摘要、4 個 manifest 信任錨點及原生程式編譯與 source fingerprint，均通過。
+
+- 本輪 runtime bundle 合約通過 280/280、Unix Core aggregate 18/18、licensing scope 5/5。Unix Core shard 為 18/19，實體 executor 的 `UnitT06` 在 Windows 沙箱於 `prepare-executor` 缺少 `owned-process` 能力。WSL 回報 `Wsl/E_ACCESSDENIED`，真實 Linux pidfd、reparent、回收與 hidepid 時序仍待 Linux CI。
+
+前次驗證紀錄
+
+- 審查重跑以原第 9 次工作樹重現 `late-descendant-denied`，收據錯誤回報 `CleanedUp=true`。修正後，Unix 程序觀測群組在 Pester 4.10.1 通過 66/66，`UnitT267` 與 `UnitT268` 另在 Pester 6.2.0 定向通過 11/11。新增的兩項案例驗證後續清冊首次出現的 PID 在 stat 遭拒與可讀但歸屬未確認時均擋下。既有外部回收正例仍在完成後續清冊後通過。
+- 審查後以 Pester 4.10.1 重跑 runtime bundle 合約通過 280/280、Unix Core aggregate 18/18、licensing scope 5/5。Unix Core shard 為 18/19，唯一失敗的 `UnitT06` 仍在 `prepare-executor` 遇到 Windows 沙箱缺少 `owned-process` 能力。平台 native closure、6 個 PowerShell 檔案語法、16 項 runtime 與 18 項 bundle 清冊雜湊、bundle 摘要、native source fingerprint、4 個 manifest 信任錨點及 `git diff --check` 通過。
+- 以 `f1235674` 的 runtime 重跑新增測試，55 項既有案例通過，9 項新增案例失敗。其中外部回收正例重現 `owned-attribution-lost (candidate-no-longer-observed)`。
+- 原第 9 次版本的 Unix 程序觀測群組通過 64/64，其中 9 項為當時新增。案例覆蓋已由其他等待者回收、原父回收但候選未確認、stat 拒絕、後代未確認、PID 重用、pidfd 拒絕、仍可等待的退出、waitid 狀態不明，以及事件上限和已驗證子程序的回收證據。
+- Runtime bundle 合約通過 280/280，Unix Core shard 替身案例通過 18/18，Unix Core aggregate 通過 18/18，licensing scope 通過 5/5。Shard runner 的實體 executor 案例 `UnitT06` 在 Windows 沙箱於 `prepare-executor` 階段遇到 `owned-process` 能力不可用，整檔為 18/19。以 `f1235674` 定向重跑亦出現相同能力錯誤。
+- 平台 native closure 編譯、16 項 runtime 清冊雜湊、18 項 bundle 清冊雜湊、bundle 摘要、native source fingerprint、四個入口的 manifest 信任錨點、PowerShell 語法及 `git diff --check` 均通過。
+- 真實 Linux 核心上的 pidfd、reparent 與回收時序，以及 PR #217 shard 01、04 的整檔清理驗收，仍待 Linux CI。本機 Windows 驗證使用可重現上述時序的 syscall 替身。
+
+### 變更檔案
+
+**未提交。** 第 9 次原執行嘗試建立 `.git/worktrees/fix2/index.lock` 時被沙箱拒絕。下列 10 個檔案均留在 `fix2` 工作樹，HEAD 為 `f1235674`。
+
+- 候選探測、收據與測試為 `scripts/platform/UnixProcess.cs`、`tests/platform-runtime.Tests.ps1`。
+- Runtime 清冊與 bundle 範例為 `scripts/platform-runtime.psd1`、`catalog/examples/runtime-bundle-v3.example.json`。
+- Manifest 信任錨點為 `scripts/Invoke-PesterShardProcess.ps1`、`scripts/Invoke-StandardValidation.ps1`、`scripts/StandardSemanticBridge.psm1`、`scripts/install-ai-instructions-bootstrap.ps1`。
+- 交付紀錄為 `SYP-794-FIX2-RESULT.md`、`KNOWN-LIMITATIONS.md`。
+
 ## 第 8 次修正 · Linux Core shard 01
 
 ### CI 證據與根因

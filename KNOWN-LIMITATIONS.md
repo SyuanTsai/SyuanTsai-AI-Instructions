@@ -14,6 +14,14 @@
 
 ## SYP-794 FIX2
 
+| 限制 | 重現 | 影響及範圍 |
+| --- | --- | --- |
+| 本機只能模擬 Linux 候選程序消失、回收與後代接管的時序。 | 在 Windows 離線沙箱執行 `UnitT267` 的 syscall 替身，覆蓋 A 消失後 B 才出現、以及 B 全程被 `hidepid=2` 隱藏的觀測。沙箱的 WSL 查詢回報 `Wsl/E_ACCESSDENIED`。 | 本機已驗證收據和清理判定。真實 Linux 核心的 `/proc`、pidfd、subreaper 和回收時序，以及 PR #217 shard 01、04 的實體清理結果，仍待 Linux runner 驗證。 |
+| 候選已回收後，後續清冊和 subreaper 探測皆須能確認清理。 | 讓後續清冊的新 PID 讀取 stat 時回報 `EACCES` 或 `EPERM`，或在同一 supervisor 留下一個無關子程序。 | 拒讀或子程序仍存在時，清理維持失敗，即使程序與 workload 無關。這項保守判定只適用於候選已證明由其他等待者回收，且後代清理仍待確認的路徑。 |
+| 長時間執行的收據保留最近 256 筆候選事件。 | 在同一 lease 中產生超過 256 筆提名、綁定和權威複查事件，或執行 `UnitT268`。 | 較早事件會被捨棄，`CandidateEventsDropped` 顯示捨棄數。診斷的容量上限獨立於程序歸屬與清理判定。 |
+| Windows 沙箱缺少實體 shard executor 的 `owned-process` 能力。 | 執行 `unix-core-shard.Tests.ps1` 的 `UnitT06_runs_two_files_through_the_real_executor`。兩個 fixture 均在 `prepare-executor` 結束。 | 本機無法驗證實際子程序啟動與逐檔收據的整合。18 個 shard runner 替身案例通過，Linux 程序判定由 syscall 回歸涵蓋。 |
+| pidfd 替身對同一 PID 回傳相同 fd，關閉後的探測也未回傳 `EBADF`。 | `tests/platform-runtime.Tests.ps1` 第 1116、1124 行以 `pid + 1000` 指派 fd，關閉時只記錄 fd。`UnitT267` 第 2043–2071 行分別斷言探測與關閉都發生，未驗證先後。 | 若日後改成先關閉原 fd 再做退出探測，測試仍可能通過。唯讀複核已確認目前的清理判定會先保留原綁定 fd，完成 signal 0 與 `waitid(P_PIDFD, WNOWAIT)` 後才關閉 fd。受查程式位於 `scripts/platform/UnixProcess.cs` 第 362–397、1111–1125、1245–1277 行。 |
+
 | 證據缺口 | 影響及待確認項目 |
 | --- | --- |
 | Linux run 46703686934 在 `.evidence/run-46703686934-failed.log` 第 524–530、550–560 行記錄 PSGallery 名稱解析失敗。缺少當時的登錄、provider 和 runner 設定快照。 | 登錄修復限於明確的來源缺失。須用相同 runner image 與 gate 選定的 PowerShell 確認 PackageManagement 錯誤分類及登錄後的 endpoint。 |

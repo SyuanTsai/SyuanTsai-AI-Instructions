@@ -4,22 +4,22 @@
   "commit": "89abcdef0123456789abcdef0123456789abcdef",
   "acquisition": "github-codeload",
   "archiveSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "inventorySha256": "85b2788365490bac38504309e3f5d73d0845fe7f2761d610df889f81730eb02b",
+  "inventorySha256": "86a5b26a1c1c231ad3adc378ae87a80ec83c04011bdfa6759c30d55173281873",
   "inventory": [
     { "path": "Resolve-StandardValidationTool.ps1", "sha256": "9982f4e6f5dc83801612c2e2a39777a9b4fd8858e5f983a7beec98ddb3930901" },
     { "path": "catalog/skills-catalog.json", "sha256": "d6918013df134d7f7f869f4c18b54aa73f45643538f72acadfa052315b0a74dc" },
     { "path": "installer-safe-mutation.psm1", "sha256": "dc031edcc2f48968df83cd68ad52eacb7f7b05d3ca6a0cc622658cf6151c8293" },
-    { "path": "platform-runtime.psd1", "sha256": "c7b2632a203f8386cfc7f5271a44fcc105e4872aff62409b3eb825f07e886562" },
+    { "path": "platform-runtime.psd1", "sha256": "5d93af3fb29ce81a359179257e8dff273149a2bc7b87b15b29b2c8b48a17b9ae" },
     { "path": "platform-runtime.psm1", "sha256": "61085990f7394b168694c92c8501fe472ce509942251ecd609068bf68b22695b" },
     { "path": "WindowsDacl.psm1", "sha256": "ffa1f85d94bb6bce9bf8353f8c7733bdbe59880a3d0d075191938cc28aebb5f6" },
     { "path": "platform/Linux.psm1", "sha256": "bc0aa76c8ac95e3ccafd5198173c01add5e30dbe6e2500c245edc84d3198bb07" },
     { "path": "platform/MacOS.psm1", "sha256": "9a07e650127ef05a22969169a54af4bcb5eacb084f9dc47ad95e6d22050869af" },
-    { "path": "platform/OwnedProcess.cs", "sha256": "0864e48bc149ffb5f64e43eae39e89b6a9b9e172f5cfa8c636c54815e4470c06" },
+    { "path": "platform/OwnedProcess.cs", "sha256": "2989ab16946c212057fb2009586da83617836320075c593c4b3fa9a7a0f61833" },
     { "path": "platform/PlatformNative.cs", "sha256": "f9da23bf3e6e3c8960b26d534e14873f6b4fc98b3d13f5b6cdfdd5f7716a4514" },
     { "path": "platform/RuntimePreparation.psm1", "sha256": "37bab975aff26a6f872c1718b648661dcd3841169cff290a81404364aa1d672b" },
     { "path": "platform/Unix.psm1", "sha256": "4dea3c5c79eac694ba9defa2906ff7d3fc118f538d3e5bdbb946ed91c57dcb25" },
     { "path": "platform/UnixNative.cs", "sha256": "8394fcccc82a841c165d61ec4f8d992ea175ef8e3b9f2de58a5ad808cd97c03a" },
-    { "path": "platform/UnixProcess.cs", "sha256": "fef91ca5cf6a44b8aa0af210bfa761fce511d9dd639d2dba709ecf522d4ef53f" },
+    { "path": "platform/UnixProcess.cs", "sha256": "08a65e3d599f1a2e2f1ffea9b2d26ae9a42fac0c85f62401e9c4852a9d0e1d8e" },
     { "path": "platform/Windows.psm1", "sha256": "1d359dd4752597e44ebbdb12f1057e4696feb4d70084b1999b7fc69b14fadef2" },
     { "path": "platform/WindowsNative.cs", "sha256": "e5ad7bf408ceba24a02fe3b74b8cd79c5705052493750e2e0620afb8e034dd8e" },
     { "path": "platform/WindowsInstallerMutation.cs", "sha256": "33ab81de28b483e7b6a4f0ac586c29262752b090a54315bb78bfe959488fcf5d" },
@@ -28,8 +28,8 @@
   "platform": { "os": "windows", "architecture": "x64" },
   "platformRuntime": {
     "apiVersion": "1.0",
-    "manifestSha256": "c7b2632a203f8386cfc7f5271a44fcc105e4872aff62409b3eb825f07e886562",
-    "sourceFingerprint": "7264660b80b6f599ab8def231c61027ad9dad2618aac83aa1946c5d69c1e3364"
+    "manifestSha256": "5d93af3fb29ce81a359179257e8dff273149a2bc7b87b15b29b2c8b48a17b9ae",
+    "sourceFingerprint": "10a1a9bb116d433aaec3d307db9f63d86dc2e9fdd2024b23cc387eafc45f10d0"
   },
   "requiredCapabilities": ["directory-lease", "file-lease", "file-identity", "lock", "publication", "owned-file-removal", "permissions", "directory-publication"],
   "projectionContractSha256": "488b93d25eed36b8f6aedeb5ef0a900134dbf08e6d6927dd693f9b415c8151f0"

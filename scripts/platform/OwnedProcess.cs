@@ -502,16 +502,30 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                 // Readers enforce this cutoff independently of the gate held by
                 // process cleanup; a slow final Poll/Remaining cannot starve joins.
                 Interlocked.Exchange(ref captureStopDeadlineTicks, processUntil.UtcTicks);
-                PollCleanup(ref failure);
+                var unix = control as UnixProcessControl;
+                string expiredCandidateCensus = null;
+                bool PollAndTrackCandidateCensus()
+                {
+                    string pendingCensus = unix != null && unix.CandidateCleanupCensusPending ? unix.Uncertainty : null;
+                    bool observed = PollCleanup(ref failure);
+                    // A late ECHILD can update the observation, but cannot resolve
+                    // the pending census within this stop attempt's cleanup budget.
+                    if (pendingCensus != null && !unix.CandidateCleanupCensusPending && DateTimeOffset.UtcNow >= processUntil)
+                        expiredCandidateCensus = pendingCensus;
+                    return observed;
+                }
+
+                PollAndTrackCandidateCensus();
                 signals += SignalCleanup(false, ref failure);
                 DateTimeOffset now = DateTimeOffset.UtcNow;
                 DateTimeOffset graceEnd = processUntil > now && grace < processUntil - now ? now.Add(grace) : processUntil;
                 bool killed = false;
                 do
                 {
-                    bool observed = PollCleanup(ref failure);
+                    bool observed = PollAndTrackCandidateCensus();
                     bool counted = RemainingCleanup(ref remaining, ref failure);
-                    if (counted && remaining.Length == 0 && (observed || killed)) break;
+                    if (counted && remaining.Length == 0 && (observed || killed) &&
+                        (unix == null || !unix.CandidateCleanupCensusPending)) break;
                     if (!killed && (DateTimeOffset.UtcNow >= graceEnd || DateTimeOffset.UtcNow >= processUntil))
                     { signals += SignalCleanup(true, ref failure); killed = true; }
                     if (DateTimeOffset.UtcNow >= processUntil) break;
@@ -519,7 +533,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                     // Newly discovered owned identities also receive bound KILL.
                     if (killed) signals += SignalCleanup(true, ref failure);
                 } while (true);
-                PollCleanup(ref failure); RemainingCleanup(ref remaining, ref failure);
+                PollAndTrackCandidateCensus(); RemainingCleanup(ref remaining, ref failure);
                 // Drain output only until the cleanup deadline; escaped writers cannot hang Stop.
                 if (!captureClosed)
                 {
@@ -534,7 +548,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                 try { CloseCapture(); } catch (Exception ex) { captureFailure = ex.Message; }
                 // Reaching the workload deadline triggers termination; it is not
                 // itself evidence that termination or capture cancellation failed.
-                string uncertainty = failure ?? (captureFailure == "capture-deadline" ? null : captureFailure) ?? control.Uncertainty;
+                string uncertainty = failure ?? (captureFailure == "capture-deadline" ? null : captureFailure) ?? control.Uncertainty ?? expiredCandidateCensus;
                 cleanup = Receipt(remaining.Length == 0 && uncertainty == null && CaptureReadersStopped && captureClosed, signals, remaining, uncertainty);
                 cleaned.Set();
                 return cleanup;
