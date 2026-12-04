@@ -1,14 +1,74 @@
 # SYP-794 FIX2 下游 consumer gate 準備穩定性
 
-第 4 次修正基於 PR #217 的 `3d735dc4`，其 main 基準為 `e325db85`。
+本輪延續 PR #217 在 `fd6d6457` 上的第 5 次未提交變更。較早的驗證紀錄保留於下方。
 
-**未提交。** Git 暫存時，沙箱拒絕建立 `.git/worktrees/fix2/index.lock`。下列第 4 次變更保留在本機工作樹。
+**未提交。** 沙箱拒絕建立 `.git/worktrees/fix2/index.lock`。第 5 次變更檔案列於下方，均保留在 `fix2` 工作樹。
 
-## 修正
+## 第 6 次審查修正
+
+- 冷安裝與快取還原共用同一組 optional 排除結果。Resolver 以選定的 npm CLI 隨附的 `npm-install-checks.checkEngine` 比對 `engines.node` 和 `engines.npm`，沿用 npm semver 的 `includePrerelease: true`。排除條件以已驗證的 lock 位元組為準，並沿用相依圖保留適用分支仍需要的套件。
+- 冷安裝的 `npm ci` 在共用 300 秒取得期限內啟用一次 npm fetch 重試，退避 2 秒。版本查詢、integrity 查詢與 lock 生成仍由 resolver 判別子程序錯誤並重試。暖快取使用離線安裝。npm 即使以零結束，resolver 仍會在 `npm ls` 與發布前驗證 tarball 與安裝目錄。
+- 真實 npm 離線測試覆蓋 Node 或 npm engine 不相容的 optional 套件、僅由其需要的相依套件，以及仍必須存在的必要套件與適用 optional 套件。Loopback registry 測試分別驗證 HTTP 503 後第二次 GET 成功，以及兩次皆為 503 時明確拒絕缺件。
+- 以本機 Node 26.13.1／npm 11.20.0 重現兩項缺陷。修正後 Resolver acquisition stability 80/80、Runtime bundle 合約 280/280、Licensing scope 5/5。PowerShell 語法、16 個 runtime 清冊雜湊、四個入口的 manifest 雜湊與 `git diff --check` 均通過。
+- Resolver hardening 整檔（Pester 4.10.1）通過 156/157。唯一失敗為先前已重現的 `UnitT34`，本機暫存目錄觸發 `ArtifactsRoot` 路徑隔離。定向與整檔測試輸出位於 `.tmp-test/fix2-r6/verified/`。
+- Ordinary authority 的 internal-source-continuation 與 workflows 分別通過 25/25、80/80。Preflight 與 entry-point binding 分別為 7/9、0/12，重現本機程序和 Git fixture 限制。Skill repository standard 首次整檔為 239/255，15 項失敗與前輪同名。其餘一項 `UnitT26f` 在保留原有 lock 雜湊計算形式後定向重跑通過。Core Pester adapter 達本機執行時限，沒有整檔摘要。
+
+## 第 5 次修正
+
+- npm 子程序只有在報出可辨識的暫時性診斷時才重試。允許集合涵蓋 `make-fetch-happen` 的傳輸 errno 與 request timeout，以及 HTTP 408／420／429／5xx。依本次需求加上 DNS（`ENOTFOUND`、`EAI_AGAIN`）、`EPIPE`、socket hang up、HTTP 425 和 registry 回應的 JSON 解析失敗。認證、完整性、權限、TLS 信任及其餘未知診斷保留原始原因，當次直接失敗，零退避。專案檔案的 `EJSONPARSE` 也直接失敗。
+- 本機 npm 11.20.0 的 `make-fetch-happen` 15.0.6 使用 registry fetch 設定與 `@gar/promise-retry`。npm 預設重試兩次，倍率 10，退避 10、60 秒。其 fetch 層也可能重試未列名的非 POST 例外。Resolver 以 `--fetch-retries=0` 管理最多四次 npm 呼叫，退避 2、4、8 秒，個別呼叫使用同一取得期限的剩餘時間。測試對照已安裝 npm 的 transport、timeout 與 HTTP 條件，並另外驗證本次明確加入的情況。Arborist 的 optional 失敗處理允許 `npm ci` 在缺件時成功，因此仍需獨立驗證 tarball。
+- 重跑 `UnitT84` 驗證無 `RUNNER_TEMP` 時的兩種缺件情況。適用的 optional 套件缺少 tarball 時在 `npm ls` 前中止。平台排除的 optional 套件則可進入 `npm ls`。`UnitT83` 驗證 Linux `libc = null` 時，共用快取的發布與還原皆接受省略帶有效 `libc` 條件的 optional tarball，符合 `npm-install-checks` 的平台判斷。這兩條路徑已包含於 `fd6d6457`。
+
+### 第 5 次審查補正
+
+- 冷安裝與暖快取還原都會在 `npm ci` 後檢查每個適用套件的安裝目錄與 `package.json`。tarball 完整但套件因 optional 安裝失敗而遭 npm 移除時，resolver 會在 `npm ls` 與發布前報出缺件路徑。
+- 排除 optional 套件時按 lock 的相依關係保留適用分支仍需要的套件。冷安裝與還原使用同一組排除結果，涵蓋提升到頂層與巢狀安裝的 scoped 套件。
+- registry JSON 解析失敗後，後續 npm 嘗試以 `--prefer-online` 要求重新驗證私有快取中的 metadata。真實 npm 測試先收到可快取的截斷 HTTP 200，再從同一個 loopback registry 取得完整 JSON。測試檢查 GET 次數和產出的 lock。
+
+修正前重跑受影響的 9 項案例，4 項通過、5 項重現缺陷。以下為審查補正後的結果。
+
+| 測試範圍 | 既有通過 | 本次新增通過 | 失敗 | 跳過 |
+| --- | ---: | ---: | ---: | ---: |
+| Resolver acquisition stability（Pester 6.2.0） | 70 | 7 | 0 | 0 |
+| Resolver hardening 整檔（Pester 4.10.1） | 146 | 7 | 1 | 0 |
+| Licensing scope | 5 | 0 | 0 | 0 |
+
+- Resolver 整檔唯一失敗為既有 `UnitT34`。測試環境要求暫存位於候選樹內的 `.tmp-test/`，觸發 `ArtifactsRoot` 路徑隔離。測試保留原有斷言。
+- PowerShell 語法、16 個 runtime 清冊雜湊、18 個 bundle 項目雜湊、bundle 清冊摘要與四個執行入口的 manifest 信任錨點均通過核對。
+
+- Runtime bundle 整檔在本機 360 秒執行時限內未產生摘要，Pester 6 定向重跑兩案在共同 fixture 初始化時遇到空的 module 路徑。另直接呼叫 runtime contract 計算範例的 v3 清冊摘要，結果與範例一致。
+- Platform runtime 整檔達到本機 360 秒時限，重現 `InterT20`、`InterT08` 等基準已有的 Windows 失敗。Ordinary authority 的 internal-source-continuation 25/25、skill-repository-workflows 80/80，standard-entry-point-binding 因 Git 長路徑和候選 checkout 缺檔為 0/12。其餘三檔各達到本機 360 秒時限，沒有整檔摘要。
+- `git diff --check` 通過。補正後的測試輸出位於 `.tmp-test/fix2-final/`。
+
+### 第 5 次變更檔案
+
+- `scripts/Resolve-StandardValidationTool.ps1`
+- `scripts/platform-runtime.psd1`、`catalog/examples/runtime-bundle-v3.example.json`
+- `scripts/Invoke-PesterShardProcess.ps1`、`scripts/Invoke-StandardValidation.ps1`、`scripts/StandardSemanticBridge.psm1`、`scripts/install-ai-instructions-bootstrap.ps1`
+- `tests/standard-validation-resolver-hardening.Tests.ps1`
+- `KNOWN-LIMITATIONS.md`、`SYP-794-FIX2-RESULT.md`
+
+### 第 5 次原修正的本機離線驗證
+
+| 測試範圍 | 既有通過 | 新增通過 | 失敗 | 跳過 |
+| --- | ---: | ---: | ---: | ---: |
+| Resolver acquisition stability（Pester 6.2.0） | 46 | 24 | 0 | 0 |
+| Resolver hardening 整檔（Pester 4.10.1） | 122 | 24 | 1 | 0 |
+| Runtime bundle 合約（Pester 4.10.1） | 280 | 0 | 0 | 0 |
+| Licensing scope | 5 | 0 | 0 | 0 |
+
+- 在 `fd6d6457` 的 resolver 上先跑新增案例，重現 8 項錯誤分類。修正後，暫時性診斷各自覆蓋首次失敗後成功，以及四次都失敗時的明確錯誤和退避次序。永久性診斷各自驗證保留原因、只呼叫一次 npm、零退避。
+- 本機來源核對讀取 npm 隨附的 `make-fetch-happen/lib/remote.js`。來源無法讀取的環境才使用測試內的 npm 11.20.0／make-fetch-happen 15.0.6 快照。另以本機 `npm-install-checks` 注入可讀但無 libc 標記的 `ldd` 內容，確認 `libc = null` 時會排除 `libc: ["glibc"]` 與 `libc: ["any"]`。
+- 平台 runtime 清冊、runtime bundle 範例總 SHA-256、信任錨點及 `git diff --check` 均已核對。此次未新增追蹤檔案。
+- Resolver 整檔唯一失敗為既有 `UnitT34`。測試暫存位於 `.tmp-test/`，同樣的配置在基準會觸發候選根目錄內的 artifacts 路徑隔離。
+- Platform runtime 重現 Windows 基準的 `InterT20`、`InterT08`。P4 與 K15 的實體 PowerShell 探測均達到 30 秒執行期限。K15 必須先成功取得 fixture 才能供後續案例重用，這次中止本機整檔執行，沒有整檔摘要。
+- Ordinary authority 的 internal-source-continuation 為 25/25，skill-repository-standard 為 239/255，skill-repository-workflows 為 80/80，standard-authority-entry-preflight 為 7/9，standard-entry-point-binding 為 0/12，standard-core-pester-adapter 為 11/28。六檔均無跳過。Standard suite 的 16 項失敗中，15 項與先前失敗紀錄同名。其餘 `UnitT26t` 在整檔觸發 5 秒程序期限，定向重跑 1/1 通過。Preflight 的兩項失敗涉及受管程序與 Git 候選 fixture。Binding 的失敗發生於 Git 長路徑和候選 checkout 缺檔。Adapter 重現 Windows `owned-process` capability 不可用及目錄保護錯誤。測試摘要及輸出位於 `.tmp-test/fix2-r5/`。
+
+## PR #217 修正內容
 
 - **Pester。** 在實際 resolver 程序遇到明確的 PSGallery 未登錄錯誤時，初始化預設登錄並重新驗證 endpoint。可辨識的暫時性傳輸錯誤最多嘗試四次，退避 2、4、8 秒。快取依核准版本與 payload SHA-256 分隔。命中後仍重新解析最新穩定版本，將內容複製到當次私有安裝目錄，驗證核准 payload、manifest 與包含 `PSGetModuleInfo.xml` 的完整快取 SHA-256。
-- **skill-tools 重試。** Resolver 對 npm 的非零退出預設重試，最多四次，退避 2、4、8 秒。HTTP 408／420／429 依 npm 的 fetch 規則退避重試。其他 HTTP 4xx、401 的 `EOTP`／`EAUTHIP` 診斷、套件版本不存在、完整性錯誤，以及 `EACCES`、`EROFS`、`CERT_HAS_EXPIRED` 會在第一次失敗後立即回報。每次 fetch 使用共用 300 秒期限的剩餘時間，冷快取第 130 秒的回應仍可在第一次請求完成。
-- **skill-tools 快取。** 依 lock SHA-256 選取快取，並保留 tarball 的 SHA-512 與發布清冊的 SHA-256 驗證。所有冷安裝都在 `npm ci` 成功後驗證私有 npm 快取的 tarball。若有 `RUNNER_TEMP`，resolver 會準備並發布共用快取。暖快取在 `npm ci --offline` 前驗證。只有 lock 標為 optional，且 `os`、`cpu` 或 `libc` 排除目前平台的套件，才可缺少 tarball。依 npm 的判斷，未偵測到 libc family 的 Linux 也會排除帶有有效 `libc` 條件的 optional 套件。其餘缺件會回報套件路徑並中止。
+- **skill-tools 重試。** 取得流程依上方允許集合重試，冷安裝另保留一次 npm fetch 重試。每次呼叫使用共用 300 秒期限的剩餘時間，冷快取第 130 秒的回應仍可在第一次請求完成。
+- **skill-tools 快取。** 依 lock SHA-256 選取快取，保留 tarball SHA-512 和發布清冊 SHA-256 驗證。冷安裝永遠檢查私有快取的 tarball，暖快取在 `npm ci --offline` 前驗證。Resolver 依 `os`、`cpu`、`libc`、`engines.node`、`engines.npm` 和 lock 相依關係判定可略過的 optional 套件，適用分支仍需要的套件必須保留。兩條路徑均在 `npm ci` 後核對適用套件的安裝目錄與 `package.json`，再執行 `npm ls`、工具探測及快取發布。
 - **Linux 程序歸屬。** 綁定候選 pidfd 後重讀候選的身分與 PPID／PGID，重新核對當前 anchor 的 start identity 與 pidfd。已驗證的新父程序可以建立歸屬。缺少有效證據仍會回報清理未確認，且不會對該候選 pidfd 發出終止訊號。
 - **Workflow。** 中央 Lock 範本從受保護的 controller checkout 接入既有共用前置 action。平台 leg 使用第二版快取路徑與 key，僅在成功的受保護 main push 儲存。中央 Lock 仍負責工具選擇。
 
@@ -90,7 +150,7 @@ Platform runtime 重現基準已知的 `InterT20`、`InterT08`。Windows 的 P4 
 ## 待 CI 驗證
 
 - 在三個 hosted runner 執行冷快取與暖快取，核對 Linux 的 PSGallery 錯誤分類與登錄、macOS 的 acquisition 階段、GitHub Cache 還原／發布，以及 Windows 的實際安裝與清理。
-- 用 runner 選定的 npm 版本與可控的 HTTPS fixture 驗證 130 秒有效回應、暫時性傳輸和 HTTP 錯誤、退避及總期限。以適用於平台的 optional tarball 注入 HTTP 503，核對 npm 略過下載後 resolver 回報缺件，且沒有發布快取。離線測試覆蓋模擬錯誤輸出、真實 tarball 和 npm 離線安裝。
+- 用 runner 選定的 npm 版本與可控的 HTTPS fixture 驗證 130 秒有效回應、暫時性傳輸和 HTTP 錯誤、退避及總期限。對適用的 optional tarball 注入首次 HTTP 503 及持續 HTTP 503，核對 GET 次數與安裝結果。持續 503 時應回報缺件並停止發布快取。本機 loopback 與離線測試覆蓋 GET 重試、缺件、真實 tarball 和 npm 離線安裝。
 - 在實際 Linux runner 以可控制的 fork／reparent 時序驗證終止、wait／reap、capture 關閉與無關程序保留。RCA 日誌未包含歷史 PID 6102 所需的程序事件。
 - 以凍結中央 Lock 的完整 launcher 驗證錯誤傳遞與故障診斷。本機完整 Python suite 停在 frozen-attempt 整合案例，超過 20 分鐘仍未完成，已中止該次執行。表中的 Python 定向測試已完成。
 - 用正式 runner 重跑 ordinary authority、resolver 與 platform-runtime suites，讓既有 Windows 原生程序測試及 checkout 外的暫存隔離案例取得 CI 結果。

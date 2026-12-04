@@ -2544,6 +2544,101 @@ function Test-NpmLockPlatformExcluded {
     return $false
 }
 
+function Get-NpmLockPlatformExcludedPaths {
+    param($Packages, [Collections.Generic.HashSet[string]] $Excluded)
+
+    if ($Excluded.Count -eq 0) { return ,$Excluded }
+
+    $nodes = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($property in Get-NpmJsonObjectProperties -Token $Packages) {
+        $optional = Get-NpmJsonObjectProperty -Token $property.Value -Name 'optional'
+        $nodes.Add($property.Name, @{
+            optional = $property.Name -cnotin @('', 'node_modules/skill-tools') -and
+                (Get-NpmJsonTokenType -Token $optional) -ceq 'Boolean' -and $optional.Value
+            incoming = [Collections.Generic.List[object]]::new()
+            outgoing = [Collections.Generic.List[string]]::new()
+        })
+    }
+    foreach ($property in Get-NpmJsonObjectProperties -Token $Packages) {
+        $path = $property.Name
+        $peerMeta = Get-NpmJsonObjectProperty -Token $property.Value -Name 'peerDependenciesMeta'
+        $dependencies = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
+        # npm loads peer, production, then optional edges. Later fields take precedence.
+        foreach ($field in @('peerDependencies', 'dependencies', 'optionalDependencies')) {
+            $map = Get-NpmJsonObjectProperty -Token $property.Value -Name $field
+            if ($null -eq $map) { continue }
+            foreach ($dependency in Get-NpmJsonObjectProperties -Token $map) {
+                $isOptional = $field -ceq 'optionalDependencies'
+                if ($field -ceq 'peerDependencies' -and $null -ne $peerMeta) {
+                    $meta = Get-NpmJsonObjectProperty -Token $peerMeta -Name $dependency.Name
+                    if ($null -ne $meta) {
+                        $flag = Get-NpmJsonObjectProperty -Token $meta -Name 'optional'
+                        $isOptional = (Get-NpmJsonTokenType -Token $flag) -ceq 'Boolean' -and $flag.Value
+                    }
+                }
+                $dependencies[$dependency.Name] = $isOptional
+            }
+        }
+
+        foreach ($dependency in $dependencies.GetEnumerator()) {
+            # Resolve the lock edge by location, from the closest node_modules up to the root.
+            $base = $path
+            $suffix = "node_modules/$($dependency.Key)"
+            while ($true) {
+                $target = if ($base) { "$base/$suffix" } else { $suffix }
+                if ($nodes.ContainsKey($target)) {
+                    $nodes[$path].outgoing.Add($target)
+                    $nodes[$target].incoming.Add(@{ from = $path; optional = $dependency.Value })
+                    break
+                }
+                if (-not $base) { break }
+                $parentIndex = $base.LastIndexOf('/node_modules/', [StringComparison]::Ordinal)
+                $base = if ($parentIndex -ge 0) { $base.Substring(0, $parentIndex) } else { '' }
+            }
+        }
+    }
+
+    # An excluded package also removes optional dependents that require it.
+    # This walks up to the optional edge boundaries, as in Arborist's optionalSet.
+    $pending = [Collections.Generic.Queue[string]]::new()
+    foreach ($path in $Excluded) { $pending.Enqueue($path) }
+    while ($pending.Count -gt 0) {
+        foreach ($edge in $nodes[$pending.Dequeue()].incoming) {
+            if (-not $edge.optional -and $nodes[$edge.from].optional -and $Excluded.Add($edge.from)) {
+                $pending.Enqueue($edge.from)
+            }
+        }
+    }
+
+    # Collect optional descendants, then retain any still reached by an
+    # applicable package. Mandatory entries and unrelated entries stay required.
+    $candidates = [Collections.Generic.HashSet[string]]::new($Excluded, [StringComparer]::Ordinal)
+    foreach ($path in $Excluded) { $pending.Enqueue($path) }
+    while ($pending.Count -gt 0) {
+        foreach ($target in $nodes[$pending.Dequeue()].outgoing) {
+            if ($nodes[$target].optional -and $candidates.Add($target)) { $pending.Enqueue($target) }
+        }
+    }
+
+    foreach ($path in $candidates) {
+        if ($Excluded.Contains($path)) { continue }
+        foreach ($edge in $nodes[$path].incoming) {
+            if (-not $candidates.Contains($edge.from)) {
+                $pending.Enqueue($path)
+                break
+            }
+        }
+    }
+    while ($pending.Count -gt 0) {
+        $path = $pending.Dequeue()
+        if ($Excluded.Contains($path) -or -not $candidates.Remove($path)) { continue }
+        foreach ($target in $nodes[$path].outgoing) {
+            if ($candidates.Contains($target)) { $pending.Enqueue($target) }
+        }
+    }
+    return ,$candidates
+}
+
 function Get-NpmLockIdentity {
     param(
         [Parameter(Mandatory = $true)][string] $LockPath,
@@ -2624,6 +2719,7 @@ function Get-NpmLockIdentity {
     }
 
     $approved = Normalize-RegistryUri -Value $ApprovedRegistry
+    $engineExcludedPaths = if ($Platform) { ,$Platform['engineExcludedPaths'] }
     $entries = @()
     $platformExcludedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($property in @(Get-NpmJsonObjectProperties -Token $packages | Sort-Object Name)) {
@@ -2637,6 +2733,7 @@ function Get-NpmLockIdentity {
         if (@($packagePath.ToCharArray() | Where-Object { [char]::IsControl($_) }).Count -gt 0) {
             throw 'npm lock contains a package path with control characters.'
         }
+        Assert-ResolverSafeRelativePath -Value $packagePath
         $package = $property.Value
         if ((Get-NpmJsonTokenType -Token $package) -ne $objectType) {
             throw "npm lock entry '$packagePath' must be an object."
@@ -2684,7 +2781,10 @@ function Get-NpmLockIdentity {
             resolved = $resolved
             integrity = $integrity
         }
-        if ($packagePath -cne 'node_modules/skill-tools' -and (Test-NpmLockPlatformExcluded -Package $package -Platform $Platform)) {
+        if ($packagePath -cne 'node_modules/skill-tools' -and (
+            ($null -ne $engineExcludedPaths -and $engineExcludedPaths.Contains($packagePath)) -or
+            (Test-NpmLockPlatformExcluded -Package $package -Platform $Platform)
+        )) {
             [void]$platformExcludedPaths.Add($packagePath)
         }
     }
@@ -2731,13 +2831,17 @@ function Get-NpmLockIdentity {
     finally {
         $sha.Dispose()
     }
-    return [ordered]@{
+    $identity = [ordered]@{
         packageLockSha256 = Get-BytesSha256 -Bytes $lockBytes
         closureSha256 = $closureSha256
         rootBinTarget = $rootBinTarget
         entries = $entries
-        platformExcludedPaths = $platformExcludedPaths
+        platformExcludedPaths = Get-NpmLockPlatformExcludedPaths -Packages $packages -Excluded $platformExcludedPaths
     }
+    if ($Platform -and $Platform['lockSha256'] -and $Platform['lockSha256'] -cne $identity.packageLockSha256) {
+        throw 'The npm package-lock changed after the optional compatibility probe.'
+    }
+    return $identity
 }
 
 function Test-NpmSha512Integrity {
@@ -3592,6 +3696,38 @@ function Invoke-SkillToolsCorePathPatch {
     }
 }
 
+function Test-SkillToolsNpmTransientError {
+    param([string] $Message, [ref] $RevalidateMetadata)
+
+    # Process supervision and resolver failures do not carry npm's exit diagnostic.
+    if ($Message -cnotmatch '^[^\r\n]+ failed with exit code -?\d+:[ \t]*(?<stderr>[\s\S]*)$') { return $false }
+    $stderr = $Matches.stderr
+    $prefix = '(?m)^[ \t]*npm (?:error|ERR!) '
+    $codes = [regex]::Matches($stderr, ($prefix + 'code ([A-Z0-9_]+)[ \t]*\r?$'))
+    if ($codes.Count -ne 1) { return $false }
+    $code = $codes[0].Groups[1].Value
+
+    # make-fetch-happen's transport codes plus the resolver's bounded pipe and DNS retries.
+    if ($code -cin @(
+        'ECONNRESET', 'ECONNREFUSED', 'EADDRINUSE', 'ETIMEDOUT',
+        'ECONNECTIONTIMEOUT', 'EIDLETIMEOUT', 'ERESPONSETIMEOUT', 'ETRANSFERTIMEOUT',
+        'EPIPE', 'ENOTFOUND', 'EAI_AGAIN'
+    )) { return $true }
+
+    # Registry HTTP retry criteria plus 425 (Too Early) for these idempotent operations.
+    if ($code -cmatch '^E(?:408|420|425|429|5[0-9]{2})$') { return $true }
+    if ($code -cne 'FETCH_ERROR') { return $false }
+
+    # A registry JSON parse failure can leave an invalid but fresh packument in the private cache.
+    $jsonFailure = 'invalid json response body(?: at \S+ reason: [^\r\n]+)?|Unexpected end of JSON input'
+    if ($stderr -cmatch ($prefix + '(?:' + $jsonFailure + ')[ \t]*\r?$')) {
+        if ($null -ne $RevalidateMetadata) { $RevalidateMetadata.Value = $true }
+        return $true
+    }
+    $transportFailure = 'request-timeout|network timeout at: \S+|(?:request to \S+ failed, reason: )?socket hang up'
+    return $stderr -cmatch ($prefix + '(?:' + $transportFailure + ')[ \t]*\r?$')
+}
+
 function Invoke-SkillToolsNpmAcquisition {
     param(
         [string] $Stage, [Diagnostics.Stopwatch] $Clock, [string] $Command,
@@ -3599,46 +3735,49 @@ function Invoke-SkillToolsNpmAcquisition {
         [string] $LockPath, [string] $LockSha256
     )
 
+    $retryState = @{ RevalidateMetadata = $false }
     Invoke-ResolverAcquisitionRetry -Stage $Stage -Clock $Clock -IsTransient {
         param($failure)
         if ($CacheHit) { return $false }
-        $message = $failure.Exception.Message
-        # Retry npm exit failures by default, but propagate local resolver and process-ownership failures.
-        if ($message -notmatch '^[^\r\n]+ failed with exit code -?\d+:') { return $false }
-        $codePrefix = '(?im)(?:^|with exit code -?\d+: )[ \t]*npm (?:error|ERR!) code '
-        if ($message -match ($codePrefix + 'E(4[0-9]{2})[ \t]*\r?$')) {
-            # npm's fetch layer retries these three client-error responses.
-            return $Matches[1] -in @('408', '420', '429')
-        }
-        # Repeating the same operation cannot repair these configuration, permission or certificate failures.
-        if ($message -match ($codePrefix + '(?:EOTP|EAUTHIP|ENEEDAUTH|EINTEGRITY|ETARGET|EUSAGE|EJSONPARSE|EBADPLATFORM|EBADENGINE|ERESOLVE|EACCES|EROFS|CERT_HAS_EXPIRED)[ \t]*\r?$')) {
-            return $false
-        }
-        return -not ($message -match ($codePrefix + 'FETCH_ERROR[ \t]*\r?$') -and
-            $message -match '(?im)^[ \t]*npm (?:error|ERR!) invalid json response body at ')
+        $revalidateMetadata = $false
+        $transient = Test-SkillToolsNpmTransientError -Message $failure.Exception.Message -RevalidateMetadata ([ref]$revalidateMetadata)
+        if ($revalidateMetadata) { $retryState.RevalidateMetadata = $true }
+        return $transient
     } -Action {
         param($remaining)
         if ($LockPath -and (Get-FileSha256 -Path $LockPath) -cne $LockSha256) {
             throw 'The frozen npm package-lock changed before installation.'
         }
         $mode = if ($CacheHit) { @('--offline') } else {
-            # Give each fetch the time still available to the monitored npm command.
-            @('--fetch-retries=0', "--fetch-timeout=$($remaining * 1000)")
+            # npm-registry-fetch maps prefer-online to no-cache, revalidating even fresh metadata.
+            if ($retryState.RevalidateMetadata) { '--prefer-online' }
+            if ($LockPath) {
+                # npm ci can absorb a failed optional tarball GET and still return zero.
+                # Keep one fetch retry inside the same supervised command deadline.
+                @('--fetch-retries=1', '--fetch-retry-mintimeout=2000', '--fetch-retry-maxtimeout=2000')
+            }
+            else { '--fetch-retries=0' }
+            "--fetch-timeout=$($remaining * 1000)"
         }
         Invoke-CheckedCommand -Command $Command -Arguments ($Arguments + $mode) -TimeoutSeconds $remaining
     }
 }
 
 function Get-SkillToolsNpmPlatform {
-    param([string] $NodeCommand, [int] $TimeoutSeconds)
+    param([string] $NodeCommand, [string] $NpmCommand, [string] $LockPath, [int] $TimeoutSeconds)
 
     # npm uses Node's OS and architecture and checks Linux ldd before the runtime report.
     $probe = @'
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { createRequire } = require('node:module');
+const [npmCommand, lockPath] = process.argv.slice(1);
 const os = process.platform;
 let libc = null;
 if (os === 'linux') {
     let ldd;
-    try { ldd = require('node:fs').readFileSync('/usr/bin/ldd', 'utf8'); }
+    try { ldd = fs.readFileSync('/usr/bin/ldd', 'utf8'); }
     catch { /* use the runtime report when ldd is unavailable */ }
     if (ldd !== undefined) {
         if (ldd.includes('musl')) libc = 'musl';
@@ -3650,11 +3789,48 @@ if (os === 'linux') {
         else if (sharedObjects?.some(path => /libc\.musl-|ld-musl-/.test(path))) libc = 'musl';
     }
 }
-JSON.stringify({ os, cpu: process.arch, libc })
+
+if (fs.statSync(lockPath).size > 32 * 1024 * 1024) {
+    throw new Error('npm package-lock exceeds the 32 MiB validation limit.');
+}
+const lockBytes = fs.readFileSync(lockPath);
+const lockSha256 = createHash('sha256').update(lockBytes).digest('hex');
+const lock = JSON.parse(lockBytes.toString('utf8'));
+const optionalWithEngines = Object.entries(lock.packages || {}).filter(([location, entry]) =>
+    location && location !== 'node_modules/skill-tools' && entry?.optional === true &&
+    (entry.engines?.node || entry.engines?.npm));
+const engineExcludedPaths = [];
+if (optionalWithEngines.length) {
+    // Match the Windows shim dispatch in Invoke-CheckedCommand and npm's Unix CLI.
+    const cli = os === 'win32'
+        ? path.join(path.dirname(npmCommand), 'node_modules/npm/bin/npm-cli.js')
+        : fs.realpathSync(npmCommand);
+    const fromNpm = createRequire(cli);
+    const { name, version } = fromNpm('../package.json');
+    if (name !== 'npm') throw new Error('Could not identify the selected npm CLI package.');
+    const fromArborist = createRequire(fromNpm.resolve('@npmcli/arborist'));
+    const { checkEngine } = fromArborist('npm-install-checks');
+    for (const [location, entry] of optionalWithEngines) {
+        try { checkEngine(entry, version, process.version, false); }
+        catch (error) {
+            if (error.code !== 'EBADENGINE') throw error;
+            engineExcludedPaths.push(location);
+        }
+    }
+}
+JSON.stringify({ os, cpu: process.arch, libc, lockSha256, engineExcludedPaths })
 '@
-    $platform = (Invoke-CheckedCommand -Command $NodeCommand -Arguments @('-p', $probe) -TimeoutSeconds $TimeoutSeconds) -join "`n" |
+    $platform = (Invoke-CheckedCommand -Command $NodeCommand -Arguments @('-p', $probe, '--', $NpmCommand, $LockPath) -TimeoutSeconds $TimeoutSeconds) -join "`n" |
         ConvertFrom-Json
-    return @{ os = $platform.os; cpu = $platform.cpu; libc = $platform.libc }
+    $engineExcludedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($packagePath in $platform.engineExcludedPaths) { [void]$engineExcludedPaths.Add($packagePath) }
+    return @{
+        os = $platform.os
+        cpu = $platform.cpu
+        libc = $platform.libc
+        lockSha256 = $platform.lockSha256
+        engineExcludedPaths = $engineExcludedPaths
+    }
 }
 
 function Copy-SkillToolsTarballCache {
@@ -3691,6 +3867,31 @@ function Copy-SkillToolsTarballCache {
         throw 'skill-tools cache failed content verification against the published tarball inventory.'
     }
     return $contentSha256
+}
+
+function Assert-SkillToolsInstalledPackages {
+    param([string] $InstallPath, $LockIdentity)
+
+    $checkedDirectories = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $LockIdentity.entries) {
+        if ($LockIdentity.platformExcludedPaths.Contains($entry.path)) { continue }
+        $directory = $InstallPath
+        foreach ($segment in $entry.path.Split('/')) {
+            $directory = Join-Path $directory $segment
+            if ($checkedDirectories.Contains($directory)) { continue }
+            $item = Get-Item -LiteralPath $directory -Force -ErrorAction SilentlyContinue
+            if ($item -isnot [IO.DirectoryInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "skill-tools missing installed locked package '$($entry.path)' or its directory is not regular."
+            }
+            [void]$checkedDirectories.Add($directory)
+        }
+
+        $manifestPath = Join-Path $directory 'package.json'
+        $manifestFile = Get-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue
+        if ($manifestFile -isnot [IO.FileInfo] -or ($manifestFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "skill-tools missing installed locked package '$($entry.path)' or its manifest is not regular."
+        }
+    }
 }
 
 function Resolve-SkillTools {
@@ -3783,7 +3984,7 @@ function Resolve-SkillTools {
                 }
                 $platform = Invoke-ResolverAcquisitionRetry -Stage 'skill-tools platform probe' -Clock $clock -IsTransient { $false } -Action {
                     param($remaining)
-                    Get-SkillToolsNpmPlatform -NodeCommand $nodeCommand -TimeoutSeconds $remaining
+                    Get-SkillToolsNpmPlatform -NodeCommand $nodeCommand -NpmCommand $npmCommand -LockPath $lockPath -TimeoutSeconds $remaining
                 }
                 $lockIdentity = Get-NpmLockIdentity -LockPath $lockPath -ApprovedRegistry $approvedRegistry -ExpectedRootIntegrity $integrity -ExpectedVersion $version -Platform $platform
                 $lockBeforeInstall = [string]$lockIdentity.packageLockSha256
@@ -3808,6 +4009,7 @@ function Resolve-SkillTools {
                     $staging = if ($cacheDirectory) { Join-Path $workRoot 'verified-tarballs' }
                     $contentSha256 = Copy-SkillToolsTarballCache -Source $contentPath -Destination $staging -LockIdentity $lockIdentity
                 }
+                Assert-SkillToolsInstalledPackages -InstallPath $toolInstallPath -LockIdentity $lockIdentity
                 [void](Invoke-CheckedCommand -Command $npmCommand -Arguments @(
                     'ls', '--all', '--loglevel=error', "--prefix=$toolInstallPath"
                 ))
