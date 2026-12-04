@@ -212,8 +212,14 @@ if($driverExitCode-ne0){exit $driverExitCode}
 '@
 }
 function Invoke-TestWindowsConPtyDriver {
-    param([Parameter(Mandatory)][string]$DriverPath,[Parameter(Mandatory)][string]$ConfigPath,[Parameter(Mandatory)][uint32]$TimeoutMilliseconds)
-    Invoke-RunnerTerminal -FilePath $DriverPath -ArgumentList @('-ConfigPath',$ConfigPath) -WorkingDirectory $script:RepositoryRoot -TimeoutMilliseconds $TimeoutMilliseconds
+    param(
+        [Parameter(Mandatory)][string]$DriverPath,
+        [Parameter(Mandatory)][string]$ConfigPath,
+        [Parameter(Mandatory)][uint32]$TimeoutMilliseconds,
+        [switch]$UseCurrentUserAsDefaultOwner
+    )
+    Invoke-RunnerTerminal -FilePath $DriverPath -ArgumentList @('-ConfigPath',$ConfigPath) -WorkingDirectory $script:RepositoryRoot `
+        -TimeoutMilliseconds $TimeoutMilliseconds -UseCurrentUserAsDefaultOwner:$UseCurrentUserAsDefaultOwner
 }
 function Invoke-TestInteractiveTrustAnchorStateProbe {
     $root=[IO.Path]::Combine([IO.Path]::GetTempPath(),"trust-anchor-interactive-probe-$([Guid]::NewGuid().ToString('N'))");[void][IO.Directory]::CreateDirectory($root);$driver=[IO.Path]::Combine($root,'driver.ps1');$configPath=[IO.Path]::Combine($root,'config.clixml');$hostSource=[IO.Path]::Combine($root,'host.cs');$resultPath=[IO.Path]::Combine($root,'result.clixml')
@@ -270,7 +276,9 @@ function Invoke-TestTrustAnchorCli {
         if($RedirectInput){
             $terminal=Invoke-TestRedirectedCliDriver -DriverPath $driver -ConfigPath $configPath
         }elseif($IsWindows){
-            $terminal=Invoke-TestWindowsConPtyDriver -DriverPath $driver -ConfigPath $configPath -TimeoutMilliseconds 180000
+            $createsPrivateKey = [IO.Path]::GetFileName($Path) -ieq 'New-TrustAnchorKeyPair.ps1'
+            $terminal = Invoke-TestWindowsConPtyDriver -DriverPath $driver -ConfigPath $configPath `
+                -TimeoutMilliseconds 180000 -UseCurrentUserAsDefaultOwner:$createsPrivateKey
         }else{
             $terminal=Invoke-RunnerTerminal -FilePath $driver -ArgumentList @('-ConfigPath',$configPath) -WorkingDirectory $script:RepositoryRoot
         }
@@ -1307,7 +1315,7 @@ function Get-TestCompleteOperationInventory {
 }
 function Test-TestCompleteOperationContract {
     param([Parameter(Mandatory)]$Inventory)
-    return $null-ne$Inventory-and$Inventory.RecordCount-eq1874-and$Inventory.OperationCount-eq3552-and$Inventory.Sha256-ceq'a3ef5aa18b95f9019fc21d8a9e21265d0cc1cd49ab9130f60d3aef9825d9468c'
+    return $null-ne$Inventory-and$Inventory.RecordCount-eq1886-and$Inventory.OperationCount-eq3575-and$Inventory.Sha256-ceq'24db196333548691b9ed71ebac49cc6450f1786a82d0025ffed409f0bd028ee3'
 }
 function Get-TestRuntimeModuleScriptBlockCalls {
     param([Parameter(Mandatory)][Management.Automation.Language.ScriptBlockAst]$Ast,[string]$DriverSource=(Get-TestCliDriverSource))
