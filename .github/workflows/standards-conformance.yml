@@ -157,8 +157,20 @@ jobs:
             SummaryOutputPath = (Join-Path $env:RUNNER_TEMP 'standards-conformance-${{ matrix.platform }}-pester-summary.json')
           }
           Write-Host "Core Pester inventory: $($selectedTestNames.Count) files; authority files excluded once: $($expectedAuthorityNames.Count); runtime: $($PSVersionTable.PSVersion); Pester: $($pester.Version)"
-          & ./scripts/Invoke-PesterShardProcess.ps1 @executorArguments
-          if (-not $?) { throw 'The bounded non-authority Pester suite failed.' }
+          try {
+            & ./scripts/Invoke-PesterShardProcess.ps1 @executorArguments
+            if (-not $?) { throw 'The bounded non-authority Pester suite failed.' }
+          } finally {
+            if ($platformKey -ceq 'windows') {
+              $ownerReports = @(Get-ChildItem -LiteralPath $env:RUNNER_TEMP -File -Filter 'pester-shard-*.stdout.log' |
+                Select-String -CaseSensitive -Pattern '^Trust-anchor Windows shard TokenOwner == TokenUser: (True|False)\s*$')
+              foreach ($report in $ownerReports) {
+                $ownerMatchesUser = $report.Matches[0].Groups[1].Value -ceq 'True'
+                Write-Host "Trust-anchor Windows shard TokenOwner == TokenUser: $ownerMatchesUser"
+                if ($ownerMatchesUser) { Write-Warning 'The Windows trust-anchor shard did not exercise private-key owner reassignment because TokenOwner equals TokenUser.' }
+              }
+            }
+          }
 
       - name: Run isolated SYP-214 fixture evidence child
         id: syp214

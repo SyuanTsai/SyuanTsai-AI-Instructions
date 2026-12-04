@@ -294,6 +294,11 @@ namespace SyuanTsai.AIInstructions.TrustAnchor {
         [DllImport("kernel32.dll", SetLastError=true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation information);
+        [DllImport("kernel32.dll", SetLastError=true, EntryPoint="ReOpenFile")]
+        private static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint access, uint share, uint flags);
+        [DllImport("advapi32.dll", SetLastError=false, EntryPoint="SetSecurityInfo")]
+        private static extern uint SetSecurityInfo(SafeFileHandle handle, int objectType, uint securityInfo,
+            IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
         [StructLayout(LayoutKind.Sequential)]
         private struct FileBasicInformation { public long Creation, Access, Write, Change; public uint Attributes; }
         [DllImport("kernel32.dll", SetLastError=true, EntryPoint="GetFileInformationByHandleEx")]
@@ -338,6 +343,36 @@ namespace SyuanTsai.AIInstructions.TrustAnchor {
                 };
             }
             finally { if (descriptor != IntPtr.Zero) LocalFree(descriptor); }
+        }
+        public static bool EnsureCurrentUserOwner(SafeFileHandle retained) {
+            SecurityIdentifier user;
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) { user = identity.User; }
+            if (String.Equals(Inspect(retained).OwnerSid, user.Value, StringComparison.Ordinal)) return false;
+
+            ByHandleFileInformation expected;
+            if (!GetFileInformationByHandle(retained, out expected)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            // Elevated tokens can default to Administrators ownership. Bind the owner update to the retained file object.
+            const uint ownerAccess = 0x000A0080; // READ_CONTROL | WRITE_OWNER | FILE_READ_ATTRIBUTES
+            const uint shareAll = 7; // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            using (SafeFileHandle handle = ReOpenFile(retained, ownerAccess, shareAll, 0)) {
+                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "Unable to reopen the retained trust-anchor key handle for owner assignment.");
+                ByHandleFileInformation value;
+                if (!GetFileInformationByHandle(handle, out value)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (value.Volume != expected.Volume || value.IndexHigh != expected.IndexHigh || value.IndexLow != expected.IndexLow ||
+                    value.Links != 1 || (value.Attributes & 0x410) != 0)
+                    throw new IOException("The trust-anchor key identity changed before owner assignment.");
+
+                byte[] sid = new byte[user.BinaryLength];
+                user.GetBinaryForm(sid, 0);
+                GCHandle pin = GCHandle.Alloc(sid, GCHandleType.Pinned);
+                try {
+                    uint error = SetSecurityInfo(handle, SeFileObject, OwnerSecurityInformation,
+                        pin.AddrOfPinnedObject(), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                    if (error != 0) throw new Win32Exception((int)error, "SetSecurityInfo failed to assign the current user as the trust-anchor key owner.");
+                }
+                finally { pin.Free(); }
+            }
+            return true;
         }
         public static void MarkDeleteOnClose(SafeFileHandle handle) {
             FileDispositionInfo information = new FileDispositionInfo { DeleteFile = true };
@@ -758,7 +793,11 @@ function New-TrustAnchorKeyFile {
         if(-not$IsWindows -and $PathEvidence.Purpose -ceq 'PrivateKey'){try{[SyuanTsai.AIInstructions.TrustAnchor.UnixRollbackLease]::AssertSafeParent((Get-TrustAnchorLeaseHandle $parent))}catch{throw (New-TrustAnchorError $_.Exception.GetBaseException().Message 'TrustAnchor.UnsafeParentAcl')}}
         $file=Open-PlatformFile -ParentLease $parent -Leaf $PathEvidence.Leaf -Access ReadWrite -CreateMode CreateNew;$expected=$file.Observation
         if($PathEvidence.Purpose -ceq 'PrivateKey'){
-            if($IsWindows){$identity=[Security.Principal.WindowsIdentity]::GetCurrent();try{$sid=$identity.User.Value}finally{$identity.Dispose()};Set-PlatformPermissions -Lease $file -Policy @{Sddl="D:P(A;;FA;;;$sid)";ReadOnly=$false}|Out-Null}else{Set-PlatformPermissions -Lease $file -Policy @{Mode=384}|Out-Null}
+            if($IsWindows){
+                $identity=[Security.Principal.WindowsIdentity]::GetCurrent();try{$sid=$identity.User.Value}finally{$identity.Dispose()}
+                Set-PlatformPermissions -Lease $file -Policy @{Sddl="D:P(A;;FA;;;$sid)";ReadOnly=$false}|Out-Null
+                [SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector]::EnsureCurrentUserOwner([Microsoft.Win32.SafeHandles.SafeFileHandle](Get-TrustAnchorLeaseHandle $file))|Out-Null
+            }else{Set-PlatformPermissions -Lease $file -Policy @{Mode=384}|Out-Null}
             Assert-TrustAnchorPrivatePermissions $file|Out-Null
         }
         $file.WriteNewBytes($Bytes);Assert-PlatformFileIdentity -Lease $file -Expected $expected -SingleLink -VerifyPath|Out-Null
