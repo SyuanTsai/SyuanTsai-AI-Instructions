@@ -142,12 +142,12 @@ Describe 'Catalog v3 and Lock v4 bridge' {
         }
     }
 
-    # Scenario: A legacy writer is invoked against an existing v4 document.
-    # Purpose: Preserve v4 rows until a protected scope-plan writer can rebuild them.
+    # Scenario: The legacy payload serializer is invoked against an existing v4 document.
+    # Purpose: Keep the v4 bytes intact and require the protected scope-plan entrypoint.
     It 'UnitT50_refuses_to_overwrite_a_v4_lock_using_the_legacy_generator' {
         $case = Write-BridgeCase (Get-Content -Raw $script:example)
         $hash = (Get-FileHash $case.lockPath).Hash
-        ({ & (Join-Path $script:root 'scripts/update-skills-catalog-lock.ps1') -OutputPath $case.lockPath -Check } | Should -Throw -PassThru).Exception.Message |
+        ({ & (Join-Path $script:root 'scripts/Build-SkillsCatalogPayload.ps1') -OutputPath $case.lockPath -Check } | Should -Throw -PassThru).Exception.Message |
             Should -BeLike '*protected consumer scope-plan generator*'
         (Get-FileHash $case.lockPath).Hash | Should -Be $hash
     }

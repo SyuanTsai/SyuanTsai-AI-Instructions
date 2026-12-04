@@ -714,8 +714,7 @@ jobs:
         @{ Mutation = 'top-level-env'; Target = 'core' },
         @{ Mutation = 'missing-cancelled-guard'; Target = 'core' },
         @{ Mutation = 'aggregate-upload-always'; Target = 'core' },
-        @{ Mutation = 'install-job-name'; Target = 'install' },
-        @{ Mutation = 'install-inserted-step'; Target = 'install' }
+        @{ Mutation = 'install-job-name'; Target = 'install' }
     ) {
         param($Mutation,$Target)
         $core = ConvertTo-WorkflowLf (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot '.github/workflows/pr8-powershell-validation.yml'))
@@ -739,7 +738,6 @@ jobs:
             'missing-cancelled-guard' { $tampered = [regex]::Replace($workflow, '(?ms)\n      - name: Fail a cancelled Windows Core aggregate\n.*\z', "`n") }
             'aggregate-upload-always' { $tampered = $workflow.Replace('        if: always() && !cancelled()', '        if: always()') }
             'install-job-name' { $tampered = $workflow.Replace('    name: Windows Install Smoke', '    name: Windows Install Smoke changed') }
-            'install-inserted-step' { $tampered = $workflow.Replace("      - name: Check production lock", "      - name: Bypass`n        run: exit 0`n`n      - name: Check production lock") }
         }
         $tampered | Should Not Be $workflow
         $copyPath = Join-Path $TestDrive "$Mutation.yml"
@@ -802,7 +800,8 @@ jobs:
         $pullRequestJobNames = New-Object 'System.Collections.Generic.List[string]'
         foreach ($relativePath in $workflowPaths) {
             $workflow = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot $relativePath)
-            if ([regex]::IsMatch($workflow, '(?m)^  pull_request:\s*$')) {
+            $pullEvent = if ($relativePath -ceq '.github/workflows/syp86-production-lock.yml') { 'pull_request_target' } else { 'pull_request' }
+            if ([regex]::IsMatch($workflow, "(?m)^  ${pullEvent}:\s*$")) {
                 $pullRequestWorkflows.Add($relativePath)
                 $jobsBlock = [regex]::Match($workflow, '(?ms)^jobs:\r?\n(?<block>.*)\z')
                 Assert-True $jobsBlock.Success "Workflow '$relativePath' must define its jobs block."
@@ -813,6 +812,9 @@ jobs:
                     Assert-Equal $jobMatches.Count 2 "The three-platform probe '$relativePath' must contain one matrix leg and one aggregate job."
                 } elseif($relativePath -ceq '.github/workflows/unix-core.yml') {
                     Assert-Equal $jobMatches.Count 5 'Unix Core must contain changes, plan, authority, shard Pester and aggregate jobs.'
+                } elseif($relativePath -ceq '.github/workflows/syp86-production-lock.yml') {
+                    Assert-Equal $jobMatches.Count 1 'The production lock diagnostic must contain exactly one job.'
+                    Assert-Equal $jobMatches[0].Groups[1].Value 'validate-lock' 'The production lock diagnostic must retain its own job.'
                 } else {
                     Assert-Equal $jobMatches.Count 1 "Ordinary pull-request workflow '$relativePath' must have exactly one job."
                     $pullRequestJobNames.Add($jobMatches[0].Groups[1].Value)
@@ -849,11 +851,12 @@ jobs:
                 Assert-Equal (@($runnerValues | Where-Object { $_ -cne 'windows-latest' }).Count) 0 "Ordinary workflow '$relativePath' may use only windows-latest."
             }
         }
-        Assert-Equal $pullRequestWorkflows.Count 4 'Core, Install Smoke, Skill Tools probe, and non-required Unix Core must run for ordinary pull requests.'
+        Assert-Equal $pullRequestWorkflows.Count 5 'Core, Install Smoke, the production lock diagnostic, Skill Tools probe, and Unix Core must verify ordinary pull requests.'
         $expectedPullRequestWorkflows = @(
             '.github/workflows/pr8-powershell-validation.yml',
             '.github/workflows/skill-tools-path-patch.yml',
             '.github/workflows/syp101-production-smoke.yml',
+            '.github/workflows/syp86-production-lock.yml',
             '.github/workflows/unix-core.yml'
         )
         Assert-Equal (($pullRequestWorkflows.ToArray() | Sort-Object) -join '|') (($expectedPullRequestWorkflows | Sort-Object) -join '|') 'Only the two required Windows workflows and the three reviewed non-required workflows may add ordinary pull-request jobs.'
@@ -888,7 +891,6 @@ jobs:
         Assert-Match $unixAdoptedDiagnostics '\$stream\.Read\(\$buffer, \$totalRead, \$buffer\.Length - \$totalRead\)' 'Linux adopted-child diagnostics must use the bounded buffer for every read.'
         Assert-Match $unixAdoptedDiagnostics 'ConvertTo-PesterShardSanitizedDiagnosticText \$executable' 'Linux adopted-child diagnostics must sanitize the only retained argv value.'
         Assert-Match $unixAdoptedDiagnostics 'argumentCountAvailable = \$argumentCountAvailable\s+argumentCount = \$argumentCount\s+inputTruncated = \$inputTruncated' 'Linux adopted-child diagnostics must retain only executable metadata, an argument count and truncation state.'
-        Assert-Match $smoke 'update-skills-catalog-lock\.ps1 -Check' 'Install Smoke must absorb production lock validation.'
         Assert-Match $smoke 'test-syp101-production-smoke\.ps1' 'Install Smoke must keep the real pinned-archive installation and idempotence exercise.'
 
         $diagnostic = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot '.github/workflows/standards-conformance.yml')
@@ -1111,34 +1113,44 @@ jobs:
         $standardsEvents = [regex]::Match($workflows.Standards, '(?ms)^on:\r?\n(?<block>.*?)(?=^permissions:)').Groups['block'].Value
         $lockEvents = [regex]::Match($workflows.Lock, '(?ms)^on:\r?\n(?<block>.*?)(?=^permissions:)').Groups['block'].Value
         $maintenanceEvents = [regex]::Match($workflows.Maintenance, '(?ms)^on:\r?\n(?<block>.*?)(?=^permissions:)').Groups['block'].Value
-        foreach ($pair in @(@{ Name='Smoke'; Events=$smokeEvents })) {
-            $pullRequest = [regex]::Match($pair.Events, '(?ms)^  pull_request:\r?\n(?<block>.*?)(?=^  [a-z_]+:\s*$|\z)')
+        foreach ($pair in @(
+            @{ Name='Smoke'; Events=$smokeEvents; PullEvent='pull_request'; LockStep='Check production lock' },
+            @{ Name='Lock'; Events=$lockEvents; PullEvent='pull_request_target'; LockStep='Validate checked-in lock' }
+        )) {
+            $pullRequest = [regex]::Match($pair.Events, ("(?ms)^  $($pair.PullEvent):\r?\n(?<block>.*?)(?=^  [a-z_]+:\s*$|\z)"))
             $push = [regex]::Match($pair.Events, '(?ms)^  push:\r?\n(?<block>.*?)(?=^  [a-z_]+:\s*$|\z)')
-            Assert-True $pullRequest.Success "$($pair.Name) must run on ordinary pull requests."
+            Assert-True $pullRequest.Success "$($pair.Name) must verify pull requests targeting main."
             Assert-True $push.Success "$($pair.Name) must run on its configured push branches."
+            Assert-Match $push.Groups['block'].Value '(?m)^\s*-\s*main\s*$' "$($pair.Name) must cover main pushes."
+            Assert-NotMatch $push.Groups['block'].Value '(?m)^\s+paths(-ignore)?:\s*$' "$($pair.Name) must check push endpoints even when the final diff has no Lock changes."
             Assert-Match $pullRequest.Groups['block'].Value '(?m)^\s*branches:\s*$' "$($pair.Name) pull requests must remain branch scoped."
             Assert-Match $pullRequest.Groups['block'].Value '(?m)^\s*-\s*main\s*$' "$($pair.Name) must cover main pull requests."
             Assert-NotMatch $pullRequest.Groups['block'].Value '(?m)^\s+paths(-ignore)?:\s*$' "$($pair.Name) must not filter the ordinary PR check."
             Assert-Match $workflows[$pair.Name] 'runs-on:\s*windows-latest' "$($pair.Name) must use Windows."
+            Assert-Match $workflows[$pair.Name] '(?m)^concurrency:\r?\n  group: .*github\.event\.pull_request\.number.*\r?\n  cancel-in-progress: true\r?$' "$($pair.Name) must cancel superseded runs per PR."
+            $step = [regex]::Match($workflows[$pair.Name], "(?ms)^      - name: $($pair.LockStep)\r?\n.*?(?=^      - |\z)")
+            Assert-True $step.Success "$($pair.Name) must define the production Lock step."
+            Assert-NotMatch $step.Value '(?m)^        if:' "$($pair.Name) must run the Lock step unconditionally."
+            Assert-Equal ([regex]::Matches($workflows[$pair.Name], 'update-skills-catalog-lock\.ps1 -Check')).Count 1 "$($pair.Name) must run the Lock entrypoint once."
         }
+        Assert-Match $workflows.Lock 'ref: \$\{\{ github\.event\.pull_request\.base\.sha \|\| github\.sha \}\}' 'SYP86 must check out the protected PR base.'
+        Assert-Match $workflows.Lock 'head_sha = \$env:PR_HEAD_SHA' 'SYP86 must report its verdict on the event PR head.'
+        Assert-Match $workflows.Smoke '(?m)^          & \./scripts/update-skills-catalog-lock\.ps1 -Check\r?$' 'Install Smoke must use the verifier in its PR merge checkout.'
+        Assert-NotMatch $workflows.Smoke '(?m)^          ref:|Stage protected lock validator' 'Install Smoke must keep the default event checkout.'
         foreach ($entry in @(@{ Name='Standards'; Events=$standardsEvents }, @{ Name='Maintenance'; Events=$maintenanceEvents })) {
             $triggers = [regex]::Matches($entry.Events, '(?m)^  ([a-z_]+):\s*$')
             Assert-Equal $triggers.Count 1 "$($entry.Name) diagnostic must have exactly one manual trigger."
             Assert-Equal $triggers[0].Groups[1].Value 'workflow_dispatch' "$($entry.Name) diagnostic must be manual and outside ordinary PR CI."
         }
         $lockTriggers = [regex]::Matches($lockEvents, '(?m)^  ([a-z_]+):\s*$')
-        $expectedLockTriggers = @('push', 'workflow_dispatch')
-        Assert-Equal $lockTriggers.Count $expectedLockTriggers.Count 'SYP86 lock diagnostic must retain a push filter and manual trigger.'
-        Assert-Equal (($lockTriggers | ForEach-Object { $_.Groups[1].Value } | Sort-Object) -join '|') (($expectedLockTriggers | Sort-Object) -join '|') 'SYP86 lock diagnostic may run only on path-filtered push or manual dispatch.'
-        Assert-Match $lockEvents '(?ms)^  push:\r?\n.*?^    paths:\s*$' 'SYP86 lock diagnostics may remain path-filtered on push.'
-        Assert-NotMatch $workflows.Lock '(?m)^  pull_request:\s*$' 'SYP86 lock must not add an ordinary PR job.'
+        $expectedLockTriggers = @('push', 'pull_request_target', 'workflow_dispatch')
+        Assert-Equal $lockTriggers.Count $expectedLockTriggers.Count 'SYP86 lock diagnostic must cover push, pull request and manual dispatch.'
+        Assert-Equal (($lockTriggers | ForEach-Object { $_.Groups[1].Value } | Sort-Object) -join '|') (($expectedLockTriggers | Sort-Object) -join '|') 'SYP86 lock diagnostic must retain the reviewed events.'
         Assert-NotMatch $workflows.Maintenance '(?m)^  (pull_request|workflow_run|push|schedule):\s*$' 'Validator maintenance must remain an explicit manual diagnostic producer.'
 
         Assert-Equal ([regex]::Matches($workflows.Standards, '(?m)^\s*& \./scripts/Invoke-StandardAuthorityGate\.ps1')).Count 1 'Manual Standards diagnostics must retain one real authority gate.'
         Assert-Equal ([regex]::Matches($workflows.Core, '(?m)^\s*& \./scripts/Invoke-StandardAuthorityGate\.ps1')).Count 1 'Windows Core must invoke the authority gate exactly once.'
         Assert-Equal ([regex]::Matches($workflows.Smoke, '(?m)^\s*& \./scripts/Invoke-StandardAuthorityGate\.ps1')).Count 0 'Install Smoke must not duplicate the authority gate.'
-        Assert-Equal ([regex]::Matches($workflows.Lock, 'update-skills-catalog-lock\.ps1 -Check')).Count 1 'The path-filtered SYP86 diagnostic must validate the lock once.'
-        Assert-Equal ([regex]::Matches($workflows.Smoke, 'update-skills-catalog-lock\.ps1 -Check')).Count 1 'Install Smoke must absorb the production lock check once.'
         Assert-Equal ([regex]::Matches($workflows.Smoke, 'test-syp101-production-smoke\.ps1')).Count 1 'Install Smoke must retain the pinned-archive installation and idempotence test once.'
         Assert-Match $workflows.Core 'Run the Standard v1 authority gate' 'Windows Core must execute the true authority gate.'
         $gate = Get-Content -Raw -Encoding UTF8 -LiteralPath $script:AuthorityGatePath

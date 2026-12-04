@@ -597,9 +597,10 @@ Personal artifacts 必須保持 untracked。Bootstrap 以 `git rev-parse --show-
 
 ```powershell
 Invoke-Pester -Script .\tests -PassThru
-.\scripts\update-skills-catalog-lock.ps1 -Check
 git diff --check
 ```
+
+Production Lock 的本機查核與 CI 判定方式見 [Lock v4 驗證說明](catalog/README.md#lock-v4-bridge)。
 
 Production smoke 會用目前 clean pinned commit 安裝 temporary Codex Home，透過 real immutable archives 對 disposable target 執行兩次 bootstrap，先套用 temporary USER Skills，再驗證 consumer Instructions manifest、零共用 Skill entries、USER bytes 不變、project Skill 保留、exact bytes、clean status、unchanged HEAD/index 與 stable `PersonalAgent` evidence：
 

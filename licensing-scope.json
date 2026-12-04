@@ -1052,6 +1052,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "scripts/Build-SkillsCatalogPayload.ps1",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "scripts/Assert-UnixCoreAggregate.ps1",
       "license": "Apache-2.0"
     },

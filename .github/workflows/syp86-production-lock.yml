@@ -4,44 +4,62 @@ on:
   push:
     branches:
       - main
-      - syp-86
-      - syp-101
-    paths:
-      - 'catalog/skills-catalog.json'
-      - 'catalog/skills-catalog.sources.json'
-      - 'catalog/skills-catalog-lock.json'
-      - 'scripts/update-skills-catalog-lock.ps1'
-      - 'scripts/skills-catalog-contract.psm1'
-      - 'scripts/safe-zip.psm1'
-      - 'scripts/skills-source-retrieval.psm1'
-      - 'scripts/skills-source-acquisition.psm1'
-      - '.github/workflows/syp86-production-lock.yml'
+  pull_request_target:
+    branches:
+      - main
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   validate-lock:
-    name: Production lock check (manual or path-filtered push diagnostic)
+    name: Production lock check
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
       contents: read
+      checks: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Provision CI runner prerequisites
         uses: ./.github/actions/runner-prerequisites
         with:
-          tools: git
+          tools: git,python
 
       - name: Validate checked-in lock
+        id: production-lock
         shell: pwsh
         run: |
+          & ./scripts/update-skills-catalog-lock.ps1 -Check -WorkflowCheck
+
+      - name: Report production lock on the PR head
+        if: ${{ always() && github.event_name == 'pull_request_target' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LOCK_OUTCOME: ${{ steps.production-lock.outcome }}
+        run: |
           $ErrorActionPreference = 'Stop'
-          & ./scripts/update-skills-catalog-lock.ps1 -Check
-          if (-not $?) { throw 'The checked-in production catalog lock is stale or invalid.' }
+          if ($env:PR_HEAD_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid PR head for the production Lock check.' }
+          $conclusion = if ($env:LOCK_OUTCOME -ceq 'success') { 'success' } else { 'failure' }
+          $check = @{
+            name = 'Production lock check'
+            head_sha = $env:PR_HEAD_SHA
+            status = 'completed'
+            conclusion = $conclusion
+            details_url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          }
+          $check | ConvertTo-Json -Compress | gh api --method POST "repos/$env:GITHUB_REPOSITORY/check-runs" --input - --silent
+          if ($LASTEXITCODE -ne 0) { throw 'Could not report the production Lock check on the PR head.' }
