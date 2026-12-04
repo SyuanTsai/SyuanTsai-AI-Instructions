@@ -243,6 +243,9 @@ function Get-PesterShardChildEnvironment {
         if ($null -ne $value) { $values[$name] = $value }
     }
     $values['PSModulePath'] = Join-Path $PSHOME 'Modules'
+    if ($isWindowsHost -and [Environment]::GetEnvironmentVariable('SYP_CI_REQUIRE_CONPTY','Process') -ceq '1') {
+        $values['SYP_CI_REQUIRE_CONPTY'] = '1'
+    }
     if (-not $isWindowsHost) {
         # GitHub's macOS TMPDIR commonly traverses the /var -> /private/var
         # alias. Retain the runner-owned canonical temporary boundary so tests

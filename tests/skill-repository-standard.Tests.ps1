@@ -2858,12 +2858,27 @@ public sealed class C245NonCooperativeStream : Stream {
 
         . $script:AuthorityGatePath -DefineFunctionsOnly
 
-        foreach ($workflowText in @($workflow, $requiredWorkflow)) {
+        foreach ($entry in @(
+            @{ Text = $workflow; Job = 'diagnostic'; Gate = 'Run canonical Standard v1 authority gate' },
+            @{ Text = $requiredWorkflow; Job = 'authority'; Gate = 'Run the Standard v1 authority gate' }
+        )) {
+            $workflowText = $entry.Text
             Assert-NotMatch $workflowText 'actions/setup-go|STANDARD_GO_RUNTIME_VERSION|STANDARD_GO_COMMAND_PATH|GITHUB_TOKEN' 'Ordinary authority workflows must not set up Go or pass external release credentials.'
             Assert-Match $workflowText "persist-credentials:\s*false" 'Authority checkout credentials must remain disabled.'
-            Assert-Match $workflowText 'Install-Module Pester -RequiredVersion 4\.10\.1 -Scope CurrentUser -Force -SkipPublisherCheck' 'Each ordinary authority workflow must provision the pinned Pester version when absent.'
+            $job = [regex]::Match($workflowText, "(?ms)^  $($entry.Job):\r?\n.*?(?=^  [\w-]+:|\z)").Value
+            $pesterSetup = [regex]::Match($job, '(?m)^        uses: \./\.github/actions/runner-prerequisites\r?\n        with:\r?\n          tools: (?:[\w-]+,[ \t]*)*pester(?:,[ \t]*[\w-]+)*[ \t]*\r?$')
+            $gateIndex = $job.IndexOf("      - name: $($entry.Gate)", [StringComparison]::Ordinal)
+            if (-not $pesterSetup.Success -or $gateIndex -lt ($pesterSetup.Index + $pesterSetup.Length)) {
+                throw "The '$($entry.Job)' job must request the shared Pester prerequisite before running the authority gate."
+            }
             Assert-Match $workflowText '-CandidateRoot \$candidateRoot -AuthorityRoot \$candidateRoot -CandidateRevision \$revision -AuthorityRevision \$revision -EventName \$env:GITHUB_EVENT_NAME -ResultArtifact ''[^'']+\.json''' 'Each ordinary workflow must pass both roots, full revision identities, event name, and a checkout-external relative result name.'
         }
+        $action = Get-Content -Raw -Encoding UTF8 (Join-Path $script:RepositoryRoot '.github/actions/runner-prerequisites/action.yml')
+        $initializer = Get-Content -Raw -Encoding UTF8 (Join-Path $script:RepositoryRoot 'scripts/ci/Initialize-Runner.ps1')
+        Assert-Match $action 'RUNNER_PREREQUISITE_TOOLS: \$\{\{ inputs\.tools \}\}' 'The shared action must forward the requested prerequisites.'
+        Assert-Match $action 'Initialize-Runner\.ps1''\) -Tools "pwsh,\$env:RUNNER_PREREQUISITE_TOOLS"' 'The shared action must dispatch prerequisite selection to the initializer.'
+        Assert-Match $initializer '''pester'' \{ Initialize-Pester \(\[version\]''4\.10\.1''\) \}' 'The ordinary Pester prerequisite must select the pinned version.'
+        Assert-Match $initializer 'Install-Module Pester -RequiredVersion \$Version -Repository PSGallery -Scope CurrentUser -Force -SkipPublisherCheck' 'The shared initializer must provision the pinned Pester version when absent.'
 
         Assert-Match $workflow 'Run canonical Standard v1 authority gate' 'Standards workflow must execute the shared authority gate.'
         Assert-Match $requiredWorkflow 'name:\s*Windows Core' 'The Windows Core automatic authority job must remain present.'

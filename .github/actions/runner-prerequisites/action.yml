@@ -1,0 +1,35 @@
+name: Provision CI runner prerequisites
+description: Select the verified PowerShell runtime and provision the requested runner tools and capabilities.
+inputs:
+  tools:
+    description: Comma-separated checks in addition to PowerShell (git, python, jq, node, pester, pester5, test-host).
+    required: false
+    default: git
+runs:
+  using: composite
+  steps:
+    - name: Restore PowerShell archive cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/pwsh-cache
+        key: ci-pwsh-7.6.6-${{ runner.os }}-${{ runner.arch }}-v1
+
+    - name: Provision pinned PowerShell on Windows
+      if: runner.os == 'Windows'
+      shell: cmd
+      run: |
+        "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%GITHUB_ACTION_PATH%\..\..\..\scripts\ci\Install-PowerShell.ps1"
+        exit /b %ERRORLEVEL%
+
+    - name: Provision pinned PowerShell on Unix
+      if: runner.os != 'Windows'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../../../scripts/ci/Install-PowerShell.sh"
+
+    - name: Verify runtime and provision requested prerequisites
+      shell: pwsh
+      env:
+        RUNNER_PREREQUISITE_TOOLS: ${{ inputs.tools }}
+      run: |
+        & (Join-Path $env:GITHUB_ACTION_PATH '../../../scripts/ci/Initialize-Runner.ps1') -Tools "pwsh,$env:RUNNER_PREREQUISITE_TOOLS"
+        if (-not $?) { exit 1 }

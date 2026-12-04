@@ -576,6 +576,24 @@ public static class P02AEnvironmentContract {
             [P02AEnvironmentContract]::InvalidEntry($environment) | Should Be ''
             $environment['SYP154_PESTER_SHARD_PATHS'] | Should Be '["selected.Tests.ps1"]'
         }
+
+        It 'UnitT26_only_forwards_the_enabled_Windows_ConPTY_requirement' {
+            . (Get-P02AExecutorFunction 'Get-PesterShardChildEnvironment')
+            $name = 'SYP_CI_REQUIRE_CONPTY'
+            $original = [Environment]::GetEnvironmentVariable($name)
+            try {
+                foreach ($value in @($null, '0', 'other')) {
+                    [Environment]::SetEnvironmentVariable($name, $value)
+                    (Get-PesterShardChildEnvironment).ContainsKey($name) | Should Be $false
+                }
+                [Environment]::SetEnvironmentVariable($name, '1')
+                $environment = Get-PesterShardChildEnvironment
+                $environment.ContainsKey($name) | Should Be $IsWindows
+                if ($IsWindows) { $environment[$name] | Should Be '1' }
+            } finally {
+                [Environment]::SetEnvironmentVariable($name, $original)
+            }
+        }
     }
 
     Context 'Path ancestor validation' {

@@ -144,15 +144,15 @@
       "license": "Apache-2.0"
     },
     {
+      "path": ".github/actions/runner-prerequisites/action.yml",
+      "license": "Apache-2.0"
+    },
+    {
       "path": ".github/copilot-instructions.en.md",
       "license": "Apache-2.0"
     },
     {
       "path": ".github/copilot-instructions.md",
-      "license": "Apache-2.0"
-    },
-    {
-      "path": ".github/actions/setup-unix-core-pwsh/action.yml",
       "license": "Apache-2.0"
     },
     {
@@ -185,6 +185,18 @@
     },
     {
       "path": "AGENTS.md",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "KNOWN-LIMITATIONS.md",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "SYP-794-CI216-RESULT.md",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "SYP-794-RESULT.md",
       "license": "Apache-2.0"
     },
     {
@@ -237,6 +249,42 @@
     },
     {
       "path": "scripts/Invoke-StandardStaticScan.ps1",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "scripts/ci/ConPtyBridge.cs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "scripts/ci/ConPtyLauncher.cs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "scripts/ci/Initialize-Runner.ps1",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "scripts/ci/Install-PowerShell.ps1",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "scripts/ci/Install-PowerShell.sh",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "scripts/ci/Invoke-RunnerTerminal.ps1",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "scripts/ci/RunnerPrerequisites.psm1",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "scripts/ci/TerminalInput.cs",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "scripts/ci/Test-Terminal.ps1",
       "license": "Apache-2.0"
     },
     {
