@@ -82,7 +82,7 @@
                 @{ Path = 'platform/MacOS.psm1'; Sha256 = '9a07e650127ef05a22969169a54af4bcb5eacb084f9dc47ad95e6d22050869af' },
                 @{ Path = 'Resolve-StandardValidationTool.ps1'; Sha256 = '9982f4e6f5dc83801612c2e2a39777a9b4fd8858e5f983a7beec98ddb3930901' },
                 @{ Path = 'platform/OwnedProcess.cs'; Sha256 = '0864e48bc149ffb5f64e43eae39e89b6a9b9e172f5cfa8c636c54815e4470c06' },
-                @{ Path = 'platform/UnixProcess.cs'; Sha256 = '87fbc80d69a6b66e5cb946a5a50096d79c5a090a5053db12d217803d08172a25' },
+                @{ Path = 'platform/UnixProcess.cs'; Sha256 = 'fef91ca5cf6a44b8aa0af210bfa761fce511d9dd639d2dba709ecf522d4ef53f' },
                 @{ Path = 'platform/WindowsProcess.cs'; Sha256 = '7b8a0cddd3b9809b861801fe1d6a618684e2ca6fa13f9334825c5c9da5b2d8d6' }
             )
         }

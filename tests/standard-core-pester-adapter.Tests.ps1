@@ -662,6 +662,25 @@ public static class P02AEnvironmentContract {
             } finally { Pop-Location }
         }
 
+        # Scenario: Pester reports a positive failure count without a matching case.
+        # Purpose: Keep the Pester counts and emit the phase and reason in the child result itself.
+        It 'UnitT36_adds_diagnostics_only_for_failed_counts_without_failed_cases' {
+            . (Get-P02AExecutorFunction 'Set-PesterShardUnreportedFailure')
+            $unreported = [ordered]@{ status='completed'; FailedCount=1; PassedCount=2 }
+            Set-PesterShardUnreportedFailure -Summary $unreported -Cases @(@{result='Passed'},@{result='Pending'})
+            $unreported.FailedCount | Should -Be 1
+            $unreported.PassedCount | Should -Be 2
+            $unreported.failurePhase | Should -Be 'pester-result'
+            $unreported.failureMessage | Should -Match 'FailedCount=1.*no Failed case'
+
+            $reported = [ordered]@{ status='completed'; FailedCount=1 }
+            Set-PesterShardUnreportedFailure -Summary $reported -Cases @(@{result='Failed'})
+            $reported.Contains('failurePhase') | Should -Be $false
+            $passed = [ordered]@{ status='completed'; FailedCount=0 }
+            Set-PesterShardUnreportedFailure -Summary $passed -Cases @()
+            $passed.Contains('failurePhase') | Should -Be $false
+        }
+
         # Scenario: A startup exception wraps another exception containing sensitive diagnostic data.
         # Purpose: Preserve exception types and inner causes while bounding and sanitizing output.
         It 'UnitT37_formats_bounded_sanitized_exception_chains' {

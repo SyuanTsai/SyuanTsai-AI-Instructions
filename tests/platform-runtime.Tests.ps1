@@ -1917,6 +1917,63 @@ public static class UnixObservationFixture
         }
     }
 
+    # Scenario: An escaped leaf's parent exits after the leaf's pidfd is bound.
+    # Purpose: Re-observe the same identity and require positive ownership before signalling or reaping it.
+    It 'UnitT266_refreshes_the_bound_leaf_when_its_parent_exits_<mode>' -TestCases @(
+        @{ mode = 'owned-parent'; newParent = 400; expectedOwned = $true }
+        @{ mode = 'supervisor'; newParent = 100; expectedOwned = $false }
+        @{ mode = 'inventory-error'; newParent = 0; expectedOwned = $false }
+    ) {
+        param($mode, $newParent, $expectedOwned)
+        $f = New-UnixObservationFixture
+        $state = $f.State
+        $state.Pids = [int[]]@(100, 200, 300, 400)
+        $state.Table[300] = New-UnixTestStat 300 200 200 'old-parent'
+        $state.Table[400] = New-UnixTestStat 400 200 200 'new-parent'
+        Invoke-UnixTestMethod $f.Control Poll
+        $state.Pids += 500
+        $state.Table[500] = New-UnixTestStat 500 300 500 'leaf'
+        $state.ReparentedLeaf = if ($mode -eq 'inventory-error') { [IO.IOException]::new('fixture-candidate-inventory-error', 5) }
+        else { New-UnixTestStat 500 $newParent 500 'leaf' 'Z' }
+        $state.OriginalProbeCount = 0
+        Set-UnixTestField $f.Control sendPidfdSignal ([Func[int,int,int]]{
+            param($fd,$signal)
+            $state.PidfdSignals.Add("${fd}:$signal")
+            if ($fd -eq 1300 -and $signal -eq 0) {
+                $state.OriginalProbeCount++
+                $state.Table.Remove(300)
+                $state.Table[500] = $state.ReparentedLeaf
+                return 3
+            }
+            return 0
+        }.GetNewClosure())
+
+        if ($mode -eq 'inventory-error') {
+            { Invoke-UnixTestMethod $f.Control Poll } | Should -Throw
+            $f.Owned.ContainsKey(500) | Should -Be $false
+            $state.ClosedPidfds | Should -Contain 1500
+            $f.Control.Uncertainty | Should -Match 'inventory-incomplete'
+            return
+        }
+        Invoke-UnixTestMethod $f.Control Poll
+        $state.OriginalProbeCount | Should -Be 1
+        $f.Owned.ContainsKey(500) | Should -Be $expectedOwned
+        Invoke-UnixTestMethod $f.Control Signal @($true) | Out-Null
+        if ($expectedOwned) {
+            $state.PidfdSignals | Should -Contain '1500:9'
+            $f.Control.Uncertainty | Should -BeNullOrEmpty
+            $state.Table[500] = New-UnixTestStat 500 100 500 'leaf' 'Z'
+            Invoke-UnixTestMethod $f.Control Poll
+            $state.Waited | Should -Contain 500
+        }
+        else {
+            $state.PidfdSignals | Should -Not -Contain '1500:9'
+            $state.Waited | Should -Not -Contain 500
+            $f.Control.Uncertainty | Should -Match 'owned-attribution-lost: 500.*parent=100'
+        }
+        $state.ClosedPidfds | Should -Contain 1500
+    }
+
     # Scenario: Signalling one bound process throws while another owned descendant remains live.
     # Purpose: A per-process error must not prevent termination attempts on the other bindings.
     It 'UnitT270_continues_bound_signalling_after_one_target_fails' {

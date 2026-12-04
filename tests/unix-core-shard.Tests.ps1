@@ -59,10 +59,14 @@ $file = [string]$SelectedTestFileNames[0]
 [IO.File]::AppendAllText((Join-Path $root 'calls.txt'), $file + "`n", [Text.UTF8Encoding]::new($false))
 $map = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $root 'fixture-map.json') | ConvertFrom-Json
 $entry = $map.PSObject.Properties[$file].Value
+$safeName = $file -replace '[^A-Za-z0-9_.-]', '-'
+$resultPath = Join-Path $EvidenceRoot "pester-shard-$safeName-x.json"
+if ($null -ne $entry.processEvidence) {
+    $processPath = Join-Path $EvidenceRoot "pester-shard-$safeName-x.process.json"
+    [IO.File]::WriteAllText($processPath, ($entry.processEvidence | ConvertTo-Json -Depth 6 -Compress), [Text.UTF8Encoding]::new($false))
+}
 if (-not [bool]$entry.missingResult) {
     [IO.Directory]::CreateDirectory($EvidenceRoot) | Out-Null
-    $safeName = $file -replace '[^A-Za-z0-9_.-]', '-'
-    $resultPath = Join-Path $EvidenceRoot "pester-shard-$safeName-x.json"
     $cases = [object[]]@($entry.cases)
     $failed = @($cases | Where-Object result -notin @('Passed','Skipped')).Count
     $skipped = @($cases | Where-Object result -ceq 'Skipped').Count
@@ -70,12 +74,21 @@ if (-not [bool]$entry.missingResult) {
     $summary = [ordered]@{
         status = $(if ([string]::IsNullOrWhiteSpace([string]$entry.status)) { 'completed' } else { [string]$entry.status })
         TotalCount = $cases.Count; PassedCount = $passed; FailedCount = $failed; SkippedCount = $skipped
-        PendingCount = 0; InconclusiveCount = 0; failurePhase = [string]$entry.failurePhase
+        PendingCount = 0; InconclusiveCount = 0
     }
+    if ($null -ne $entry.failedCount) { $summary.FailedCount = [int]$entry.failedCount }
+    if ($entry.failurePhase) { $summary.failurePhase = [string]$entry.failurePhase; $summary.failureMessage = [string]$entry.failureMessage }
     [IO.File]::WriteAllText($resultPath, ($summary | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText(($resultPath + '.cases.json'), ([ordered]@{ cases=$cases } | ConvertTo-Json -Depth 6 -Compress), [Text.UTF8Encoding]::new($false))
 }
-if ([bool]$entry.throwExecutor) { throw "stub executor failure for $file" }
+if ([bool]$entry.throwExecutor) {
+    $failure = [InvalidOperationException]::new("stub executor failure for $file")
+    if ($entry.hostFailurePhase) {
+        $failure.Data['PesterShardFailurePhase'] = [string]$entry.hostFailurePhase
+        $failure.Data['PesterShardFailureMessage'] = [string]$entry.hostFailureMessage
+    }
+    throw $failure
+}
 '@
     $executorPath = Join-Path $Root 'stub-executor.ps1'
     Set-UnixCoreTestText $executorPath $stub
@@ -293,5 +306,65 @@ Describe 'Unix Core fixed-shard runner' {
         $working = Get-Content -Raw -Encoding UTF8 (Join-Path $root 'working-directory.json') | ConvertFrom-Json
         [IO.Path]::GetFullPath([string]$working.location) | Should Be ([IO.Path]::GetFullPath($root))
         [IO.Path]::GetFullPath([string]$working.currentDirectory) | Should Be ([IO.Path]::GetFullPath($root))
+    }
+
+    # Scenario: Cleanup fails after successful tests, or deadline or write failures leave evidence missing.
+    # Purpose: Propagate the failure phase and reason while preserving the outcome and actual test counts.
+    It 'UnitT08_reports_runner_evidence_for_<Phase>' -TestCases @(
+        @{ Phase='cleanup-failed'; Status='cleanup-failed'; Reason='Process cleanup unconfirmed: owned-attribution-lost: 42'; MissingResult=$false; PassedCount=1 }
+        @{ Phase='timed-out'; Status='timed-out'; Reason='The Pester child reached its execution deadline.'; MissingResult=$true; PassedCount=0 }
+        @{ Phase='write-pester-result'; Status='failed'; Reason='The Pester child could not write its result JSON (exit code 4).'; MissingResult=$true; PassedCount=0 }
+        @{ Phase='write-process-evidence'; Status=''; Reason='Could not publish the process receipt.'; MissingResult=$true; PassedCount=0 }
+    ) {
+        param($Phase,$Status,$Reason,$MissingResult,$PassedCount)
+        $root = Join-Path $TestDrive "UnitT08_$Phase"
+        $files = @('process.Tests.ps1')
+        $entry = @{
+            cases=@(@{name='test passes';result='Passed'}); throwExecutor=$true; missingResult=$MissingResult
+        }
+        if ($Status) {
+            $entry.processEvidence = @{status=$Status; error=$Reason}
+            if ($Status -eq 'failed') { $entry.processEvidence.failurePhase = $Phase }
+        } else {
+            $entry.hostFailurePhase = $Phase
+            $entry.hostFailureMessage = $Reason
+        }
+        $map = @{ 'process.Tests.ps1'=$entry }
+        $fixture = New-UnixCoreStubFixture $root $files $map
+        $run = Invoke-UnixCoreFixture $root $files -ExecutorPath $fixture.ExecutorPath -TestRoot $fixture.TestRoot
+
+        $summary = Get-Content -Raw -Encoding UTF8 (Join-Path $run.OutputRoot 'files/01/summary.json') | ConvertFrom-Json
+        $summary.status | Should Be 'failed'
+        $summary.counts.passed | Should Be $PassedCount
+        $summary.counts.failed | Should Be 0
+        $summary.failurePhase | Should Be $Phase
+        $summary.failureMessage | Should Be $Reason
+        ($run.Records -join "`n") | Should Match ([regex]::Escape("[$Phase] $Reason"))
+        $run.Error.Exception.Message | Should Be 'Unix Core linux shard 07 failed: process.Tests.ps1'
+    }
+
+    # Scenario: The result counts a failure with no failed case, including legacy results without a phase.
+    # Purpose: Surface a structured cause and keep the tests failed even when the executor provides no reason.
+    It 'UnitT09_reports_missing_failure_cases_<Mode>' -TestCases @(
+        @{ Mode='legacy'; ChildPhase=''; ChildReason=''; Phase='pester-result'; Reason='Pester reported FailedCount=1, but case evidence contains no Failed case.' }
+        @{ Mode='child'; ChildPhase='invoke-pester'; ChildReason='Pester did not return a result object.'; Phase='invoke-pester'; Reason='Pester did not return a result object.' }
+    ) {
+        param($Mode,$ChildPhase,$ChildReason,$Phase,$Reason)
+        $root = Join-Path $TestDrive "UnitT09_$Mode"
+        $files = @('cases.Tests.ps1')
+        $map = @{ 'cases.Tests.ps1'=@{
+            cases=@(@{name='test passes';result='Passed'}); failedCount=1; throwExecutor=$true
+            failurePhase=$ChildPhase; failureMessage=$ChildReason
+        } }
+        $fixture = New-UnixCoreStubFixture $root $files $map
+        $run = Invoke-UnixCoreFixture $root $files -ExecutorPath $fixture.ExecutorPath -TestRoot $fixture.TestRoot
+
+        $summary = Get-Content -Raw -Encoding UTF8 (Join-Path $run.OutputRoot 'files/01/summary.json') | ConvertFrom-Json
+        $summary.status | Should Be 'failed'
+        $summary.counts.failed | Should Be 1
+        $summary.failurePhase | Should Be $Phase
+        $summary.failureMessage | Should Be $Reason
+        ($run.Records -join "`n") | Should Match ([regex]::Escape("[$Phase] $Reason"))
+        $run.Error.Exception.Message | Should Be 'Unix Core linux shard 07 failed: cases.Tests.ps1'
     }
 }

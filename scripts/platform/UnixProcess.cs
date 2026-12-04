@@ -891,7 +891,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
             Identity ownedRoot, actualRoot;
             bool anchor = !rootReaped && !rootGroupLost && owned.TryGetValue(Pid, out ownedRoot) &&
                 (rootReserved || (last.TryGetValue(Pid, out actualRoot) && actualRoot.Start == ownedRoot.Start && actualRoot.Group == Pid));
-            var unattributed = new HashSet<int>();
+            var unattributed = new Dictionary<int, string>();
             bool changed;
             do
             {
@@ -910,12 +910,24 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                             // A parent may have exited while we were binding it.
                             Identity current;
                             if (!BindIdentityWithObservation(value, out current)) continue;
-                            if (!((anchor && current.Group == Pid && HasLinuxAttributionAnchor(Pid, true)) ||
-                                  HasLinuxAttributionAnchor(current.Parent, false)))
+                            string attributionFailure;
+                            bool attributed = false;
+                            try
                             {
-                                int candidateFd = boundPidfds[Key(value)]; boundPidfds.Remove(Key(value)); closePidfd(candidateFd);
-                                unattributed.Add(value.Pid); continue;
+                                attributionFailure = ConfirmLinuxCandidateAttribution(ref current, anchor);
+                                attributed = attributionFailure == null;
                             }
+                            finally
+                            {
+                                if (!attributed)
+                                {
+                                    string candidateKey = Key(value);
+                                    int candidateFd = boundPidfds[candidateKey];
+                                    boundPidfds.Remove(candidateKey);
+                                    closePidfd(candidateFd);
+                                }
+                            }
+                            if (!attributed) { unattributed[value.Pid] = attributionFailure; continue; }
                             unattributed.Remove(value.Pid);
                             last[value.Pid] = current;
                             owned.Add(value.Pid, current); changed = true; continue;
@@ -924,8 +936,8 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                     }
                 }
             } while (changed);
-            foreach (int pid in unattributed)
-                Unknown("owned-attribution-lost: " + pid.ToString(CultureInfo.InvariantCulture));
+            foreach (var candidate in unattributed)
+                Unknown("owned-attribution-lost: " + candidate.Key.ToString(CultureInfo.InvariantCulture) + " (" + candidate.Value + ")");
             foreach (Identity value in last.Values)
             {
                 if (!mac && value.Parent == supervisor && !owned.ContainsKey(value.Pid) && !baseline.Contains(Key(value)))
@@ -985,6 +997,31 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                     else if (wait.Item1 < 0 && wait.Item3 != 4) Unknown("owned-waitpid-failed: " + wait.Item3); // EINTR retries next poll
                 }
             }
+        }
+
+        private string ConfirmLinuxCandidateAttribution(ref Identity candidate, bool rootGroupAnchored)
+        {
+            if (HasLinuxCandidateAnchor(candidate, rootGroupAnchored)) return null;
+
+            // The parent can exit after we sample the candidate's PPID but
+            // before we validate that parent. Retry against the same pidfd and
+            // a fresh relationship. Adoption by the supervisor alone proves
+            // neither ownership nor cleanup.
+            Identity refreshed = ReadObserved(candidate.Pid, true);
+            if (refreshed == null) return unreadable.Contains(candidate.Pid) ? "candidate-unreadable" : "candidate-no-longer-observed";
+            if (refreshed.Start != candidate.Start) return "candidate-start-identity-changed";
+            int errno = sendPidfdSignal(boundPidfds[Key(candidate)], 0);
+            if (errno != 0) return "candidate-pidfd-probe-errno=" + errno.ToString(CultureInfo.InvariantCulture);
+            candidate = refreshed;
+            if (HasLinuxCandidateAnchor(candidate, rootGroupAnchored)) return null;
+            return "no-verified-anchor, parent=" + candidate.Parent.ToString(CultureInfo.InvariantCulture) +
+                ", group=" + candidate.Group.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private bool HasLinuxCandidateAnchor(Identity candidate, bool rootGroupAnchored)
+        {
+            return (rootGroupAnchored && candidate.Group == Pid && HasLinuxAttributionAnchor(Pid, true)) ||
+                HasLinuxAttributionAnchor(candidate.Parent, false);
         }
 
         private bool HasLinuxAttributionAnchor(int pid, bool requireRootGroup)

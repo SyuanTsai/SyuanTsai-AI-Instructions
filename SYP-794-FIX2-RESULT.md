@@ -1,5 +1,36 @@
 # SYP-794 FIX2 下游 consumer gate 準備穩定性
 
+## 第 8 次修正 · Linux Core shard 01
+
+### CI 證據與根因
+
+- 基準 `216b38d5` 的合併測試執行中，`setup-agent-environment.Tests.ps1` 在 07:17:59 UTC 完成 104/104，`syp214-user-only.Tests.ps1` 在 07:24:43 UTC 完成 81/81。兩次註解都緊接在 Pester 摘要之後。兩檔的註解及逐檔摘要都顯示 `failed 0`。
+- 已下載該次 shard artifact（ID `15819641826`），ZIP 的 SHA-256 與上傳紀錄一致。兩份子程序結果均為 `status=completed`、`FailedCount=0`，cases 各含 104、81 筆 `Passed` 且都未截斷。兩份 `*.process.json` 均為 `status=cleanup-failed`、`exitCode=0`、`CleanedUp=false`，原因皆為 `owned-attribution-lost`。兩份收據均記載 root 已 reap、群組探測為 `ESRCH`、`RemainingPids=[]`、capture reader 已停止及 capture 資源已關閉。逐檔 `executor-outcome.json` 已保存清理失敗原因，原 CI 註解讀到全綠的案例清單後丟掉了該診斷。
+- 兩次失敗都已確定發生在程序歸屬驗證。最可能的時序是候選程序已綁定 pidfd 並讀取 PPID，原父程序隨即結束，下一步驗證仍使用剛讀到的 PPID。歷史收據只有候選 PID，缺少當時 PPID、PGID 和候選的存續狀態，因此無法判定這兩個候選是否都轉到另一個已驗證父程序。Artifact 同時顯示 deadline、輸出配額、案例摘要缺漏及結果 JSON 寫入問題皆未觸發這兩次失敗。
+- 兩份收據的 `terminationReason=cancelled` 來自 `OwnedProcessLease.Stop` 在清理入口填入的預設值。Supervisor 依清理收據判定最終狀態為 `cleanup-failed`。
+
+### 結果產生與失敗路徑
+
+| 階段 | 子程序或 supervisor 的結果 | Unix Core 回報 |
+| --- | --- | --- |
+| Pester 執行完成 | 子程序先寫 cases，再寫結果。Pester 原始計數照錄。失敗案例先收錄，cases 上限為 256。若 `FailedCount > 0` 卻沒有 `Failed` 案例，結果記錄 `failurePhase=pester-result` 與原因，子程序以 2 結束。 | 讀取並保留子程序診斷，舊格式缺少 phase 時以計數與 cases 差異回報。 |
+| 初始化、呼叫 Pester 或彙整失敗 | 子程序的 catch 寫 `status=failed`、`FailedCount=1` 與 `initialization`、`invoke-pester` 或 `summary`。舊流程的 cases 可能缺少，也可能已寫完。若 runtime import 在 catch 之前就失敗，子程序可直接非零結束，結果可能不存在。 | 有子程序診斷時採用該診斷。缺少結果時使用可取得的程序終止證據或回報結果缺失。 |
+| 程序啟動、時間上限、取消、capture、清理 | Supervisor 以程序收據記錄狀態和原因。孤兒、失去歸屬、剩餘 PID、inventory 或 capture 清理未確認都可讓全綠的測試檔失敗，子程序的計數仍照錄。 | 優先回報程序層失敗，包括 `cleanup-failed` 與具體歸屬原因，即使案例全綠或結果檔尚未產生。 |
+| JSON 寫入或讀回 | 結果檔寫入失敗以 4 結束，程序收據記錄 `write-pester-result`。部分寫入會保留供檢查。程序收據寫入本身失敗時，executor outcome 記錄 `write-process-evidence`。 | Shard 等待 executor host 結束後才讀檔。缺少、重複或損壞的結果仍失敗，檔案摘要及 CI 註解帶出階段與原因。 |
+| 比對 skipped inventory 或發布 execution summary | 這些檢查在子程序結果完成後執行，也能讓 Pester 為零失敗的檔案失敗。 | 回報相應階段，保留已讀到的 Pester 計數。 |
+
+### 修正
+
+- Linux 在第一次驗證候選歸屬失敗後，重新讀取一次候選身分和 PPID／PGID。只有候選的 start identity 一致、原 pidfd 探測成功，而且新的父程序或 root 群組重新通過驗證，才可把候選納入終止與 reap。候選消失、被替換、不可讀，或只能確認被 supervisor 收養時，收據仍會拒絕確認清理。清理門檻保持原有要求，包括程序身分、剩餘程序、capture 關閉與無未解不確定性。
+- 子程序結果、程序收據及逐檔 `summary.json` 保存失敗階段與原因。CI 註解與 step summary 顯示同一原因。再遇到歸屬遺失時，收據可區分候選消失、身分改變、pidfd 探測失敗及仍存續但沒有已驗證的歸屬，後一種情況會記錄觀察到的 PPID／PGID。
+
+### 驗證
+
+- 新增的 Linux 時序測試在修正前重現已換父程序的候選無法取得歸屬。修正後 Pester 4.10.1 的 Unix 程序觀測群組 55/55 通過，涵蓋已驗證的新父程序、無證據的收養、重新讀取 inventory 失敗時關閉候選 pidfd、PID／PGID 重用及無關程序保護。子程序結果診斷的定向測試 1/1 通過。
+- Unix Core shard runner 的 18 項 fixture 案例通過。回歸案例驗證全綠 Pester 的清理失敗、逾時、結果與程序收據寫入失敗，以及有無原始 phase 的 `FailedCount > 0`，逐檔 JSON 和 CI 註解都保留對應階段與原因。
+- Unix Core aggregate 與 licensing scope 合計 23/23 通過，runtime contract 整檔 280/280 通過。最終平台 native closure 可編譯，16 項 manifest 清冊、四個入口的 manifest 雜湊、bundle 範例的 18 項 inventory digest、native source fingerprint、PowerShell 語法與 `git diff --check` 均通過核對。
+- Windows 沙箱在實體 executor 案例的 `prepare-executor` 階段回報 `owned-process` capability 不可用，修正前也無法執行該案例。託管 Linux shard 01 的實體重跑仍待 CI。
+
 ## 第 7 次修正 · Windows Core shard 08
 
 - 基準為 `216b38d5`。指定的 Windows 摘錄是空檔，GitHub job `144870698842` 的原始日誌確認 `InterT80` 在 lock generation 以 `ENOENT` 讀取 repo 根目錄的 `package.json`，其餘 156 項通過。該測試以自訂 `Invoke-CheckedCommand` 直接執行 `npm.cmd`，將呼叫端 cwd 傳給子程序。測試已傳 `--prefix`，但在該 runner 上 npm 仍嘗試從 cwd 讀取 manifest。從 repo 根目錄重跑原測試（Node 26.13.1、npm 11.20.0、Pester 6.2.0）通過，未在本機重現 `ENOENT`。Job 日誌未提供 npm CLI 版本或其 debug log，無法再確認 runner 上 `--prefix` 未能隔離此次讀取的原因。
