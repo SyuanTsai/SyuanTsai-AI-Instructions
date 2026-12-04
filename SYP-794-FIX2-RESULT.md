@@ -1,5 +1,19 @@
 # SYP-794 FIX2 下游 consumer gate 準備穩定性
 
+## 第 7 次修正 · Windows Core shard 08
+
+- 基準為 `216b38d5`。指定的 Windows 摘錄是空檔，GitHub job `144870698842` 的原始日誌確認 `InterT80` 在 lock generation 以 `ENOENT` 讀取 repo 根目錄的 `package.json`，其餘 156 項通過。該測試以自訂 `Invoke-CheckedCommand` 直接執行 `npm.cmd`，將呼叫端 cwd 傳給子程序。測試已傳 `--prefix`，但在該 runner 上 npm 仍嘗試從 cwd 讀取 manifest。從 repo 根目錄重跑原測試（Node 26.13.1、npm 11.20.0、Pester 6.2.0）通過，未在本機重現 `ENOENT`。Job 日誌未提供 npm CLI 版本或其 debug log，無法再確認 runner 上 `--prefix` 未能隔離此次讀取的原因。
+- 正式 `Resolve-SkillTools` 把 npm config、`view`、lock generation、`ci` 及 `ls` 包在 `Invoke-WithApprovedNpmEnvironment` 內。此函式先建立含 `package.json` 的私有工作目錄。正式 `Invoke-CheckedCommand` 將該目錄明確傳給平台程序啟動器，Windows 直接執行 Node 與對應的 npm CLI。lock generation、`ci` 及 `ls` 另傳私有安裝目錄的 `--prefix`，config 與 `view` 使用私有工作目錄。其他 npm 呼叫中，runner 前置檢查只執行 `npm --version`。本輪修正 `InterT80` 的測試啟動方式，讓正式啟動器在 fixture 目錄執行 npm，保留原有退避、兩次 GET 和 lock 內容斷言。
+- 新增 `InterT82`，從含無關 `package.json` 與 `.npmrc` 的目錄執行 resolver 的 npm 隔離與 lock generation 流程。它使用真實 Node／npm，確認子程序從私有工作目錄讀取 manifest、lock 只寫到安裝 prefix，且呼叫端位置與 manifest 保留原狀。案例自行備份、清空並還原進程繼承的 Node／npm 設定，以驗證 cwd 隔離。
+- 修正後以 repo 根目錄為 cwd 執行 Pester 6.2.0，`InterT80`、`InterT81` 的兩個案例及 `InterT82` 共四項通過。用 CI 採用的 Pester 4.10.1 執行 resolver acquisition stability，81 項通過、零失敗、零跳過。Windows 沙箱內將測試暫存設在可寫位置，並停用 Pester 自身的 TestRegistry。Resolver 整檔本機執行未產生完整摘要。PowerShell 語法檢查、licensing scope 5/5 與 `git diff --check` 均通過。本輪只修改兩個既有檔案。
+
+### 同次 CI 的 Linux Core
+
+- 約 51 分鐘後失敗的 shard 01（job `144870688450`）沒有執行 resolver hardening。`setup-agent-environment.Tests.ps1` 的 104 項及 `syp214-user-only.Tests.ps1` 的 81 項 Pester 案例均通過，但兩檔均被 shard executor 標為 `[runner failure]`。公開於 job 的輸出未列底層 executor 錯誤。
+- 同次 Linux shard 03（job `144870688442`）執行 resolver hardening，包含 `InterT80` 在內共 158 項通過。shard 01 的失敗與 Windows 測試的 npm cwd 錯誤是兩個獨立事件。
+
+## 較早修正紀錄
+
 本輪延續 PR #217 在 `fd6d6457` 上的第 5 次未提交變更。較早的驗證紀錄保留於下方。
 
 **未提交。** 沙箱拒絕建立 `.git/worktrees/fix2/index.lock`。第 5 次變更檔案列於下方，均保留在 `fix2` 工作樹。

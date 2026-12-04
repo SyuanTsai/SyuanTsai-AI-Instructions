@@ -3094,21 +3094,16 @@ server.listen(0, '127.0.0.1', () => console.log(server.address().port))
             }
             $state = @{ delays = [Collections.Generic.List[int]]::new() }
             function Start-Sleep { param($Seconds) $state.delays.Add($Seconds) }
-            function Invoke-CheckedCommand {
-                param($Command, $Arguments, $TimeoutSeconds)
-                $PSNativeCommandUseErrorActionPreference = $false
-                $stderrPath = Join-Path $project 'npm-stderr.log'
-                $output = & $Command @Arguments 2> $stderrPath
-                if ($LASTEXITCODE -ne 0) {
-                    throw "npm failed with exit code $($LASTEXITCODE): $([IO.File]::ReadAllText($stderrPath))"
-                }
-                return $output
-            }
             $npmArgs = @('install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund',
                 '--update-notifier=false', '--prefer-offline=false', '--prefer-online=false', '--offline=false', "--prefix=$project",
+                '--workspaces=false', '--global=false',
                 "--registry=http://127.0.0.1:$($ready.Result)/", "--cache=$(Join-Path $project 'cache')",
                 "--userconfig=$(Join-Path $project 'user.npmrc')", "--globalconfig=$(Join-Path $project 'global.npmrc')")
-            Invoke-SkillToolsNpmAcquisition 'skill-tools lock generation' ([Diagnostics.Stopwatch]::StartNew()) $npm $npmArgs | Out-Null
+            Push-Location -LiteralPath $project
+            try {
+                Invoke-SkillToolsNpmAcquisition 'skill-tools lock generation' ([Diagnostics.Stopwatch]::StartNew()) $npm $npmArgs | Out-Null
+            }
+            finally { Pop-Location }
             ($state.delays -join ',') | Should -Be '2'
             ((Get-Content -LiteralPath $requests) -join ',') | Should -Be 'GET /fixture-json,GET /fixture-json'
             $lock = Get-Content -Raw -LiteralPath (Join-Path $project 'package-lock.json') | ConvertFrom-Json -AsHashtable
@@ -3386,5 +3381,52 @@ server.listen(0, '127.0.0.1', () => console.log(server.address().port))
             }
             $server.Dispose()
         }
+    }
+
+    # Scenario: The caller is in an unrelated npm project with its own registry configuration.
+    # Purpose: The resolver's real npm launch uses its isolated working directory and generates the lock only at the install prefix.
+    It 'InterT82_generates_the_lock_at_the_install_prefix_from_an_unrelated_project' {
+        $caller = Join-Path $TestDrive 'unrelated-project'
+        $work = Join-Path $TestDrive 'isolated-npm-work'
+        $project = Join-Path $TestDrive 'isolated-npm-install'
+        [void][IO.Directory]::CreateDirectory($caller)
+        [void][IO.Directory]::CreateDirectory($project)
+        $callerManifest = '{"name":"unrelated-caller","version":"1.0.0"}'
+        [IO.File]::WriteAllText((Join-Path $caller 'package.json'), $callerManifest)
+        [IO.File]::WriteAllText((Join-Path $caller '.npmrc'), '@fixture:registry=https://example.test/')
+        [IO.File]::WriteAllText((Join-Path $project 'package.json'), '{"name":"isolated-install","version":"1.0.0"}')
+        $npm = Assert-NpmCommand
+        $node = Assert-Command -Name 'node'
+        $previousEnvironment = foreach ($name in (@(Get-ProcessNpmEnvironmentNames) + @(Get-ProcessNodeEnvironmentNames))) {
+            [pscustomobject]@{ name = $name; value = [Environment]::GetEnvironmentVariable($name) }
+        }
+
+        Push-Location -LiteralPath $caller
+        try {
+            foreach ($entry in $previousEnvironment) {
+                [Environment]::SetEnvironmentVariable($entry.name, $null)
+            }
+            Invoke-WithApprovedNpmEnvironment -NpmCommand $npm -ApprovedRegistry 'https://registry.npmjs.org/' -WorkPath $work -Action {
+                param($registry)
+                Invoke-CheckedCommand -Command $node -Arguments @('-p', "require('./package.json').name") |
+                    Should -Be 'standard-validation-npm-work'
+                $npmArgs = @('install', '--package-lock-only', '--offline', '--workspaces=false', '--global=false',
+                    "--prefix=$project", "--registry=$registry")
+                Invoke-SkillToolsNpmAcquisition 'skill-tools lock generation' ([Diagnostics.Stopwatch]::StartNew()) $npm $npmArgs | Out-Null
+                Test-Path -LiteralPath (Join-Path $work 'package-lock.json') | Should -Be $false
+            }
+            (Get-Location).Path | Should -Be $caller
+        }
+        finally {
+            foreach ($entry in $previousEnvironment) {
+                [Environment]::SetEnvironmentVariable($entry.name, $entry.value)
+            }
+            Pop-Location
+        }
+
+        $lock = Get-Content -Raw -LiteralPath (Join-Path $project 'package-lock.json') | ConvertFrom-Json -AsHashtable
+        $lock.packages[''].name | Should -Be 'isolated-install'
+        Test-Path -LiteralPath (Join-Path $caller 'package-lock.json') | Should -Be $false
+        [IO.File]::ReadAllText((Join-Path $caller 'package.json')) | Should -Be $callerManifest
     }
 }
