@@ -35,3 +35,11 @@
 | 選定的中央 Lock launcher 對執行環境採白名單，暫存目錄會隨執行結束清理。 | 離線測試在 resolver 邊界驗證取得，並以 Python 子程序驗證 launcher 的 cache 路徑交接。完整 launcher 故障注入與診斷保存仍需具備中央 Lock fixture 的 CI job。 |
 | 本機 `.tmp-test/` 位於被測的 authority checkout 內。 | Resolver suite 的既有 `UnitT34` 在本次與同樣配置的基準 `65fc948` 都觸發 artifacts 路徑隔離。正式 runner 的暫存目錄位於 checkout 外。 |
 | 本機 Windows 測試工具與 Git fixture 的限制。 | Pester 4.10.1 本機模組缺少 PowerShellGet metadata，四個 Pester runtime 安裝案例在基準和本次均失敗。Ordinary authority 的 `UnitT50_rejects_dirty_candidate_without_development_opt_in` 在測試從基準 commit 建立乾淨 snapshot 的準備步驟即回報 Git 刪除狀態。這些案例待正式 runner 重跑。 |
+
+## SYP-778 public reader
+
+| 限制 | 重現 | 影響及範圍 |
+| --- | --- | --- |
+| 四個來源庫（Skill-General、Skill-Code-Collaboration、Skill-Atlassian-Ecosystem、Skill-Knowledge-Content）的 `scripts/central_lock.py` reader 副本仍要求 private。 | 在 public 來源庫執行仍使用舊 reader 的中央 Lock workflow。 | 舊 reader 仍會拒絕 public repository。四庫副本將在階段 C 切換 PR 時同步修改。 |
+| Fork PR 一律被中央範本的 reader 拒絕。 | 從 fork 對 `main` 開啟 PR。需要受保護 Environment 的 jobs 會跳過，直接呼叫 reader 則回傳 `fork-pull-request`。 | 外部貢獻者的變更需由維護者改以同庫分支重開 PR，才能執行 Central Lock 檢查。 |
+| 本機 Pester 6.2.0 無法執行既有的 `UnitT983` 斷言。 | 停用 TestRegistry 後，以 Pester 6.2.0 執行 `Consumer central Lock Standard contract.*`。基準已使用相同的 `Should Be` 語法，該斷言回報 `ParameterBindingException`。 | 案例驗證路徑表達式的 cast 語意。中央 Lock 准入與 workflow 的五個相關 Pester 案例均通過。 |

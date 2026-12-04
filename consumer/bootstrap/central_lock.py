@@ -522,7 +522,8 @@ def read_binding(path):
 
 
 def head_repository_id(pr):
-    head_repo = pr["head"].get("repo")
+    head = pr.get("head") if isinstance(pr, dict) else None
+    head_repo = head.get("repo") if isinstance(head, dict) else None
     return head_repo.get("id") if isinstance(head_repo, dict) else None
 
 
@@ -537,6 +538,7 @@ def pull_tuple(pr, consumer_id, *, allow_pending_merge=False):
             and matches(SHA, base["sha"]) and matches(SHA, head["sha"])
             and (matches(SHA, merge) or (allow_pending_merge and merge is None)),
             "invalid-pull-request")
+    require(head_id == consumer_id, "stale-pull-request")
     return {"baseCommit": base["sha"], "headCommit": head["sha"], "headRepositoryId": head_id,
             "candidateCommit": merge}
 
@@ -549,7 +551,7 @@ def read_pull_tuple(consumer, token, consumer_id, payload, base_commit, retry_de
     require(event_pr["base"]["ref"] == "main" and type(event_pr["base"]["repo"]["id"]) is int
             and event_pr["base"]["repo"]["id"] == consumer_id
             and event_pr["base"]["sha"] == base_commit
-            and type(head_id) is int and head_id > 0
+            and type(head_id) is int and head_id > 0 and head_id == consumer_id
             and matches(SHA, event_pr["head"]["sha"]), "stale-pull-request")
     path = f"repos/{consumer}/pulls/{number}"
     require(len(retry_delays) <= 2, "invalid-retry-count")
@@ -578,18 +580,25 @@ def prepare_github(output, expected_receipt=None):
     require(matches(REPO_ID, app), "invalid-publisher-binding")
     consumer = os.environ["GITHUB_REPOSITORY"]
     require(matches(SLUG, consumer), "consumer-identity-mismatch")
+    consumer_id = config["consumerRepositoryId"]
+    if event == "pull_request_target":
+        payload = parse(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes(), "invalid-event")
+        pr = payload["pull_request"]
+        head_id = head_repository_id(pr)
+        base_id = pr["base"]["repo"]["id"]
+        require(type(head_id) is int and head_id == consumer_id
+                and type(base_id) is int and base_id == consumer_id, "fork-pull-request")
+        require(os.environ.get("CENTRAL_LOCK_EVENT_REPOSITORY_ID") == str(consumer_id),
+                "consumer-identity-mismatch")
     consumer_token = os.environ["CENTRAL_LOCK_CONSUMER_TOKEN"]
     consumer_meta = github(f"repos/{consumer}", consumer_token)
-    consumer_id = config["consumerRepositoryId"]
     require(type(consumer_meta["id"]) is int and consumer_meta["id"] == consumer_id
             and os.environ["CENTRAL_LOCK_EVENT_REPOSITORY_ID"] == str(consumer_id)
-            and consumer_meta["private"] is True
             and consumer_meta["default_branch"] == "main", "consumer-identity-mismatch")
     consumer_branch = github(f"repos/{consumer}/branches/main", consumer_token)
     require(consumer_branch["protected"] is True
             and consumer_branch["commit"]["sha"] == binding["consumerCommit"], "consumer-main-mismatch")
     if event == "pull_request_target":
-        payload = parse(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes(), "invalid-event")
         delays = PR_MERGE_RETRY_DELAYS if expected_receipt is None else ()
         binding.update(read_pull_tuple(consumer, consumer_token, consumer_id, payload,
                                        binding["consumerCommit"], delays),
@@ -613,7 +622,6 @@ def prepare_protected_central(central, central_id, output, binding, *, expected_
     token = os.environ["CENTRAL_LOCK_READ_TOKEN"]
     central_meta = github(f"repos/{central}", token)
     require(type(central_meta["id"]) is int and central_meta["id"] == central_id
-            and central_meta["private"] is True
             and central_meta["default_branch"] == "main", "central-identity-mismatch")
     branch = github(f"repos/{central}/branches/main", token)
     source = branch["commit"]["sha"]
@@ -635,7 +643,7 @@ def probe_github(config_path, consumer, source, publisher, output):
     token = os.environ["CENTRAL_LOCK_CONSUMER_TOKEN"]
     meta = github(f"repos/{consumer}", token)
     branch = github(f"repos/{consumer}/branches/main", token)
-    require(type(meta["id"]) is int and meta["id"] == config["consumerRepositoryId"] and meta["private"] is True
+    require(type(meta["id"]) is int and meta["id"] == config["consumerRepositoryId"]
             and meta["default_branch"] == "main" and branch["protected"] is True
             and matches(SHA, branch["commit"]["sha"]), "consumer-identity-mismatch")
     binding = {"consumerRepository": consumer, "consumerRepositoryId": meta["id"],
