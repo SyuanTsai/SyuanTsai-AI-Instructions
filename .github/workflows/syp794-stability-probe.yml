@@ -1,0 +1,186 @@
+name: SYP-794 runner stability probe
+
+on:
+  push:
+    branches: [ci/syp794-stability]
+  workflow_dispatch:
+
+env:
+  POWERSHELL_TELEMETRY_OPTOUT: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  probe:
+    name: Probe ${{ matrix.os }} attempt ${{ matrix.attempt }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        attempt: [1, 2, 3, 4, 5]
+    # Each leg emits exactly one output. Unique keys avoid matrix output collisions.
+    outputs:
+      windows_1: ${{ steps.report.outputs.windows_1 }}
+      windows_2: ${{ steps.report.outputs.windows_2 }}
+      windows_3: ${{ steps.report.outputs.windows_3 }}
+      windows_4: ${{ steps.report.outputs.windows_4 }}
+      windows_5: ${{ steps.report.outputs.windows_5 }}
+      ubuntu_1: ${{ steps.report.outputs.ubuntu_1 }}
+      ubuntu_2: ${{ steps.report.outputs.ubuntu_2 }}
+      ubuntu_3: ${{ steps.report.outputs.ubuntu_3 }}
+      ubuntu_4: ${{ steps.report.outputs.ubuntu_4 }}
+      ubuntu_5: ${{ steps.report.outputs.ubuntu_5 }}
+      macos_1: ${{ steps.report.outputs.macos_1 }}
+      macos_2: ${{ steps.report.outputs.macos_2 }}
+      macos_3: ${{ steps.report.outputs.macos_3 }}
+      macos_4: ${{ steps.report.outputs.macos_4 }}
+      macos_5: ${{ steps.report.outputs.macos_5 }}
+    steps:
+      - name: Start timing
+        id: clock
+        shell: bash
+        run: |
+          started=$(date +%s)
+          printf 'started=%s\n' "$started" >> "$GITHUB_OUTPUT"
+
+      - name: Check out diagnostic branch revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Provision runner prerequisites
+        uses: ./.github/actions/runner-prerequisites
+        with:
+          tools: git,python,jq,pester,pester5,test-host
+
+      - name: Verify tools from the next step
+        id: verify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $requiredHome = $env:SYP_REQUIRED_PWSH_HOME
+          $homeExists = [IO.Directory]::Exists($requiredHome)
+          Write-Host "SYP_REQUIRED_PWSH_HOME exists: $homeExists"
+          if (-not $homeExists) { throw 'The required PowerShell home is missing.' }
+
+          $pwsh = Get-Command pwsh -CommandType Application | Select-Object -First 1
+          $pwshVersion = & $pwsh.Source --version
+          Write-Host "$pwshVersion"
+          $expectedPath = Join-Path $requiredHome $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
+          $pathComparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+          if ("$pwshVersion" -cne 'PowerShell 7.6.6' -or $PSVersionTable.PSVersion.ToString() -cne '7.6.6' -or
+              -not $pwsh.Source.Equals($expectedPath, $pathComparison) -or
+              -not [Environment]::ProcessPath.Equals($expectedPath, $pathComparison) -or
+              -not $PSHOME.Equals($requiredHome, $pathComparison)) {
+            throw 'The step shell and PATH pwsh must both use the provisioned PowerShell 7.6.6.'
+          }
+
+          $git = Get-Command git -CommandType Application | Select-Object -First 1
+          $gitVersion = & $git.Source --version
+          Write-Host "$gitVersion"
+          if ("$gitVersion" -cnotmatch '^git version (\d+\.\d+\.\d+)\b' -or [version]$Matches[1] -lt [version]'2.46') {
+            throw 'Expected Git 2.46 or newer.'
+          }
+
+          $pythonCommands = if ($IsWindows) { 'python' } else { 'python', 'python3' }
+          foreach ($name in $pythonCommands) {
+            $python = Get-Command $name -CommandType Application | Select-Object -First 1
+            $pythonVersion = & $python.Source --version
+            Write-Host "${name}: $pythonVersion"
+            if ("$pythonVersion" -cnotmatch '^Python (\d+\.\d+\.\d+)$' -or [version]$Matches[1] -lt [version]'3.10') {
+              throw "Expected $name 3.10 or newer."
+            }
+            $pythonResult = & $python.Source -I -B -c 'import json; print(sum(json.loads("[20,22]")))'
+            if ("$pythonResult" -cne '42') { throw "$name failed to execute the JSON smoke check." }
+          }
+
+          $jq = Get-Command jq -CommandType Application | Select-Object -First 1
+          $jqVersion = & $jq.Source --version
+          Write-Host "$jqVersion"
+          if ("$jqVersion" -cnotmatch '^jq-\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.-]+)?$') {
+            throw 'jq returned an unexpected version string.'
+          }
+          $jqResult = '{"values":[20,22]}' | & $jq.Source -er '.values | add'
+          if ("$jqResult" -cne '42') { throw 'jq failed to parse and evaluate the JSON input.' }
+
+          if ($IsWindows) {
+            $legacyPowerShell = Get-Command powershell.exe -CommandType Application | Select-Object -First 1
+            $legacyVersion = & $legacyPowerShell.Source -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+            Write-Host "powershell.exe: $legacyVersion"
+            if ("$legacyVersion" -cnotmatch '^5\.1\.\d+\.\d+$') {
+              throw 'Expected PATH to launch Windows PowerShell 5.1.'
+            }
+          }
+
+      - name: Record probe result and elapsed time
+        id: report
+        if: always()
+        shell: bash
+        env:
+          PROBE_OS: ${{ matrix.os }}
+          PROBE_ATTEMPT: ${{ matrix.attempt }}
+          PRIOR_STATUS: ${{ job.status }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          STARTED: ${{ steps.clock.outputs.started }}
+        run: |
+          status=$PRIOR_STATUS
+          if [[ "$status" == success && "$VERIFY_OUTCOME" != success ]]; then
+            status=failure
+          fi
+          elapsed='n/a'
+          if [[ "$STARTED" =~ ^[0-9]+$ ]]; then
+            now=$(date +%s)
+            elapsed="$((now - STARTED)) s"
+          fi
+          case "$status" in
+            success) label='通過' ;;
+            cancelled) label='失敗（取消）' ;;
+            *) label='失敗' ;;
+          esac
+          printf -- '- %s · attempt %s · %s · %s\n' "$PROBE_OS" "$PROBE_ATTEMPT" "$label" "$elapsed" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s_%s=%s\n' "${PROBE_OS%-latest}" "$PROBE_ATTEMPT" "$status" >> "$GITHUB_OUTPUT"
+          [[ "$status" == success ]]
+
+  aggregate:
+    name: Aggregate 15 runner probes
+    permissions: {}
+    needs: probe
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize all attempts
+        shell: python
+        env:
+          MATRIX_RESULT: ${{ needs.probe.result }}
+          PROBE_OUTPUTS: ${{ toJSON(needs.probe.outputs) }}
+        run: |
+          import json
+          import os
+
+          outputs = json.loads(os.environ["PROBE_OUTPUTS"])
+          matrix_result = os.environ["MATRIX_RESULT"]
+          labels = {"success": "通過", "failure": "失敗", "cancelled": "失敗（取消）"}
+          passed = 0
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              def report(line):
+                  print(line, flush=True)
+                  print(line, file=summary)
+
+              report("| Runner | Attempt | 探測結果 |")
+              report("| --- | ---: | --- |")
+              for runner in ("windows", "ubuntu", "macos"):
+                  for attempt in range(1, 6):
+                      result = outputs.get(f"{runner}_{attempt}")
+                      label = labels.get(result, "失敗（無結果）")
+                      passed += result == "success"
+                      report(f"| {runner}-latest | {attempt} | {label} |")
+              report("")
+              report(f"通過 {passed}/15。Matrix 整體結論為 `{matrix_result}`。")
+
+          if passed != 15 or matrix_result != "success":
+              raise SystemExit("One or more runner probes did not complete successfully.")
