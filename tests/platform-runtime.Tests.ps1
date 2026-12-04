@@ -1870,6 +1870,53 @@ public static class UnixObservationFixture
         $f.Control.Uncertainty | Should Match 'owned-attribution-lost'
     }
 
+    # Scenario: A PPID edge changes during candidate pidfd binding.
+    # Purpose: Follow a freshly verified owned parent and refuse a reused, inaccessible or unrelated one.
+    It 'UnitT265_revalidates_reparented_children_<mode>' -TestCases @(
+        @{ mode = 'owned'; expectedOwned = $true }
+        @{ mode = 'reused'; expectedOwned = $false }
+        @{ mode = 'denied'; expectedOwned = $false }
+        @{ mode = 'unrelated'; expectedOwned = $false }
+    ) {
+        param($mode, $expectedOwned)
+        $f = New-UnixObservationFixture
+        $state = $f.State
+        $state.Pids = [int[]]@(100, 200, 300, 400)
+        $state.Table[300] = New-UnixTestStat 300 200 200 'old-parent'
+        $state.Table[400] = New-UnixTestStat 400 200 200 'new-parent'
+        Invoke-UnixTestMethod $f.Control Poll
+        $state.Pids += 500
+        $state.Table[500] = New-UnixTestStat 500 300 500 'leaf'
+        $state.NewLeaf = if ($mode -eq 'unrelated') { New-UnixTestStat 500 100 500 'leaf' } else { New-UnixTestStat 500 400 500 'leaf' }
+        $state.Replacement = New-UnixTestStat 400 100 400 'replacement'
+        Set-UnixTestField $f.Control openPidfd ([Func[int,Tuple[int,int]]]{
+            param($pidValue)
+            $state.Table[500] = $state.NewLeaf
+            if ($mode -eq 'reused') { $state.Table[400] = $state.Replacement }
+            if ($mode -eq 'denied') { $state.Table[400] = [UnauthorizedAccessException]::new('fixture denied') }
+            $state.Pidfds[1500] = $pidValue
+            $state.PidfdStarts[1500] = 'leaf'
+            return [Tuple]::Create(1500, 0)
+        }.GetNewClosure())
+        Invoke-UnixTestMethod $f.Control Poll
+        $f.Owned.ContainsKey(500) | Should -Be $expectedOwned
+        Invoke-UnixTestMethod $f.Control Signal @($true) | Out-Null
+        if ($expectedOwned) {
+            $state.PidfdSignals | Should -Contain '1500:9'
+            $f.Control.Uncertainty | Should -BeNullOrEmpty
+            $state.Table[500] = New-UnixTestStat 500 100 500 'leaf' 'Z'
+            Invoke-UnixTestMethod $f.Control Poll
+            $state.Waited | Should -Contain 500
+            $f.Owned.ContainsKey(500) | Should -Be $false
+            $state.ClosedPidfds | Should -Contain 1500
+        }
+        else {
+            $state.PidfdSignals | Should -Not -Contain '1500:9'
+            $state.ClosedPidfds | Should -Contain 1500
+            $f.Control.Uncertainty | Should -Not -BeNullOrEmpty
+        }
+    }
+
     # Scenario: Signalling one bound process throws while another owned descendant remains live.
     # Purpose: A per-process error must not prevent termination attempts on the other bindings.
     It 'UnitT270_continues_bound_signalling_after_one_target_fails' {

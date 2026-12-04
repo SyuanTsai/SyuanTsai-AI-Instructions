@@ -399,11 +399,13 @@ def verify_bundle(bundle, expected_digest, binding):
     return receipt
 
 
-def run_entrypoint(script, receipt, directory, args, *, reason, timeout, library=None):
+def run_entrypoint(script, receipt, directory, args, *, reason, timeout, library=None, use_runner_cache=False):
     # Keep credentials, workflow output paths, Git overrides and candidate configuration out.
     env = {key: value for key, value in os.environ.items() if key.upper() in
            ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL",
             "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "SYSTEMDRIVE")}
+    if use_runner_cache and os.environ.get("RUNNER_TEMP"):
+        env["RUNNER_TEMP"] = os.environ["RUNNER_TEMP"]
     with tempfile.TemporaryDirectory(prefix="entrypoint-", dir=directory) as temp:
         root = Path(temp)
         env.update(HOME=temp, USERPROFILE=temp, TMPDIR=temp, TMP=temp, TEMP=temp,
@@ -459,7 +461,7 @@ def execute(bundle, expected_digest, binding, output, runner, base, candidate):
            "prepareSha256": expected_digest, "platform": runner}
     result = run_entrypoint(tool, leg, output.parent.resolve(),
                             (base.resolve(), candidate.resolve(), archive.resolve(), output.parent.resolve()),
-                            reason="tool-check-failed", timeout=8100)
+                            reason="tool-check-failed", timeout=8100, use_runner_cache=True)
     require(fields(result, "interface", "centralCommit", "checks")
             and result["interface"] == receipt["toolInterface"]
             and result["centralCommit"] == leg["centralCommit"]

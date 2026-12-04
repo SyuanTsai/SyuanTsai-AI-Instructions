@@ -262,6 +262,13 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
 
         private bool BindIdentity(Identity expected)
         {
+            Identity current;
+            return BindIdentityWithObservation(expected, out current);
+        }
+
+        private bool BindIdentityWithObservation(Identity expected, out Identity current)
+        {
+            current = expected;
             if (mac) return false;
             if (boundPidfds.ContainsKey(Key(expected))) return true;
             try
@@ -277,7 +284,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                 {
                     // Open first, then verify. After verification the descriptor
                     // continues to address this process even if the PID is reused.
-                    Identity current = ReadObserved(expected.Pid, true);
+                    current = ReadObserved(expected.Pid, true);
                     if (current == null) return false;
                     if (current.Start != expected.Start) { RetireReplacement(expected, current); return false; }
                     boundPidfds.Add(Key(expected), opened.Item1); retained = true;
@@ -884,6 +891,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
             Identity ownedRoot, actualRoot;
             bool anchor = !rootReaped && !rootGroupLost && owned.TryGetValue(Pid, out ownedRoot) &&
                 (rootReserved || (last.TryGetValue(Pid, out actualRoot) && actualRoot.Start == ownedRoot.Start && actualRoot.Group == Pid));
+            var unattributed = new HashSet<int>();
             bool changed;
             do
             {
@@ -897,26 +905,27 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                     {
                         if (!mac)
                         {
-                            if (!BindIdentity(value)) continue;
-                            // Bind the candidate first; only then check that the
-                            // original authority still exists. A reused root/group
-                            // or parent PID cannot authorize this acquired identity.
-                            int authorityFd; bool attributed = false;
-                            Identity root;
-                            if (value.Group == Pid && owned.TryGetValue(Pid, out root) && boundPidfds.TryGetValue(Key(root), out authorityFd))
-                                attributed = sendPidfdSignal(authorityFd, 0) == 0;
-                            if (!attributed && descendant && boundPidfds.TryGetValue(Key(parent), out authorityFd))
-                                attributed = sendPidfdSignal(authorityFd, 0) == 0;
-                            if (!attributed)
+                            // The census only nominates candidates. Follow the
+                            // relationship observed when binding the candidate.
+                            // A parent may have exited while we were binding it.
+                            Identity current;
+                            if (!BindIdentityWithObservation(value, out current)) continue;
+                            if (!((anchor && current.Group == Pid && HasLinuxAttributionAnchor(Pid, true)) ||
+                                  HasLinuxAttributionAnchor(current.Parent, false)))
                             {
                                 int candidateFd = boundPidfds[Key(value)]; boundPidfds.Remove(Key(value)); closePidfd(candidateFd);
-                                Unknown("owned-attribution-lost: " + value.Pid); continue;
+                                unattributed.Add(value.Pid); continue;
                             }
+                            unattributed.Remove(value.Pid);
+                            last[value.Pid] = current;
+                            owned.Add(value.Pid, current); changed = true; continue;
                         }
                         owned.Add(value.Pid, value); changed = true;
                     }
                 }
             } while (changed);
+            foreach (int pid in unattributed)
+                Unknown("owned-attribution-lost: " + pid.ToString(CultureInfo.InvariantCulture));
             foreach (Identity value in last.Values)
             {
                 if (!mac && value.Parent == supervisor && !owned.ContainsKey(value.Pid) && !baseline.Contains(Key(value)))
@@ -976,6 +985,16 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                     else if (wait.Item1 < 0 && wait.Item3 != 4) Unknown("owned-waitpid-failed: " + wait.Item3); // EINTR retries next poll
                 }
             }
+        }
+
+        private bool HasLinuxAttributionAnchor(int pid, bool requireRootGroup)
+        {
+            Identity expected; int fd;
+            if (!owned.TryGetValue(pid, out expected) || !boundPidfds.TryGetValue(Key(expected), out fd))
+                return false;
+            Identity current = ReadObserved(pid, true);
+            return current != null && current.Start == expected.Start &&
+                (!requireRootGroup || current.Group == Pid) && sendPidfdSignal(fd, 0) == 0;
         }
 
         private void RetireReplacement(Identity expected, Identity actual)

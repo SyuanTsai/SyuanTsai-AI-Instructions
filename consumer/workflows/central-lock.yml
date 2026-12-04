@@ -107,6 +107,18 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.21.0'
+      - name: Check runner prerequisites
+        if: hashFiles('controller/.github/actions/runner-prerequisites/action.yml') != ''
+        uses: ./controller/.github/actions/runner-prerequisites
+        with:
+          tools: git,python,node
+      - name: Restore verified tool content cache
+        id: tool-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/standard-validation-cache-v2
+          key: consumer-acquisition-v2-node24.21.0-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: consumer-acquisition-v2-node24.21.0-${{ runner.os }}-${{ runner.arch }}-
       - name: Execute the frozen central check
         shell: pwsh
         env:
@@ -115,6 +127,12 @@ jobs:
         run: >
           python -I controller/scripts/central_lock.py execute prepared receipts/receipt.json
           --digest "$env:PREPARE_SHA256" --platform "$env:CHECK_PLATFORM" --base base --candidate candidate
+      - name: Save verified tool content cache on protected main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tool-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/standard-validation-cache-v2
+          key: ${{ steps.tool-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: receipt-${{ matrix.platform }}-attempt-${{ github.run_attempt }}

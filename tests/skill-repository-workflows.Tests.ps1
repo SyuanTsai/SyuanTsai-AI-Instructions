@@ -80,6 +80,16 @@ Describe 'Central Lock consumer workflow contract' {
         $publication = $template.IndexOf('Publish required checks', [StringComparison]::Ordinal)
         if ($admission -lt 0 -or $publication -le $admission) { throw 'Admission must run before check publication.' }
     }
+
+    # Scenario: A protected consumer controller has projected the shared prerequisite action.
+    # Purpose: Run it ahead of gate preparation and keep cache publication off PR runs.
+    It 'UnitT995_routes_prerequisites_through_protected_checkouts_and_saves_cache_only_on_main_push' {
+        $root = Split-Path -Parent $PSScriptRoot
+        $central = Get-Content -Raw (Join-Path $root 'consumer/workflows/central-lock.yml')
+        $central.IndexOf('uses: ./controller/.github/actions/runner-prerequisites') | Should -BeGreaterThan -1
+        $central.IndexOf('uses: ./controller/.github/actions/runner-prerequisites') | Should -BeLessThan ($central.IndexOf('Execute the frozen central check'))
+        $central | Should -Match "(?m)if: github.event_name == 'push' && github.ref == 'refs/heads/main' && [^\r\n]+\r?\n\s+uses: actions/cache/save@"
+    }
 }
 
 Describe 'SYP353 policy and workflow authority inventory parity' {

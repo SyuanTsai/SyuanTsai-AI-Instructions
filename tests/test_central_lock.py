@@ -483,6 +483,18 @@ foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
 
 
 class Workflow(unittest.TestCase):
+    # Scenario: The protected launcher starts admission and platform tool entrypoints.
+    # Purpose: Share runner cache location with the tool while keeping admission isolated.
+    def test_UnitT08_passes_the_runner_cache_location_only_to_the_platform_tool(self):
+        script = b'import json, os; print(json.dumps({"runner": os.environ.get("RUNNER_TEMP")}))'
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"RUNNER_TEMP": temp}):
+            root = Path(temp)
+            admission = reader.run_entrypoint(script, {}, root, (), reason="fixture", timeout=10)
+            tool = reader.run_entrypoint(script, {}, root, (), reason="fixture", timeout=10,
+                                         use_runner_cache=True)
+        self.assertEqual(admission, {"runner": None})
+        self.assertEqual(tool, {"runner": temp})
+
     # Scenario: Windows checks out the base and candidate before the isolated reader runs.
     # Purpose: Keep plain LF blobs clean even when the runner defaults to CRLF.
     def test_UnitT10_configures_lf_before_cutover_checkouts(self):

@@ -3204,6 +3204,96 @@ function Assert-ApprovedPesterManifest {
     }
 }
 
+function Invoke-ResolverAcquisitionRetry {
+    param([string] $Stage, [Diagnostics.Stopwatch] $Clock, [scriptblock] $IsTransient, [scriptblock] $Action)
+
+    $budget = if ($AcquisitionTimeoutSeconds -gt 0) { $AcquisitionTimeoutSeconds } else { 900 }
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+        $remaining = [int][Math]::Ceiling($budget - $Clock.Elapsed.TotalSeconds)
+        if ($remaining -le 0) { throw "$Stage exhausted the acquisition deadline." }
+        try { return & $Action $remaining $attempt }
+        catch {
+            $delay = [int](2 * [Math]::Pow(2, $attempt - 1))
+            if (-not (& $IsTransient $_)) { throw "$Stage failed: $($_.Exception.Message)" }
+            if ($attempt -eq 4 -or $Clock.Elapsed.TotalSeconds + $delay + 1 -ge $budget) {
+                throw "$Stage exhausted retries or the acquisition deadline after $attempt attempt(s): $($_.Exception.Message)"
+            }
+            Write-Verbose "$Stage attempt $attempt failed transiently. Retrying in ${delay}s."
+            Start-Sleep -Seconds $delay
+        }
+    }
+}
+
+function Test-GalleryTransientError($Failure) {
+    for ($cause = $Failure.Exception; $null -ne $cause; $cause = $cause.InnerException) {
+        if ($cause -is [Net.WebException]) {
+            if ($cause.Status -in @('Timeout', 'ConnectFailure', 'ConnectionClosed', 'ReceiveFailure', 'SendFailure')) { return $true }
+            if ($cause.Response -is [Net.HttpWebResponse] -and [int]$cause.Response.StatusCode -in @(408, 429, 500, 502, 503, 504)) { return $true }
+        }
+        if ($cause -is [Net.Http.HttpRequestException] -and [int]$cause.StatusCode -in @(408, 429, 500, 502, 503, 504)) { return $true }
+    }
+    return $false
+}
+
+function Get-ResolverCacheDirectory([string] $Key) {
+    if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { return }
+    $root = Join-Path ([IO.Path]::GetFullPath($env:RUNNER_TEMP)) 'standard-validation-cache-v2'
+    [void][IO.Directory]::CreateDirectory($root)
+    Assert-ResolverCacheTree -Path $root -RootOnly
+    return Join-Path $root $Key
+}
+
+function Assert-ResolverCacheTree([string] $Path, [switch] $RootOnly) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Acquisition cache directory must be a regular directory.'
+    }
+    if (-not $RootOnly) {
+        $links = @(Get-ChildItem -LiteralPath $Path -Force -Recurse -ErrorAction Stop |
+            Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
+        if ($links.Count -ne 0) { throw 'Acquisition cache contains a reparse point.' }
+    }
+}
+
+function Copy-ResolverCacheContents([string] $Source, [string] $Destination) {
+    Assert-ResolverCacheTree -Path $Source
+    foreach ($item in Get-ChildItem -LiteralPath $Source -Force -ErrorAction Stop) {
+        Copy-Item -LiteralPath $item.FullName -Destination $Destination -Recurse -Force -ErrorAction Stop
+    }
+}
+
+function Get-ResolverCacheContentSha256([string] $CacheDirectory) {
+    Assert-ResolverCacheTree -Path $CacheDirectory -RootOnly
+    $marker = Get-Item -LiteralPath (Join-Path $CacheDirectory 'content.sha256') -Force -ErrorAction SilentlyContinue
+    if ($marker -isnot [IO.FileInfo] -or $marker.Length -ne 64 -or
+        ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Acquisition cache is missing a valid content SHA-256 marker.'
+    }
+    $sha256 = [IO.File]::ReadAllText($marker.FullName)
+    if ($sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw 'Acquisition cache has an invalid content SHA-256 marker.'
+    }
+    return $sha256
+}
+
+function Publish-ResolverCache([string] $Source, [string] $Destination, [string] $ContentSha256) {
+    $staging = "$Destination.$([guid]::NewGuid().ToString('N')).partial"
+    $content = Join-Path $staging 'content'
+    [void][IO.Directory]::CreateDirectory($content)
+    try {
+        Copy-ResolverCacheContents -Source $Source -Destination $content
+        [IO.File]::WriteAllText((Join-Path $staging 'content.sha256'), $ContentSha256)
+        try { [IO.Directory]::Move($staging, $Destination) }
+        catch [IO.IOException] {
+            # Another resolver may publish the same key first. It is revalidated on use.
+            if (-not [IO.Directory]::Exists($Destination)) { throw }
+        }
+    }
+    finally {
+        if ([IO.Directory]::Exists($staging)) { [IO.Directory]::Delete($staging, $true) }
+    }
+}
+
 function Resolve-Pester {
     param(
         [bool] $ShouldInstall,
@@ -3212,14 +3302,24 @@ function Resolve-Pester {
         [string] $RequestedInstallRoot
     )
 
-    $repository = Get-PSRepository -Name PSGallery -ErrorAction Stop
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $repository = Invoke-ResolverAcquisitionRetry -Stage 'Pester PSGallery registration' -Clock $clock -IsTransient ${function:Test-GalleryTransientError} -Action {
+        try { Get-PSRepository -Name PSGallery -ErrorAction Stop }
+        catch {
+            if ($_.FullyQualifiedErrorId -notlike 'SourceNotFound,*') { throw }
+            Register-PSRepository -Default -ErrorAction Stop
+            Get-PSRepository -Name PSGallery -ErrorAction Stop
+        }
+    }
     $expectedRepository = $RepositoryEndpoint.TrimEnd('/')
     $actualRepository = ([string]$repository.SourceLocation).TrimEnd('/')
     if ($actualRepository -cne $expectedRepository) {
-        throw "Untrusted PSGallery endpoint '$actualRepository'. Expected '$expectedRepository'."
+        throw 'Untrusted PSGallery endpoint. Expected the approved PowerShell Gallery.'
     }
 
-    $package = Find-Module -Name Pester -Repository PSGallery -ErrorAction Stop
+    $package = Invoke-ResolverAcquisitionRetry -Stage 'Pester latest-stable lookup' -Clock $clock -IsTransient ${function:Test-GalleryTransientError} -Action {
+        Find-Module -Name Pester -Repository PSGallery -ErrorAction Stop
+    }
     $version = [string]$package.Version
     if ([string]::IsNullOrWhiteSpace($version) -or $version.Contains('-')) {
         throw "Could not resolve a stable Pester version. Resolved='$version'."
@@ -3233,9 +3333,24 @@ function Resolve-Pester {
     $moduleClosure = $null
     $approvedPayloadSha256 = $null
     if ($ShouldInstall) {
+        $cacheDirectory = Get-ResolverCacheDirectory "pester-$version-$($ApprovedPayload.sha256)"
+        $cacheHit = $cacheDirectory -and (Test-Path -LiteralPath $cacheDirectory)
         $toolInstallPath = New-RunOwnedInstallDirectory -Root $RequestedInstallRoot -ToolName 'pester'
         try {
-            Save-Module Pester -Repository PSGallery -RequiredVersion $version -Path $toolInstallPath -Force -ErrorAction Stop
+            Write-Verbose "Pester payload cache hit: $([bool]$cacheHit)"
+            if ($cacheHit) {
+                $cachedSha256 = Get-ResolverCacheContentSha256 -CacheDirectory $cacheDirectory
+                Copy-ResolverCacheContents -Source (Join-Path $cacheDirectory 'content') -Destination $toolInstallPath
+            }
+            else {
+                Invoke-ResolverAcquisitionRetry -Stage 'Pester payload download' -Clock $clock -IsTransient ${function:Test-GalleryTransientError} -Action {
+                    # Remove any files from a failed Save-Module before it can be retried.
+                    foreach ($partial in Get-ChildItem -LiteralPath $toolInstallPath -Force -ErrorAction Stop) {
+                        Remove-Item -LiteralPath $partial.FullName -Recurse -Force -ErrorAction Stop
+                    }
+                    Save-Module Pester -Repository PSGallery -RequiredVersion $version -Path $toolInstallPath -Force -ErrorAction Stop
+                }
+            }
             $modulePath = Join-Path (Join-Path (Join-Path $toolInstallPath 'Pester') $version) 'Pester.psd1'
             if (-not (Test-Path -LiteralPath $modulePath -PathType Leaf)) {
                 throw "Saved Pester module manifest was not found: $modulePath"
@@ -3245,10 +3360,19 @@ function Resolve-Pester {
             if ($approvedPayloadSha256 -cne [string]$ApprovedPayload.sha256) {
                 throw "Unapproved Pester payload identity for latest-stable version '$version'."
             }
+            if ($cacheHit -and $moduleClosure.sha256 -cne $cachedSha256) {
+                throw 'Pester cache failed content verification, including generated PowerShellGet metadata.'
+            }
+            if ((Get-Item -LiteralPath (Join-Path (Split-Path -Parent $modulePath) 'PSGetModuleInfo.xml')).Length -eq 0) {
+                throw 'Pester payload has empty generated PowerShellGet metadata.'
+            }
             Assert-ApprovedPesterManifest -Path $modulePath -Version $version
             $closureAfterManifest = Get-DirectoryClosureIdentity -Path $toolInstallPath
             if ([string]$closureAfterManifest.sha256 -cne [string]$moduleClosure.sha256) {
                 throw 'Pester payload changed after manifest metadata verification.'
+            }
+            if ($cacheDirectory -and -not $cacheHit) {
+                Publish-ResolverCache -Source $toolInstallPath -Destination $cacheDirectory -ContentSha256 $moduleClosure.sha256
             }
         }
         catch {
@@ -3430,6 +3554,71 @@ function Invoke-SkillToolsCorePathPatch {
     }
 }
 
+function Invoke-SkillToolsNpmAcquisition {
+    param(
+        [string] $Stage, [Diagnostics.Stopwatch] $Clock, [string] $Command,
+        [string[]] $Arguments, [switch] $CacheHit,
+        [string] $LockPath, [string] $LockSha256
+    )
+
+    Invoke-ResolverAcquisitionRetry -Stage $Stage -Clock $Clock -IsTransient {
+        param($failure)
+        if ($CacheHit) { return $false }
+        $message = $failure.Exception.Message
+        $codePrefix = '(?im)(?:^|with exit code \d+: )[ \t]*npm (?:error|ERR!) code '
+        return $message -match ($codePrefix + '(?:EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ESOCKETTIMEDOUT|E408|E420|E429|E5[0-9]{2})\s*$') -or
+            ($message -match ($codePrefix + 'FETCH_ERROR[ \t]*\r?$') -and
+             $message -match '(?im)^[ \t]*npm (?:error|ERR!) network timeout at: https?://\S+')
+    } -Action {
+        param($remaining)
+        if ($LockPath -and (Get-FileSha256 -Path $LockPath) -cne $LockSha256) {
+            throw 'The frozen npm package-lock changed before installation.'
+        }
+        $mode = if ($CacheHit) { @('--offline') } else {
+            # Give each fetch the time still available to the monitored npm command.
+            @('--fetch-retries=0', "--fetch-timeout=$($remaining * 1000)")
+        }
+        Invoke-CheckedCommand -Command $Command -Arguments ($Arguments + $mode) -TimeoutSeconds $remaining
+    }
+}
+
+function Copy-SkillToolsTarballCache {
+    param([string] $Source, [string] $Destination, [object[]] $Entries, [string] $ExpectedContentSha256)
+
+    if (-not $ExpectedContentSha256 -and -not (Test-Path -LiteralPath $Source)) { return }
+    Assert-ResolverCacheTree -Path $Source
+    $hasRoot = $false
+    $copiedEntries = [Collections.Generic.List[string]]::new()
+    foreach ($entry in $Entries) {
+        # npm/pacote looks up locked tarballs by SRI in cacache's content store.
+        $hex = ([BitConverter]::ToString([Convert]::FromBase64String($entry.integrity.Substring(7))) -replace '-', '').ToLowerInvariant()
+        $relative = Join-Path $hex.Substring(0, 2) (Join-Path $hex.Substring(2, 2) $hex.Substring(4))
+        $file = Join-Path $Source $relative
+        if (-not (Test-Path -LiteralPath $file)) { continue } # platform-excluded entries may be absent at publication
+        $item = Get-Item -LiteralPath $file -Force -ErrorAction Stop
+        if ($item -isnot [IO.FileInfo]) {
+            throw 'skill-tools tarball cache content must be a regular file.'
+        }
+        $target = Join-Path $Destination $relative
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
+        [IO.File]::Copy($file, $target, $true)
+        if ((Get-FileHash -LiteralPath $target -Algorithm SHA512).Hash -ine $hex) {
+            throw 'skill-tools tarball cache failed SHA-512 verification.'
+        }
+        $copiedEntries.Add("$($entry.path)`t$($entry.integrity)`n")
+        if ($entry.path -ceq 'node_modules/skill-tools') { $hasRoot = $true }
+    }
+    if (-not $hasRoot) {
+        if ($ExpectedContentSha256) { throw 'skill-tools cache is missing the locked root tarball.' }
+        return
+    }
+    $contentSha256 = Get-BytesSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes(($copiedEntries -join '')))
+    if ($ExpectedContentSha256 -and $contentSha256 -cne $ExpectedContentSha256) {
+        throw 'skill-tools cache failed content verification against the published tarball inventory.'
+    }
+    return $contentSha256
+}
+
 function Resolve-SkillTools {
     param(
         [bool] $ShouldInstall,
@@ -3458,11 +3647,12 @@ function Resolve-SkillTools {
         $null
     }
     try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
         return Invoke-WithApprovedNpmEnvironment -NpmCommand $npmCommand -ApprovedRegistry $Registry -WorkPath $workRoot -Action {
             param($approvedRegistry)
 
             $registryArgument = "--registry=$approvedRegistry"
-            $versionJson = (Invoke-CheckedCommand -Command $npmCommand -Arguments @('view', 'skill-tools', 'version', '--json', $registryArgument)) -join "`n"
+            $versionJson = (Invoke-SkillToolsNpmAcquisition -Stage 'skill-tools version lookup' -Clock $clock -Command $npmCommand -Arguments @('view', 'skill-tools', 'version', '--json', $registryArgument)) -join "`n"
             $parsedVersion = $versionJson | ConvertFrom-Json
             if ($parsedVersion -isnot [string]) {
                 throw 'npm returned a non-string skill-tools version.'
@@ -3472,7 +3662,7 @@ function Resolve-SkillTools {
                 throw "Could not resolve a stable SemVer skill-tools version. Resolved='$version'."
             }
 
-            $integrityJson = (Invoke-CheckedCommand -Command $npmCommand -Arguments @('view', "skill-tools@$version", 'dist.integrity', '--json', $registryArgument)) -join "`n"
+            $integrityJson = (Invoke-SkillToolsNpmAcquisition -Stage 'skill-tools integrity lookup' -Clock $clock -Command $npmCommand -Arguments @('view', "skill-tools@$version", 'dist.integrity', '--json', $registryArgument)) -join "`n"
             $parsedIntegrity = $integrityJson | ConvertFrom-Json
             if ($parsedIntegrity -isnot [string] -or -not (Test-NpmSha512Integrity -Integrity ([string]$parsedIntegrity))) {
                 throw 'npm did not return a SHA-512 package integrity for skill-tools.'
@@ -3507,7 +3697,7 @@ function Resolve-SkillTools {
                 } | ConvertTo-Json -Depth 5
                 [IO.File]::WriteAllText($packageJsonPath, $packageJson + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
 
-                [void](Invoke-CheckedCommand -Command $npmCommand -Arguments @(
+                [void](Invoke-SkillToolsNpmAcquisition -Stage 'skill-tools lock generation' -Clock $clock -Command $npmCommand -Arguments @(
                     'install', '--package-lock-only', '--ignore-scripts=true', '--dry-run=false',
                     '--package-lock=true', '--omit-lockfile-registry-resolved=false',
                     '--workspaces=false', '--global=false', '--replace-registry-host=never', '--no-audit', '--no-fund',
@@ -3520,7 +3710,15 @@ function Resolve-SkillTools {
                 $lockIdentity = Get-NpmLockIdentity -LockPath $lockPath -ApprovedRegistry $approvedRegistry -ExpectedRootIntegrity $integrity -ExpectedVersion $version
                 $lockBeforeInstall = [string]$lockIdentity.packageLockSha256
 
-                [void](Invoke-CheckedCommand -Command $npmCommand -Arguments @(
+                $cacheDirectory = Get-ResolverCacheDirectory "skill-tools-$lockBeforeInstall"
+                $cacheHit = $cacheDirectory -and (Test-Path -LiteralPath $cacheDirectory)
+                $contentPath = Join-Path $env:NPM_CONFIG_CACHE '_cacache/content-v2/sha512'
+                if ($cacheHit) {
+                    $cachedSha256 = Get-ResolverCacheContentSha256 -CacheDirectory $cacheDirectory
+                    [void](Copy-SkillToolsTarballCache -Source (Join-Path $cacheDirectory 'content') -Destination $contentPath -Entries $lockIdentity.entries -ExpectedContentSha256 $cachedSha256)
+                }
+                Write-Verbose "skill-tools tarball cache hit: $([bool]$cacheHit)"
+                [void](Invoke-SkillToolsNpmAcquisition -Stage 'skill-tools locked install' -Clock $clock -Command $npmCommand -CacheHit:$cacheHit -LockPath $lockPath -LockSha256 $lockBeforeInstall -Arguments @(
                     'ci', '--ignore-scripts=true', '--dry-run=false', '--workspaces=false', '--global=false',
                     '--replace-registry-host=never', '--no-audit', '--no-fund',
                     "--prefix=$toolInstallPath", $registryArgument
@@ -3586,6 +3784,13 @@ function Resolve-SkillTools {
                 $entryPointSha256 = Get-FileSha256 -Path $entryPointPath
                 $nodeSha256 = Get-FileSha256 -Path $nodeCommand
                 $installedClosureSha256 = [string](Get-DirectoryClosureIdentity -Path $toolInstallPath).sha256
+                if ($cacheDirectory -and -not $cacheHit) {
+                    $staging = Join-Path $workRoot 'verified-tarballs'
+                    $contentSha256 = Copy-SkillToolsTarballCache -Source $contentPath -Destination $staging -Entries $lockIdentity.entries
+                    if ($contentSha256) {
+                        Publish-ResolverCache -Source $staging -Destination $cacheDirectory -ContentSha256 $contentSha256
+                    }
+                }
                 Add-ProcessPathValue -Name 'PATH' -Value (Split-Path -Parent $executablePath)
             }
 

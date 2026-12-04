@@ -10,6 +10,10 @@ The protected source workflow selects its authority using the base repository's 
 4. Use the protected central reader's **probe** command with a trusted binding file, the consumer slug, the expected current central commit and the approved publisher App ID. The command requires CENTRAL_LOCK_READ_TOKEN and CENTRAL_LOCK_CONSUMER_TOKEN with read-only scopes. It verifies live GitHub identities, current protected main, the entire Lock, ancestry and admission. It emits selection and admission evidence without a tool archive or check publishing.
 5. For an approved migration, validate exact PR and push tuples, the three native platform legs, and the existing repository-contract, skill-validator and skill-tools checks from the approved App. Confirm reporter reauthorization after the Environment wait and the native merge-time admission control. Installations and cutover require their own approvals and platform readback.
 
+For runner preflight, project the existing `.github/actions/runner-prerequisites/action.yml` and its `scripts/ci/` support files from the same reviewed central revision into the consumer's protected controller tree. Preserve their relative paths. The Central Lock template invokes the projected action from `controller`, after the pinned language setup steps and before the gate. Hosted-runner behavior remains available during the projection rollout.
+
+The Central Lock platform job restores the source-tool content cache. Only a successful protected-main push publishes it. The resolver still checks current registry metadata and revalidates cached content before use.
+
 Run the read-only probe from the protected central checkout using Python 3.12 or later.
 
 ```text

@@ -80,9 +80,9 @@
                 @{ Path = 'platform/Windows.psm1'; Sha256 = '1d359dd4752597e44ebbdb12f1057e4696feb4d70084b1999b7fc69b14fadef2' },
                 @{ Path = 'platform/Linux.psm1'; Sha256 = 'bc0aa76c8ac95e3ccafd5198173c01add5e30dbe6e2500c245edc84d3198bb07' },
                 @{ Path = 'platform/MacOS.psm1'; Sha256 = '9a07e650127ef05a22969169a54af4bcb5eacb084f9dc47ad95e6d22050869af' },
-                @{ Path = 'Resolve-StandardValidationTool.ps1'; Sha256 = 'd04ca4ab253f7372dbd8bcfa1feac3079b5d9476bf9ef6c6a9f3c81d95365181' },
+                @{ Path = 'Resolve-StandardValidationTool.ps1'; Sha256 = '2590eb59be74d5be5d5e4e123ba4984a9f4c45299047ff87acb7432972d5b9d9' },
                 @{ Path = 'platform/OwnedProcess.cs'; Sha256 = '0864e48bc149ffb5f64e43eae39e89b6a9b9e172f5cfa8c636c54815e4470c06' },
-                @{ Path = 'platform/UnixProcess.cs'; Sha256 = '125d2b3eecdad6a6c201d5f5d61a6efd0ad55ba93822c7b83a679a5397005db1' },
+                @{ Path = 'platform/UnixProcess.cs'; Sha256 = '87fbc80d69a6b66e5cb946a5a50096d79c5a090a5053db12d217803d08172a25' },
                 @{ Path = 'platform/WindowsProcess.cs'; Sha256 = '7b8a0cddd3b9809b861801fe1d6a618684e2ca6fa13f9334825c5c9da5b2d8d6' }
             )
         }

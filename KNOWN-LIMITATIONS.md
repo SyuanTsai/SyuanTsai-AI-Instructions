@@ -11,3 +11,16 @@
 | 本機完整 trust-anchor 驗證受暫存路徑和程序能力限制 | 將測試暫存限定在 Git worktree 的 `.tmp-test/`，或在缺少 Windows `owned-process` capability 的環境使用正式 shard。 | 有金鑰輸出的案例需要 worktree 外的測試暫存，`InterT35` 需要正式 shard 的程序能力。 |
 | 本機 authority 測試的 runtime 路徑隔離與暫存目錄 | 將測試暫存限定在同一 worktree 的 `.tmp-test/` 並執行普通 authority 測試。 | SkillSpector 來源收據案例需要 runtime 在候選根目錄外。Windows 的工具安裝暫存需允許 `CreateFileW`，並滿足既有 Python venv 路徑長度預算。 |
 | Windows 沙箱的 setup 與 trust-anchor 原生目錄保護 | 使用 Git 工作樹外的 `.tmp-test` 在 Windows 沙箱執行兩份測試。 | 基準與修正版的 setup 都出現 `OpenDirectoryGuard` 錯誤。本機 trust-anchor 的 `InterT35` 因 `directory-lease` 不可用而失敗，同一案例在 PR #216 的 CI 通過。測試數與 CI 比對見 [SYP-794-CI216-RESULT.md](SYP-794-CI216-RESULT.md)。 |
+
+## SYP-794 FIX2
+
+| 證據缺口 | 影響及待確認項目 |
+| --- | --- |
+| Linux run 46703686934 在 `.evidence/run-46703686934-failed.log` 第 524–530、550–560 行記錄 PSGallery 名稱解析失敗。缺少當時的登錄、provider 和 runner 設定快照。 | 登錄修復限於明確的來源缺失。須用相同 runner image 與 gate 選定的 PowerShell 確認 PackageManagement 錯誤分類及登錄後的 endpoint。 |
+| macOS run 47172907401 在 `.evidence/run-47172907401-failed.log` 第 1168–1204、1282–1294 行記錄 300 秒期限與空 stderr。缺少確切子命令、傳輸狀態和當時的 tarball 清冊。 | 退避與內容快取處理可分類的取得失敗。最新版和依賴 lock 仍向核准 registry 解析，快取只供應 lock 綁定的 tarball。私有工作目錄採盡力移除，歷史資料無法證明清理成功。 |
+| 快取第二版需要發布時的內容 SHA-256。 | 首次使用第二版會重新取得工具。快取 SHA-256 用於檢查保存內容，Pester payload 與 npm tarball 仍各自以中央核准雜湊或 lock integrity 驗證。 |
+| npm 離線案例使用模擬回應延遲與錯誤輸出驗證 130 秒回應及 HTTP 重試。 | Hosted runner 上的實際 HTTPS 延遲與 npm 錯誤輸出格式仍需在 CI 驗證。若單一請求用盡 300 秒共用預算，resolver 會回報取得失敗。 |
+| Linux run 47172907401 在 `.evidence/run-47172907401-failed.log` 第 550–555 行只記錄 PID 6102 歸屬無法確認。 | 仍需實際 Linux 的 fork、reparent、wait／reap 與 pidfd 時序，才能判定歷史 PID 的身分。若目前的 root／parent 證據不足，gate 仍失敗。本機程序 fixture 驗證合成觀測與結果。 |
+| 選定的中央 Lock launcher 對執行環境採白名單，暫存目錄會隨執行結束清理。 | 離線測試在 resolver 邊界驗證取得，並以 Python 子程序驗證 launcher 的 cache 路徑交接。完整 launcher 故障注入與診斷保存仍需具備中央 Lock fixture 的 CI job。 |
+| 本機 `.tmp-test/` 位於被測的 authority checkout 內。 | Resolver suite 的既有 `UnitT34` 在本次與同樣配置的基準 `65fc948` 都觸發 artifacts 路徑隔離。正式 runner 的暫存目錄位於 checkout 外。 |
+| 本機 Windows 測試工具與 Git fixture 的限制。 | Pester 4.10.1 本機模組缺少 PowerShellGet metadata，四個 Pester runtime 安裝案例在基準和本次均失敗。Ordinary authority 的 `UnitT50_rejects_dirty_candidate_without_development_opt_in` 在測試從基準 commit 建立乾淨 snapshot 的準備步驟即回報 Git 刪除狀態。這些案例待正式 runner 重跑。 |
