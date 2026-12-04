@@ -29,10 +29,10 @@ def qualified(record, tree):
             and all(matches(DIGEST, proof) for proof in record["platformReceipts"].values()))
 
 
-def approved(record):
+def approved(record, designated):
     return (fields(record, "authorId", "approverId", "authorityPromotion", "enforcementBinding")
             and positive(record["authorId"]) and positive(record["approverId"])
-            and record["authorId"] != record["approverId"]
+            and positive(designated) and record["approverId"] == designated
             and all(matches(DIGEST, record[key]) for key in ("authorityPromotion", "enforcementBinding")))
 
 
@@ -180,7 +180,8 @@ def admission(repo, attempt):
 
     policy, security, pause, qualification = (state[key] for key in
                                                ("policy", "security", "pause", "qualification"))
-    require(fields(policy, "c04", "repositories") and approved(policy["c04"])
+    require(fields(policy, "c04", "designatedApproverId", "repositories")
+            and approved(policy["c04"], policy["designatedApproverId"])
             and isinstance(policy["repositories"], dict), "c04-admission-missing")
     entry = policy["repositories"].get(str(consumer))
     require(fields(entry, "repository", "events", "publisherAppId") and matches(SLUG, entry["repository"])
