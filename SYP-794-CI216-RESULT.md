@@ -1,5 +1,11 @@
 # SYP-794 PR #216 CI 修正（第 2 次嘗試）
 
+## 後續產品修正
+
+本文件記錄 PR #216 合併時的狀態。後續 SYP-794 修正移除了 ConPTY worker 的 token owner 調整。Windows 私鑰建立流程在套用受保護 DACL 後，以從原始檔案 handle 重開的 handle 設定目前使用者為 owner，並於寫入前沿用嚴格的 owner 與 DACL 驗證。
+
+Windows trust-anchor shard 記錄 `TokenOwner == TokenUser`，兩者相同時會明確警示本次未涵蓋 owner 重設。新增四項測試後，具備 ConPTY 的 Windows 預期註冊 76 項，較本文件的基準 72 項多四項。缺少 ConPTY 時只會註冊 33 項，啟用 `SYP_CI_REQUIRE_CONPTY=1` 的 shard 會因此失敗。後續本機證據及提權驗證狀態見 [SYP-794-OWNER-FIX-RESULT.md](SYP-794-OWNER-FIX-RESULT.md)。
+
 ## A. 授權範圍
 
 `tests/licensing-scope.Tests.ps1` 以 `git ls-files` 比對 `licensing-scope.json`。每個追蹤檔需要一筆大小寫完全相符的記錄，分類須符合測試內的排除清單。`c57f7e0` 只缺 `SYP-794-CI216-RESULT.md`。此次 PR 的 runner action、九個 `scripts/ci/` 檔案、`KNOWN-LIMITATIONS.md` 與 `SYP-794-RESULT.md` 已列入 `Apache-2.0`。已依同類結果文件的分類補上缺漏的 `Apache-2.0` 記錄。

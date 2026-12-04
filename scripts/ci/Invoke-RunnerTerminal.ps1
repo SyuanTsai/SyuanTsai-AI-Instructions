@@ -4,8 +4,7 @@ function Invoke-RunnerTerminal {
         [Parameter(Mandatory)][string]$FilePath,
         [string[]]$ArgumentList = @(),
         [string]$WorkingDirectory = (Get-Location).ProviderPath,
-        [uint32]$TimeoutMilliseconds = 180000,
-        [switch]$UseCurrentUserAsDefaultOwner
+        [uint32]$TimeoutMilliseconds = 180000
     )
 
     $pwsh = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
@@ -22,11 +21,7 @@ function Invoke-RunnerTerminal {
                 throw 'Building the ConPTY bridge failed. Check .NET Framework csc.exe and the runner temp directory.'
             }
             $command = [RunnerCI.ConPtyLauncher]::BuildCommandLine($pwsh, $arguments)
-            $bridgeArguments = @($pwsh, $command)
-            if ($UseCurrentUserAsDefaultOwner) {
-                $bridgeArguments += '--use-current-user-as-default-owner'
-            }
-            return [RunnerCI.ConPtyLauncher]::Run($bridge, $bridgeArguments, $WorkingDirectory, $TimeoutMilliseconds)
+            return [RunnerCI.ConPtyLauncher]::Run($bridge, @($pwsh, $command), $WorkingDirectory, $TimeoutMilliseconds)
         } finally {
             if ([IO.File]::Exists($bridge)) { Remove-Item -LiteralPath $bridge -Force }
         }

@@ -171,6 +171,10 @@ $config=Import-Clixml -LiteralPath $ConfigPath
 Add-Type -TypeDefinition ([IO.File]::ReadAllText([string]$config.HostSourcePath))
 if([bool]$config.UseConPty){[RunnerCI.TerminalInput]::BindWindowsInput()}
 $state=[pscustomobject]@{InputRedirected=[Console]::IsInputRedirected;UserInteractive=[Environment]::UserInteractive;NativeTerminal=[RunnerCI.TerminalInput]::HasTerminalInput()}
+if($IsWindows){
+    $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+    try{$state|Add-Member NoteProperty TokenOwnerMatchesUser ($identity.User.Equals($identity.Owner))}finally{$identity.Dispose()}
+}
 if([bool]$config.ProbeOnly){$state|Export-Clixml -LiteralPath ([string]$config.ResultPath) -Depth 4;exit 0}
 if([bool]$config.UseConPty-and $env:SYP_CI_REQUIRE_CONPTY-eq'1'-and(-not$state.NativeTerminal-or$state.InputRedirected-or-not$state.UserInteractive)){
     throw "ConPTY CLI worker lacks console input: NativeTerminal=$($state.NativeTerminal) InputRedirected=$($state.InputRedirected) UserInteractive=$($state.UserInteractive). Verify the runner terminal preflight."
@@ -215,11 +219,9 @@ function Invoke-TestWindowsConPtyDriver {
     param(
         [Parameter(Mandatory)][string]$DriverPath,
         [Parameter(Mandatory)][string]$ConfigPath,
-        [Parameter(Mandatory)][uint32]$TimeoutMilliseconds,
-        [switch]$UseCurrentUserAsDefaultOwner
+        [Parameter(Mandatory)][uint32]$TimeoutMilliseconds
     )
-    Invoke-RunnerTerminal -FilePath $DriverPath -ArgumentList @('-ConfigPath',$ConfigPath) -WorkingDirectory $script:RepositoryRoot `
-        -TimeoutMilliseconds $TimeoutMilliseconds -UseCurrentUserAsDefaultOwner:$UseCurrentUserAsDefaultOwner
+    Invoke-RunnerTerminal -FilePath $DriverPath -ArgumentList @('-ConfigPath',$ConfigPath) -WorkingDirectory $script:RepositoryRoot -TimeoutMilliseconds $TimeoutMilliseconds
 }
 function Invoke-TestInteractiveTrustAnchorStateProbe {
     $root=[IO.Path]::Combine([IO.Path]::GetTempPath(),"trust-anchor-interactive-probe-$([Guid]::NewGuid().ToString('N'))");[void][IO.Directory]::CreateDirectory($root);$driver=[IO.Path]::Combine($root,'driver.ps1');$configPath=[IO.Path]::Combine($root,'config.clixml');$hostSource=[IO.Path]::Combine($root,'host.cs');$resultPath=[IO.Path]::Combine($root,'result.clixml')
@@ -276,9 +278,7 @@ function Invoke-TestTrustAnchorCli {
         if($RedirectInput){
             $terminal=Invoke-TestRedirectedCliDriver -DriverPath $driver -ConfigPath $configPath
         }elseif($IsWindows){
-            $createsPrivateKey = [IO.Path]::GetFileName($Path) -ieq 'New-TrustAnchorKeyPair.ps1'
-            $terminal = Invoke-TestWindowsConPtyDriver -DriverPath $driver -ConfigPath $configPath `
-                -TimeoutMilliseconds 180000 -UseCurrentUserAsDefaultOwner:$createsPrivateKey
+            $terminal=Invoke-TestWindowsConPtyDriver -DriverPath $driver -ConfigPath $configPath -TimeoutMilliseconds 180000
         }else{
             $terminal=Invoke-RunnerTerminal -FilePath $driver -ArgumentList @('-ConfigPath',$configPath) -WorkingDirectory $script:RepositoryRoot
         }
@@ -402,7 +402,7 @@ function Get-TestCSharpTokenContract {
 }
 function Get-TrustAnchorProtectedContracts {
     return @{
-        'scripts/trust-anchor/TrustAnchorPrivateKey.psm1'=@{TokenCount=4117;Sha256='a8eaa27f816c979edefbe894470c32b1d4c875dede5c88dbdc1011f52256fd6f'}
+        'scripts/trust-anchor/TrustAnchorPrivateKey.psm1'=@{TokenCount=4132;Sha256='18e7cad431c66e2b551ed12449d46764cb11c35dfc922a5a66b6a66afdab3c98'}
         'scripts/trust-anchor/New-TrustAnchorKeyPair.ps1'=@{TokenCount=110;Sha256='9957a095dbfbf8640cdf5a8611219e55775cfdcf3a46c4789a23f360f49f76f5'}
         'scripts/trust-anchor/ConvertTo-TrustAnchorPublicKeyXml.ps1'=@{TokenCount=86;Sha256='1f42500679c905fbb8662df71f08087535160891b3bcc1bfb39e88f50b539a9e'}
         'scripts/trust-anchor/Get-TrustAnchorFingerprint.ps1'=@{TokenCount=117;Sha256='7690182cf612e77daa3f106ae16dc46540e131e2849645591436ae342b6fe27f'}
@@ -571,7 +571,7 @@ function Get-TestSecretCleanupInventory {
 function Test-TestSecretCleanupContract {
     param([Parameter(Mandatory)]$Inventory)
     # The redirected child process is disposed in Invoke-TestRedirectedCliDriver's finally block.
-    return $null-ne$Inventory-and$Inventory.Count-eq59-and$Inventory.Sha256-ceq'd032065060267575bf61cde9b64c5eb17ed62c1c096fe63b63f4586375c44078'
+    return $null-ne$Inventory-and$Inventory.Count-eq60-and$Inventory.Sha256-ceq'be16e065a21efbee307fa56c3b4a1d66dbc5f7c08e3ad5a6954f369777e61cb2'
 }
 function Test-TrustAnchorFilePrimitiveSemantics {
     param([Parameter(Mandatory)][string]$ModuleSource)
@@ -589,8 +589,12 @@ function Test-TrustAnchorFilePrimitiveSemantics {
     $aclCalls=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.InvokeMemberExpressionAst]-and$node.Static-and$node.Expression-is[Management.Automation.Language.TypeExpressionAst]-and$node.Expression.TypeName.FullName-ceq'SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector'},$true)|Sort-Object{$_.Extent.StartOffset});$aclRecords=@($aclCalls|ForEach-Object{"$(Get-TestAncestorFunctionName $_)|$($_.Member.Value)|$(@($_.Arguments|ForEach-Object{$_.Extent.Text})-join',')"});$expectedAcl=@(
         'Get-TrustAnchorMetadataEvidence|InspectMetadata|[Microsoft.Win32.SafeHandles.SafeFileHandle]$handle',
         'Get-TrustAnchorMetadataEvidence|Inspect|[Microsoft.Win32.SafeHandles.SafeFileHandle]$handle',
+        'New-TrustAnchorKeyFile|EnsureCurrentUserOwner|[Microsoft.Win32.SafeHandles.SafeFileHandle](Get-TrustAnchorLeaseHandle $file)',
         'Remove-TrustAnchorCreatedFile|DeleteExact|$Lease.Path,[uint64]$Lease.Expected.Device,[uint64]$Lease.Expected.Inode'
     );if(($aclRecords-join"`n")-cne($expectedAcl-join"`n")){return $false}
+    $ownerAssignment=$aclCalls[2]
+    $windowsBranch=$permissionCommands[0].Parent.Parent
+    if($ownerAssignment.Parent.Parent.Parent-ne$windowsBranch-or$ownerAssignment.Extent.StartOffset-le$permissionCommands[0].Extent.EndOffset-or$ownerAssignment.Extent.EndOffset-ge$permissionCommands[2].Extent.StartOffset){return $false}
     $metadata=$functions['Get-TrustAnchorMetadataEvidence'];$handleAssignments=@($metadata.FindAll({param($node)$node-is[Management.Automation.Language.AssignmentStatementAst]-and$node.Left-is[Management.Automation.Language.VariableExpressionAst]-and$node.Left.VariablePath.UserPath-ceq'handle'},$true));if($handleAssignments.Count-ne1-or$handleAssignments[0].Right.Extent.Text-cne'Get-TrustAnchorLeaseHandle $Lease'){return $false}
     $macAclEvidence=@($metadata.FindAll({param($node)$node-is[Management.Automation.Language.InvokeMemberExpressionAst]-and$node.Static-and$node.Expression-is[Management.Automation.Language.TypeExpressionAst]-and$node.Expression.TypeName.FullName-ceq'SyuanTsai.AIInstructions.TrustAnchor.UnixRollbackLease'-and$node.Member.Value-ceq'HasMacExtendedAcl'},$true));if($macAclEvidence.Count-ne1-or(Get-CompactAstText $macAclEvidence[0])-cne'[SyuanTsai.AIInstructions.TrustAnchor.UnixRollbackLease]::HasMacExtendedAcl($handle)'){return $false}
     $permission=$functions['Assert-TrustAnchorPrivatePermissions'];$metadataCommands=@($permission.FindAll({param($node)$node-is[Management.Automation.Language.CommandAst]-and$node.GetCommandName()-ceq'Get-TrustAnchorMetadataEvidence'},$true));if($metadataCommands.Count-ne1-or$metadataCommands[0].CommandElements.Count-ne2-or$metadataCommands[0].CommandElements[1]-isnot[Management.Automation.Language.VariableExpressionAst]-or$metadataCommands[0].CommandElements[1].VariablePath.UserPath-cne'Lease'){return $false}
@@ -936,7 +940,7 @@ function Test-TrustAnchorPasswordSourceAst {
 1|Export-TrustAnchorEncryptedPrivateKey
 1|Get-Command
 3|Get-TrustAnchorFingerprint
-3|Get-TrustAnchorLeaseHandle
+4|Get-TrustAnchorLeaseHandle
 4|Get-TrustAnchorMetadataEvidence
 1|Get-TrustAnchorPhysicalParent
 1|Import-TrustAnchorEncryptedPrivateKey
@@ -954,7 +958,7 @@ function Test-TrustAnchorPasswordSourceAst {
 3|Open-PlatformDirectory
 2|Open-PlatformFile
 2|Open-TrustAnchorPrivateKeyLease
-17|Out-Null
+18|Out-Null
 3|Read-TrustAnchorInputBytes
 2|Read-TrustAnchorPassword
 2|Read-TrustAnchorPrivateKeyLease
@@ -1045,6 +1049,7 @@ function Test-TrustAnchorPasswordSourceAst {
 1|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|Inspect
 1|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|InspectMetadata
 2|static|Text.UTF8Encoding|new
+1|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|EnsureCurrentUserOwner
 '@
     if(-not(Test-ExactInventory $memberNames $expectedMembers)){return $false}
     $providerPaths=@($variables|Where-Object{$_.VariablePath.DriveName}|ForEach-Object{"variable|$($_.VariablePath.DriveName)|$($_.VariablePath.UserPath)"})
@@ -1070,7 +1075,7 @@ function Test-TrustAnchorPasswordSourceAst {
 8|IO.Path
 1|Management.Automation.ErrorCategory
 1|Management.Automation.ErrorRecord
-2|Microsoft.Win32.SafeHandles.SafeFileHandle
+3|Microsoft.Win32.SafeHandles.SafeFileHandle
 5|ordered
 7|pscustomobject
 1|Reflection.BindingFlags
@@ -1093,7 +1098,7 @@ function Test-TrustAnchorPasswordSourceAst {
 7|SyuanTsai.AIInstructions.TrustAnchor.SecretBridge
 1|SyuanTsai.AIInstructions.TrustAnchor.UnixMetadataInspector
 3|SyuanTsai.AIInstructions.TrustAnchor.UnixRollbackLease
-3|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector
+4|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector
 2|Text.UTF8Encoding
 1|type
 3|uint32
@@ -1140,7 +1145,7 @@ function Test-TrustAnchorPasswordSourceAst {
 2|static|System.Runtime.InteropServices.Marshal|AllocHGlobal
 1|static|System.Runtime.InteropServices.Marshal|Copy
 2|static|System.Runtime.InteropServices.Marshal|FreeHGlobal
-20|static|System.Runtime.InteropServices.Marshal|GetLastWin32Error
+23|static|System.Runtime.InteropServices.Marshal|GetLastWin32Error
 6|static|System.Runtime.InteropServices.Marshal|PtrToStructure
 1|static|System.Runtime.InteropServices.Marshal|ReadInt16
 2|static|System.Runtime.InteropServices.Marshal|SizeOf
@@ -1198,7 +1203,7 @@ function Test-TrustAnchorPasswordSourceAst {
 3|static|SyuanTsai.AIInstructions.TrustAnchor.UnixRollbackLease|unlinkatLinux
 2|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|CreateFile
 1|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|GetFileBasicInformation
-2|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|GetFileInformationByHandle
+4|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|GetFileInformationByHandle
 1|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|GetSecurityDescriptorControl
 1|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|GetSecurityInfo
 1|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|LocalFree
@@ -1206,6 +1211,15 @@ function Test-TrustAnchorPasswordSourceAst {
 1|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|SetFileDispositionByHandle
 1|static|char|IsWhiteSpace
 2|static|char|ToUpperInvariant
+1|instance|System.Runtime.InteropServices.GCHandle|AddrOfPinnedObject
+1|instance|System.Runtime.InteropServices.GCHandle|Free
+1|instance|System.Security.Principal.SecurityIdentifier|GetBinaryForm
+1|static|string|Equals
+1|static|System.Runtime.InteropServices.GCHandle|Alloc
+1|static|System.Security.Principal.WindowsIdentity|GetCurrent
+1|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|Inspect
+1|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|ReOpenFile
+1|static|SyuanTsai.AIInstructions.TrustAnchor.WindowsAclInspector|SetSecurityInfo
 '@
     if(-not(Test-ExactInventory $csharp.Members $expectedCSharpMembers)){return $false}
     $expectedCSharpTypes=@'
@@ -1213,10 +1227,10 @@ function Test-TrustAnchorPasswordSourceAst {
 1|nint
 3|System.ArgumentNullException
 1|System.Collections.Generic.List<string>
-21|System.ComponentModel.Win32Exception
+25|System.ComponentModel.Win32Exception
 1|System.Formats.Asn1.AsnReader
 1|System.IO.InvalidDataException
-7|System.IO.IOException
+8|System.IO.IOException
 2|System.PlatformNotSupportedException
 1|System.ReadOnlyMemory<byte>
 2|System.ReadOnlySpan<byte>
@@ -1315,7 +1329,7 @@ function Get-TestCompleteOperationInventory {
 }
 function Test-TestCompleteOperationContract {
     param([Parameter(Mandatory)]$Inventory)
-    return $null-ne$Inventory-and$Inventory.RecordCount-eq1886-and$Inventory.OperationCount-eq3575-and$Inventory.Sha256-ceq'24db196333548691b9ed71ebac49cc6450f1786a82d0025ffed409f0bd028ee3'
+    return $null-ne$Inventory-and$Inventory.RecordCount-eq1902-and$Inventory.OperationCount-eq3597-and$Inventory.Sha256-ceq'abb0d8dd3c0a0c56e1e19ea767a4b1ffa5bce02ac509b964d9ece2886b2a7c68'
 }
 function Get-TestRuntimeModuleScriptBlockCalls {
     param([Parameter(Mandatory)][Management.Automation.Language.ScriptBlockAst]$Ast,[string]$DriverSource=(Get-TestCliDriverSource))
@@ -1568,6 +1582,21 @@ Describe 'PR-K1 trust-anchor path lease and rollback safety' {
         $result.HadErrors|Should Be $true;$result.ErrorIds[0]|Should Match '^TrustAnchor\.NonInteractive';$result.ReadCount|Should Be 0
     }
 
+    # Scenario: The only current-user owner assignment is removed from the Windows private-key creation branch.
+    # Purpose: Require the retained-handle owner assignment before the first permission readback and byte write.
+    It 'UnitT85_rejects_deletion_of_Windows_private_key_owner_assignment' {
+        $source=Read-TestLfText $script:ModulePath
+        $ast=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$null,[ref]$null)
+        $calls=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.InvokeMemberExpressionAst]-and$node.Static-and$node.Member.Value-ceq'EnsureCurrentUserOwner'},$true))
+        $calls.Count|Should Be 1
+        (Test-TrustAnchorFilePrimitiveSemantics $source)|Should Be $true
+        $mutant=Remove-TestAstExtents $source @($calls[0].Parent.Parent)
+        $parseErrors=$null
+        $null=[Management.Automation.Language.Parser]::ParseInput($mutant,[ref]$null,[ref]$parseErrors)
+        @($parseErrors).Count|Should Be 0
+        (Test-TrustAnchorFilePrimitiveSemantics $mutant)|Should Be $false
+    }
+
     # Scenario: File creation, permission readback, byte write, and retained-handle ACL operations are inspected as exact AST operations.
     # Purpose: Require permission dominance before one write and reject wrong-lease, pathname-ACL, and unreachable-decoy mutations.
     It 'UnitT28_orders_permission_readback_before_key_bytes' {
@@ -1638,6 +1667,31 @@ if($IsWindows){
         # Purpose: Independently verify the resulting DACL is protected and grants allow access only to approved SIDs.
         It 'InterT34_formal_creation_has_an_independently_verified_restrictive_DACL' {
             $secretSpec=New-TestSecretSpec;$private=Join-Path $TestDrive 'acl-private.pem';$public=Join-Path $TestDrive 'acl-public.xml';$result=Invoke-TestTrustAnchorCli (Join-Path $script:RepositoryRoot 'scripts/trust-anchor/New-TrustAnchorKeyPair.ps1') @{KeyId='humanApproval';PrivateKeyPath=$private;PublicKeyXmlPath=$public} @($secretSpec,$secretSpec);$result.HadErrors|Should Be $false;$acl=Get-Acl -LiteralPath $private;$owner=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value;$identity=[Security.Principal.WindowsIdentity]::GetCurrent();try{$owner|Should Be $identity.User.Value;$acl.AreAccessRulesProtected|Should Be $true;$rules=@($acl.Access);$rules.Count|Should Be 1;$rule=$rules[0];$rule.IsInherited|Should Be $false;$rule.AccessControlType|Should Be ([Security.AccessControl.AccessControlType]::Allow);$rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value|Should Be $identity.User.Value;(($rule.FileSystemRights-band[Security.AccessControl.FileSystemRights]::Read)-eq[Security.AccessControl.FileSystemRights]::Read)|Should Be $true;(($rule.FileSystemRights-band[Security.AccessControl.FileSystemRights]::Write)-eq[Security.AccessControl.FileSystemRights]::Write)|Should Be $true}finally{$identity.Dispose()}
+        }
+
+        # Scenario: The key-pair worker inherits the runner token, which may give new files a group owner.
+        # Purpose: Verify successful creation and current-user ownership under the worker's actual default owner.
+        It 'InterT86_formal_creation_assigns_the_worker_user_as_private_key_owner' {
+            $secretSpec=New-TestSecretSpec
+            $private=Join-Path $TestDrive 'owner-private.pem'
+            $public=Join-Path $TestDrive 'owner-public.xml'
+            $result=Invoke-TestTrustAnchorCli (Join-Path $script:RepositoryRoot 'scripts/trust-anchor/New-TrustAnchorKeyPair.ps1') @{KeyId='humanApproval';PrivateKeyPath=$private;PublicKeyXmlPath=$public} @($secretSpec,$secretSpec)
+            ($result.InteractiveState.TokenOwnerMatchesUser -is [bool])|Should Be $true
+            Write-Host "Trust-anchor key-pair worker TokenOwner == TokenUser: $($result.InteractiveState.TokenOwnerMatchesUser)"
+            if($result.InteractiveState.TokenOwnerMatchesUser){
+                Write-Warning 'Windows private-key owner reassignment was not exercised because TokenOwner equals TokenUser. Run this test with an elevated token whose default owner differs from its user.'
+            }
+            $result.HadErrors|Should Be $false
+            $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+            try{((Get-Acl -LiteralPath $private).GetOwner([Security.Principal.SecurityIdentifier]).Equals($identity.User))|Should Be $true}finally{$identity.Dispose()}
+        }
+
+        # Scenario: Windows shard discovery probes an unmodified ConPTY worker token.
+        # Purpose: Make owner coverage visible independently of the key-pair outcome.
+        It 'UnitT87_reports_the_Windows_shard_worker_default_owner_match' {
+            $ownerMatches=$script:InteractiveTrustAnchorProbeState.TokenOwnerMatchesUser
+            ($ownerMatches -is [bool])|Should Be $true
+            Write-Host "Trust-anchor Windows shard TokenOwner == TokenUser: $ownerMatches"
         }
 
         # Scenario: The official shard supervisor starts a minimal Pester file with closed stdin, NonInteractive, and CREATE_NO_WINDOW.
@@ -2134,25 +2188,33 @@ Describe 'PR-K1 fix4 closed-boundary hardening' {
 Describe 'PR-K1 trust-anchor regression inventory' {
     AfterAll {Remove-Module $script:Module.Name -Force -ErrorAction SilentlyContinue}
 
+    # Scenario: The runner scripts and native helpers are inspected for the former token-owner override.
+    # Purpose: Ensure CI exercises the worker's inherited default owner without rewriting it.
+    It 'UnitT88_runner_transport_has_no_token_owner_override' {
+        $runnerFiles=Get-ChildItem -LiteralPath (Join-Path $script:RepositoryRoot 'scripts/ci') -File -Recurse
+        $matches=@($runnerFiles|Select-String -SimpleMatch -Pattern 'SetTokenInformation','--use-current-user-as-default-owner')
+        $matches.Count|Should Be 0
+    }
+
     # Scenario: The test AST is inspected for native-host registration and runtime-only RSA generation.
     # Purpose: Interactive success paths, Windows fail-closed cases, and native Unix cases must be registered only under their exact discovery-time capabilities without committed keys or skips.
     It 'UnitT55_registers_the_fixed_native_inventory_under_the_correct_AST_clause' {
         $interactive=@('UnitT01_exports_the_exact_encrypted_PKCS8_profile_and_round_trips','UnitT02_rejects_wrong_cipher_PRF_or_iteration_count','UnitT03_rejects_every_unsupported_private_key_format','UnitT04_emits_stable_canonical_XML_bytes','UnitT05_calculates_XML_and_SPKI_SHA256','UnitT06_rejects_weak_RSA_profiles','UnitT07_rejects_a_decryptable_private_key_with_a_short_PBKDF2_salt','UnitT08_rejects_a_fifteen_character_password','UnitT09_accepts_a_sixteen_character_password','UnitT10_rejects_mismatched_password_confirmation','UnitT11_accepts_matching_password_confirmation','UnitT16_rejects_CI_marker_<Marker>','InterT18_converts_public_PEM_and_rejects_private_or_weak_inputs','InterT19_fingerprints_XML_public_PEM_and_encrypted_private_PEM','InterT20_rejects_unencrypted_private_key_files_and_private_XML_at_the_byte_boundary','UnitT21_rejects_output_inside_a_worktree','InterT22_reuses_the_preflight_parent_lease_or_fails_closed','InterT23_rejects_native_link_ancestor','InterT24_rejects_a_multiply_linked_private_key','InterT25_rejects_an_existing_private_key_path_inside_a_worktree','InterT26_CLI_orchestration_rolls_back_the_unchanged_private_identity','InterT27_rejects_a_poisoned_preloaded_module_under_a_CI_marker','InterT30_clears_private_bytes_when_post_read_validation_throws','UnitT49_rejects_non_public_or_multiple_PEM_envelopes_at_the_byte_boundary','UnitT50_rejects_case_or_namespace_variant_private_XML_at_the_byte_boundary','InterT52_clears_input_bytes_when_reading_fails_after_allocation','UnitT56_rejects_<Format>_private_DER_mislabeled_as_PUBLIC_KEY','InterT72_rejects_command_shadowing_before_loading_the_fixed_module','UnitT73_rejects_driver_cleanup_deletion_and_relocation_mutations')
-        $universal=@('UnitT12_exposes_only_the_exact_CLI_parameter_allowlists','UnitT13_uses_only_Read_Host_AsSecureString_for_password_acquisition','UnitT14_allows_only_the_guard_then_one_action_in_each_CLI_module_invocation','UnitT15_AST_guard_self_check_rejects_pre_guard_file_IO','InterT17_rejects_redirected_stdin_with_the_required_error_ID','InterT83_fails_fast_when_the_CLI_exits_before_the_password_barrier','UnitT28_orders_permission_readback_before_key_bytes','UnitT29_private_input_paths_use_only_bounded_clearable_byte_buffers','InterT74_parent_identity_revalidation_deletion_mutant_fails_semantic_and_golden_contracts','UnitT51_password_source_validator_rejects_module_and_function_environment_fallbacks','UnitT53_selects_native_flags_for_every_supported_Unix_ABI','UnitT54_binds_Windows_ACL_evidence_to_the_retained_lease_handle','UnitT57_closes_the_public_decoder_byte_to_string_order','UnitT58_password_source_inventory_rejects_every_closed_boundary_mutation','UnitT59_CLI_parameter_guard_rejects_every_pre_body_expression','UnitT60_matches_the_complete_protected_token_goldens','UnitT61_has_no_runtime_credential_private_module_calls','UnitT62_rejects_every_native_discovery_guard_mutation','UnitT63_binds_the_Darwin_ACL_ABI_semantics','UnitT64_rejects_every_secret_and_decoder_mutation_semantically_and_by_golden','UnitT65_rejects_deletion_and_relocation_of_every_cleanup_point','UnitT66_rejects_every_complete_CLI_try_body_mutation','UnitT67_rejects_every_unqualified_non_forced_or_command_resolved_CLI_import','UnitT81_rejects_unqualified_module_pre_guard_and_password_commands','UnitT79_rejects_every_rollback_identity_and_pre_unlink_link_count_deletion','UnitT80_rejects_deletion_and_wrong_target_relocation_of_every_test_cleanup_point','UnitT71_closes_private_fixture_writes_and_driver_artifact_surfaces','UnitT55_registers_the_fixed_native_inventory_under_the_correct_AST_clause')
-        $windows=@('InterT31_share_lock_explicitly_prevents_pathname_replacement','InterT32_delete_sharing_fixture_proves_handle_based_DACL_evidence','InterT33_accepts_Windows_path_case_variants_and_rejects_reparse_points','InterT34_formal_creation_has_an_independently_verified_restrictive_DACL','InterT35_ConPTY_survives_the_official_closed_stdin_shard_transport','InterT75_Windows_post_open_revalidation_deletion_mutants_fail_their_barrier_contracts','InterT78_Windows_directory_share_mutant_allows_rename_and_fails_the_lease_contract')
+        $universal=@('UnitT12_exposes_only_the_exact_CLI_parameter_allowlists','UnitT13_uses_only_Read_Host_AsSecureString_for_password_acquisition','UnitT14_allows_only_the_guard_then_one_action_in_each_CLI_module_invocation','UnitT15_AST_guard_self_check_rejects_pre_guard_file_IO','InterT17_rejects_redirected_stdin_with_the_required_error_ID','InterT83_fails_fast_when_the_CLI_exits_before_the_password_barrier','UnitT85_rejects_deletion_of_Windows_private_key_owner_assignment','UnitT28_orders_permission_readback_before_key_bytes','UnitT29_private_input_paths_use_only_bounded_clearable_byte_buffers','InterT74_parent_identity_revalidation_deletion_mutant_fails_semantic_and_golden_contracts','UnitT51_password_source_validator_rejects_module_and_function_environment_fallbacks','UnitT53_selects_native_flags_for_every_supported_Unix_ABI','UnitT54_binds_Windows_ACL_evidence_to_the_retained_lease_handle','UnitT57_closes_the_public_decoder_byte_to_string_order','UnitT58_password_source_inventory_rejects_every_closed_boundary_mutation','UnitT59_CLI_parameter_guard_rejects_every_pre_body_expression','UnitT60_matches_the_complete_protected_token_goldens','UnitT61_has_no_runtime_credential_private_module_calls','UnitT62_rejects_every_native_discovery_guard_mutation','UnitT63_binds_the_Darwin_ACL_ABI_semantics','UnitT64_rejects_every_secret_and_decoder_mutation_semantically_and_by_golden','UnitT65_rejects_deletion_and_relocation_of_every_cleanup_point','UnitT66_rejects_every_complete_CLI_try_body_mutation','UnitT67_rejects_every_unqualified_non_forced_or_command_resolved_CLI_import','UnitT81_rejects_unqualified_module_pre_guard_and_password_commands','UnitT79_rejects_every_rollback_identity_and_pre_unlink_link_count_deletion','UnitT80_rejects_deletion_and_wrong_target_relocation_of_every_test_cleanup_point','UnitT71_closes_private_fixture_writes_and_driver_artifact_surfaces','UnitT88_runner_transport_has_no_token_owner_override','UnitT55_registers_the_fixed_native_inventory_under_the_correct_AST_clause')
+        $windows=@('InterT31_share_lock_explicitly_prevents_pathname_replacement','InterT32_delete_sharing_fixture_proves_handle_based_DACL_evidence','InterT33_accepts_Windows_path_case_variants_and_rejects_reparse_points','InterT34_formal_creation_has_an_independently_verified_restrictive_DACL','InterT86_formal_creation_assigns_the_worker_user_as_private_key_owner','UnitT87_reports_the_Windows_shard_worker_default_owner_match','InterT35_ConPTY_survives_the_official_closed_stdin_shard_transport','InterT75_Windows_post_open_revalidation_deletion_mutants_fail_their_barrier_contracts','InterT78_Windows_directory_share_mutant_allows_rename_and_fails_the_lease_contract')
         $nonInteractive=@('InterT82_non_interactive_Windows_rejects_<CliName>_without_reading_password_or_creating_output')
         $unix=@('InterT40_accepts_owner_only_mode_0400','InterT41_rejects_the_original_broad_mode_after_pathname_replacement','InterT42_rejects_metadata_change_during_read','InterT43_rejects_a_private_key_leaf_symbolic_link','InterT44_formal_creation_has_an_independently_verified_owner_only_mode','InterT45_rejects_post_read_identity_replacement_when_both_files_are_restrictive','InterT76_Unix_post_open_revalidation_deletion_mutants_fail_their_barrier_contracts','InterT77_Unix_parent_identity_revalidation_deletion_mutant_fails_the_barrier_contract','InterT46_rollback_fails_closed_when_the_tombstone_is_replaced_before_unlink','InterT47_rollback_fails_closed_when_a_hard_link_appears_before_unlink','InterT48_enforces_the_rollback_parent_boundary_for_<Mode>','InterT68_rejects_a_Linux_named_user_writable_parent_ACL','InterT69_rejects_a_macOS_extended_parent_ACL','InterT70_creates_a_key_under_a_macOS_parent_without_an_extended_ACL','InterT84_rejects_a_macOS_extended_private_key_ACL_and_accepts_after_removal')
         $source=Read-TestLfText $PSCommandPath;$tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors);@($errors).Count|Should Be 0;(Test-TestNativeRegistrationAst $ast)|Should Be $true;$capabilityAssignments=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.AssignmentStatementAst]-and(Get-CompactAstText $node.Left)-ceq'$script:IsInteractiveTrustAnchorHost'},$true));$capabilityAssignments.Count|Should Be 1;(Get-CompactAstText $capabilityAssignments[0].Right)|Should Be 'Get-TestInteractiveTrustAnchorHost-RecordState';$probeFunctions=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.FunctionDefinitionAst]-and$node.Name-ceq'Invoke-TestInteractiveTrustAnchorStateProbe'},$true));$probeFunctions.Count|Should Be 1;$probeCalls=@($probeFunctions[0].FindAll({param($node)$node-is[Management.Automation.Language.CommandAst]-and$node.GetCommandName()-ceq'Invoke-TestWindowsConPtyDriver'},$true));$probeCalls.Count|Should Be 1;(Get-CompactAstText $probeCalls[0])|Should Be 'Invoke-TestWindowsConPtyDriver-DriverPath$driver-ConfigPath$configPath-TimeoutMilliseconds30000';$driverSource=Get-TestCliDriverSource;$driverTokens=$null;$driverErrors=$null;$driverAst=[Management.Automation.Language.Parser]::ParseInput($driverSource,[ref]$driverTokens,[ref]$driverErrors);@($driverErrors).Count|Should Be 0;$probeBranches=@($driverAst.FindAll({param($node)$node-is[Management.Automation.Language.IfStatementAst]-and(Get-CompactAstText $node.Clauses[0].Item1)-ceq'[bool]$config.ProbeOnly'},$true));$probeBranches.Count|Should Be 1;@($probeBranches[0].FindAll({param($node)$node-is[Management.Automation.Language.CommandAst]-and$node.GetCommandName()-ceq'Export-Clixml'},$true)).Count|Should Be 1;@($probeBranches[0].FindAll({param($node)$node-is[Management.Automation.Language.ExitStatementAst]},$true)).Count|Should Be 1;$hostFunctions=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.FunctionDefinitionAst]-and$node.Name-ceq'Get-TestInteractiveTrustAnchorHost'},$true));$hostFunctions.Count|Should Be 1;@($hostFunctions[0].FindAll({param($node)$node-is[Management.Automation.Language.TryStatementAst]},$true)).Count|Should Be 1;(Get-TestInteractiveTrustAnchorHost -Windows $true -Probe {[pscustomobject]@{NativeTerminal=$true;InputRedirected=$false;UserInteractive=$false}})|Should Be $false;(Get-TestInteractiveTrustAnchorHost -Windows $true -Probe {throw [TimeoutException]::new('mock probe timeout')})|Should Be $false;$registerFunctions=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.FunctionDefinitionAst]-and$node.Name-ceq'Register-TestInteractiveIt'},$true));$registerFunctions.Count|Should Be 1;$registrationGuards=@($registerFunctions[0].FindAll({param($node)$node-is[Management.Automation.Language.IfStatementAst]-and(Get-CompactAstText $node.Clauses[0].Item1)-ceq'-not$script:IsInteractiveTrustAnchorHost'},$true));$registrationGuards.Count|Should Be 1;$interactiveCommands=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.CommandAst]-and$node.GetCommandName()-ceq'Register-TestInteractiveIt'},$true));(@($interactiveCommands|ForEach-Object{[string]$_.CommandElements[1].Value})-join'|')|Should Be ($interactive-join'|')
         $describes=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.CommandAst]-and$node.GetCommandName()-ceq'Describe'},$true));$windowsDescribe=@($describes|Where-Object{[string]$_.CommandElements[1].Value-ceq'PR-K1 Windows native handle safety'})[0];$nonInteractiveDescribe=@($describes|Where-Object{[string]$_.CommandElements[1].Value-ceq'PR-K1 Windows non-interactive fail-closed boundary'})[0];$unixDescribe=@($describes|Where-Object{[string]$_.CommandElements[1].Value-ceq'PR-K1 Unix native handle safety'})[0];$allIts=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.CommandAst]-and$node.GetCommandName()-ceq'It'},$true));$actualWindows=@($allIts|Where-Object{$_.Extent.StartOffset-ge$windowsDescribe.Extent.StartOffset-and$_.Extent.EndOffset-le$windowsDescribe.Extent.EndOffset}|ForEach-Object{[string]$_.CommandElements[1].Value});$actualNonInteractive=@($allIts|Where-Object{$_.Extent.StartOffset-ge$nonInteractiveDescribe.Extent.StartOffset-and$_.Extent.EndOffset-le$nonInteractiveDescribe.Extent.EndOffset}|ForEach-Object{[string]$_.CommandElements[1].Value});$actualUnix=@($allIts|Where-Object{$_.Extent.StartOffset-ge$unixDescribe.Extent.StartOffset-and$_.Extent.EndOffset-le$unixDescribe.Extent.EndOffset}|ForEach-Object{[string]$_.CommandElements[1].Value});($actualWindows-join'|')|Should Be ($windows-join'|');($actualNonInteractive-join'|')|Should Be ($nonInteractive-join'|');($actualUnix-join'|')|Should Be ($unix-join'|');$interT82=@($allIts|Where-Object{[string]$_.CommandElements[1].Value-ceq$nonInteractive[0]})[0];$interT82Text=Get-CompactAstText $interT82;$interT82Text|Should Match ([regex]::Escape('-RedirectInput'));$interT82Text|Should Match ([regex]::Escape('$result.InteractiveState.InputRedirected|ShouldBe$true'));$interT82Text|Should Match ([regex]::Escape('$result.InteractiveState.NativeTerminal|ShouldBe$false'))
         $commands=@($allIts+$interactiveCommands);foreach($name in @($interactive+$windows+$nonInteractive+$unix)){@($commands|Where-Object{[string]$_.CommandElements[1].Value-ceq$name}).Count|Should Be 1};$numbers=@($commands|ForEach-Object{if([string]$_.CommandElements[1].Value-match'^(?:Unit|Inter)T(\d{2})_'){$Matches[1]}});@($numbers|Group-Object|Where-Object Count-gt1).Count|Should Be 0
-        $getCaseCount={param($command)$parameter=@($command.CommandElements|Where-Object{$_-is[Management.Automation.Language.CommandParameterAst]-and$_.ParameterName-ceq'TestCases'});if($parameter.Count-eq0){return 1};$parameter.Count|Should Be 1;$index=[Array]::IndexOf([object[]]$command.CommandElements,[object]$parameter[0]);return @($command.CommandElements[$index+1].SafeGetValue()).Count};$namedIts=@($allIts|Where-Object{$_.CommandElements.Count-gt1-and$_.CommandElements[1]-is[Management.Automation.Language.StringConstantExpressionAst]});$platformNames=@($windows+$nonInteractive+$unix);$universalIts=@($namedIts|Where-Object{[string]$_.CommandElements[1].Value-cnotin$platformNames});(@($universalIts|ForEach-Object{[string]$_.CommandElements[1].Value})-join'|')|Should Be ($universal-join'|');$universalCount=($universalIts|ForEach-Object{&$getCaseCount $_}|Measure-Object -Sum).Sum;$interactiveCount=($interactiveCommands|ForEach-Object{&$getCaseCount $_}|Measure-Object -Sum).Sum;$windowsCount=($namedIts|Where-Object{[string]$_.CommandElements[1].Value-cin$windows}|ForEach-Object{&$getCaseCount $_}|Measure-Object -Sum).Sum;$nonInteractiveCount=($namedIts|Where-Object{[string]$_.CommandElements[1].Value-cin$nonInteractive}|ForEach-Object{&$getCaseCount $_}|Measure-Object -Sum).Sum;$unixBaseCount=($namedIts|Where-Object{[string]$_.CommandElements[1].Value-cin$unix-and[string]$_.CommandElements[1].Value-cnotin@('InterT68_rejects_a_Linux_named_user_writable_parent_ACL','InterT69_rejects_a_macOS_extended_parent_ACL','InterT70_creates_a_key_under_a_macOS_parent_without_an_extended_ACL','InterT84_rejects_a_macOS_extended_private_key_ACL_and_accepts_after_removal')}|ForEach-Object{&$getCaseCount $_}|Measure-Object -Sum).Sum;"$universalCount|$interactiveCount|$windowsCount|$nonInteractiveCount|$unixBaseCount"|Should Be '28|34|7|3|12';$windowsTotal={param([bool]$Interactive)$total=$universalCount+$nonInteractiveCount;if($Interactive){$total+=$interactiveCount+$windowsCount};$total};$redirectedState=[pscustomobject]@{NativeTerminal=$false;InputRedirected=$true;UserInteractive=$true;ExpectedInteractive=$false;ExpectedTotal=31};$savedProbeState=$script:InteractiveTrustAnchorProbeState;try{foreach($injected in @($redirectedState,[pscustomobject]@{NativeTerminal=$true;InputRedirected=$false;UserInteractive=$false;ExpectedInteractive=$false;ExpectedTotal=31},[pscustomobject]@{NativeTerminal=$true;InputRedirected=$false;UserInteractive=$true;ExpectedInteractive=$true;ExpectedTotal=72})){$actualInteractive=Get-TestInteractiveTrustAnchorHost -Windows $true -Probe {$injected} -RecordState;$actualInteractive|Should Be $injected.ExpectedInteractive;(& $windowsTotal $actualInteractive)|Should Be $injected.ExpectedTotal;$script:InteractiveTrustAnchorProbeState.InputRedirected|Should Be $injected.InputRedirected;$script:InteractiveTrustAnchorProbeState.UserInteractive|Should Be $injected.UserInteractive}}finally{$script:InteractiveTrustAnchorProbeState=$savedProbeState};(& $windowsTotal (Get-TestInteractiveTrustAnchorHost -Windows $true -Probe {throw [TimeoutException]::new('mock probe timeout')}))|Should Be 31;$hardcodedFalseMutantMatchesInjected=($false-eq[bool]$redirectedState.InputRedirected)-and($false-eq[bool]$redirectedState.UserInteractive);$hardcodedFalseMutantMatchesInjected|Should Be $false
+        $getCaseCount={param($command)$parameter=@($command.CommandElements|Where-Object{$_-is[Management.Automation.Language.CommandParameterAst]-and$_.ParameterName-ceq'TestCases'});if($parameter.Count-eq0){return 1};$parameter.Count|Should Be 1;$index=[Array]::IndexOf([object[]]$command.CommandElements,[object]$parameter[0]);return @($command.CommandElements[$index+1].SafeGetValue()).Count};$namedIts=@($allIts|Where-Object{$_.CommandElements.Count-gt1-and$_.CommandElements[1]-is[Management.Automation.Language.StringConstantExpressionAst]});$platformNames=@($windows+$nonInteractive+$unix);$universalIts=@($namedIts|Where-Object{[string]$_.CommandElements[1].Value-cnotin$platformNames});(@($universalIts|ForEach-Object{[string]$_.CommandElements[1].Value})-join'|')|Should Be ($universal-join'|');$universalCount=($universalIts|ForEach-Object{&$getCaseCount $_}|Measure-Object -Sum).Sum;$interactiveCount=($interactiveCommands|ForEach-Object{&$getCaseCount $_}|Measure-Object -Sum).Sum;$windowsCount=($namedIts|Where-Object{[string]$_.CommandElements[1].Value-cin$windows}|ForEach-Object{&$getCaseCount $_}|Measure-Object -Sum).Sum;$nonInteractiveCount=($namedIts|Where-Object{[string]$_.CommandElements[1].Value-cin$nonInteractive}|ForEach-Object{&$getCaseCount $_}|Measure-Object -Sum).Sum;$unixBaseCount=($namedIts|Where-Object{[string]$_.CommandElements[1].Value-cin$unix-and[string]$_.CommandElements[1].Value-cnotin@('InterT68_rejects_a_Linux_named_user_writable_parent_ACL','InterT69_rejects_a_macOS_extended_parent_ACL','InterT70_creates_a_key_under_a_macOS_parent_without_an_extended_ACL','InterT84_rejects_a_macOS_extended_private_key_ACL_and_accepts_after_removal')}|ForEach-Object{&$getCaseCount $_}|Measure-Object -Sum).Sum;"$universalCount|$interactiveCount|$windowsCount|$nonInteractiveCount|$unixBaseCount"|Should Be '30|34|9|3|12';$windowsTotal={param([bool]$Interactive)$total=$universalCount+$nonInteractiveCount;if($Interactive){$total+=$interactiveCount+$windowsCount};$total};$redirectedState=[pscustomobject]@{NativeTerminal=$false;InputRedirected=$true;UserInteractive=$true;ExpectedInteractive=$false;ExpectedTotal=33};$savedProbeState=$script:InteractiveTrustAnchorProbeState;try{foreach($injected in @($redirectedState,[pscustomobject]@{NativeTerminal=$true;InputRedirected=$false;UserInteractive=$false;ExpectedInteractive=$false;ExpectedTotal=33},[pscustomobject]@{NativeTerminal=$true;InputRedirected=$false;UserInteractive=$true;ExpectedInteractive=$true;ExpectedTotal=76})){$actualInteractive=Get-TestInteractiveTrustAnchorHost -Windows $true -Probe {$injected} -RecordState;$actualInteractive|Should Be $injected.ExpectedInteractive;(& $windowsTotal $actualInteractive)|Should Be $injected.ExpectedTotal;$script:InteractiveTrustAnchorProbeState.InputRedirected|Should Be $injected.InputRedirected;$script:InteractiveTrustAnchorProbeState.UserInteractive|Should Be $injected.UserInteractive}}finally{$script:InteractiveTrustAnchorProbeState=$savedProbeState};(& $windowsTotal (Get-TestInteractiveTrustAnchorHost -Windows $true -Probe {throw [TimeoutException]::new('mock probe timeout')}))|Should Be 33;$hardcodedFalseMutantMatchesInjected=($false-eq[bool]$redirectedState.InputRedirected)-and($false-eq[bool]$redirectedState.UserInteractive);$hardcodedFalseMutantMatchesInjected|Should Be $false
         $hostCaseInventory=@(
-            "Windows interactive|$(& $windowsTotal $true)|28 universal + 34 interactive + 7 Windows native + 3 redirected stdin",
-            "Windows hosted runner|$(& $windowsTotal $false)|28 universal + 3 redirected stdin",
-            "Linux|$($universalCount+$interactiveCount+$unixBaseCount+1)|28 universal + 34 interactive + 12 Unix base + 1 Linux ACL; Unix does not require a Windows visible window station",
-            "macOS|$($universalCount+$interactiveCount+$unixBaseCount+3)|28 universal + 34 interactive + 12 Unix base + 3 macOS ACL; Unix does not require a Windows visible window station"
+            "Windows interactive|$(& $windowsTotal $true)|30 universal + 34 interactive + 9 Windows native + 3 redirected stdin",
+            "Windows without ConPTY|$(& $windowsTotal $false)|30 universal + 3 redirected stdin",
+            "Linux|$($universalCount+$interactiveCount+$unixBaseCount+1)|30 universal + 34 interactive + 12 Unix base + 1 Linux ACL; Unix does not require a Windows visible window station",
+            "macOS|$($universalCount+$interactiveCount+$unixBaseCount+3)|30 universal + 34 interactive + 12 Unix base + 3 macOS ACL; Unix does not require a Windows visible window station"
         )
-        ($hostCaseInventory-join"`n")|Should Be "Windows interactive|72|28 universal + 34 interactive + 7 Windows native + 3 redirected stdin`nWindows hosted runner|31|28 universal + 3 redirected stdin`nLinux|75|28 universal + 34 interactive + 12 Unix base + 1 Linux ACL; Unix does not require a Windows visible window station`nmacOS|77|28 universal + 34 interactive + 12 Unix base + 3 macOS ACL; Unix does not require a Windows visible window station"
+        ($hostCaseInventory-join"`n")|Should Be "Windows interactive|76|30 universal + 34 interactive + 9 Windows native + 3 redirected stdin`nWindows without ConPTY|33|30 universal + 3 redirected stdin`nLinux|77|30 universal + 34 interactive + 12 Unix base + 1 Linux ACL; Unix does not require a Windows visible window station`nmacOS|79|30 universal + 34 interactive + 12 Unix base + 3 macOS ACL; Unix does not require a Windows visible window station"
         if($IsWindows){$probeInteractive=$null-ne$script:InteractiveTrustAnchorProbeState-and[bool]$script:InteractiveTrustAnchorProbeState.NativeTerminal-and-not[bool]$script:InteractiveTrustAnchorProbeState.InputRedirected-and[bool]$script:InteractiveTrustAnchorProbeState.UserInteractive;$script:IsInteractiveTrustAnchorHost|Should Be $probeInteractive;Write-Host "Trust-anchor discovery ConPTY probe state: InputRedirected=$($script:InteractiveTrustAnchorProbeState.InputRedirected); UserInteractive=$($script:InteractiveTrustAnchorProbeState.UserInteractive); Failed=$([bool]$script:InteractiveTrustAnchorProbeState.Failed); TimedOut=$([bool]$script:InteractiveTrustAnchorProbeState.TimedOut); RegisteredTotal=$(& $windowsTotal $script:IsInteractiveTrustAnchorHost)"}
         if($IsWindows-and $env:SYP_CI_REQUIRE_CONPTY-eq'1'-and-not$script:IsInteractiveTrustAnchorHost){
             throw "The trust-anchor shard could not acquire a verified ConPTY console. Verify the runner terminal preflight. Discovery state: $($script:InteractiveTrustAnchorProbeState | ConvertTo-Json -Compress)"
