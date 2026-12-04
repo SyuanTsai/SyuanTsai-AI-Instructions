@@ -1,6 +1,6 @@
 # SYP-778 public reader 驗證結果
 
-**未提交。** 沙箱拒絕 `git add` 建立工作樹的 `index.lock`，回傳 `Permission denied`。變更保存在工作樹內。分支 `feat/syp778-public-reader` 的 HEAD 與本機 `origin/main` 均為 `b70d843a`。
+**已提交。** 實作沙箱拒絕 `git add` 建立工作樹的 `index.lock`，變更改由外層於分支 `feat/syp778-public-reader` 提交，基準為 `b70d843a`。
 
 ## 變更檔案
 
