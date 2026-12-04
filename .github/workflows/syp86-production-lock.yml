@@ -8,6 +8,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: 'Full commit SHA to check against main (defaults to the dispatch commit)'
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
@@ -18,17 +23,28 @@ permissions:
 
 jobs:
   validate-lock:
-    name: Production lock check
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Production lock diagnostic' || 'Production lock check' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_sha == github.sha) }}
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
       contents: read
       checks: write
     steps:
+      - name: Verify manual dispatch provenance
+        shell: pwsh
+        run: |
+          # Actions expression comparisons ignore case. Verify the exact ref before checkout.
+          if ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch' -and
+              ($env:GITHUB_REF -cne 'refs/heads/main' -or $env:GITHUB_REF_PROTECTED -cne 'true' -or
+               $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA)) {
+            throw 'Run the production Lock diagnostic from protected main.'
+          }
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha || github.workflow_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -40,8 +56,13 @@ jobs:
       - name: Validate checked-in lock
         id: production-lock
         shell: pwsh
+        env:
+          DISPATCH_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
         run: |
           $checkArgs = @{ WorkflowCheck = $true }
+          if ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch' -and $env:DISPATCH_CANDIDATE_SHA) {
+            $checkArgs.CandidateCommit = $env:DISPATCH_CANDIDATE_SHA
+          }
           $legacyBase = $null
           try {
             if ($env:GITHUB_EVENT_NAME -ceq 'push' -and !(Test-Path -LiteralPath ./scripts/skills-catalog-lock-bridge.py -PathType Leaf)) {

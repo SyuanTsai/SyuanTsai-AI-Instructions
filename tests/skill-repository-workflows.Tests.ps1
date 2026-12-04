@@ -1135,7 +1135,9 @@ jobs:
             Assert-NotMatch $step.Value '(?m)^        if:' "$($pair.Name) must run the Lock step unconditionally."
             Assert-Equal ([regex]::Matches($workflows[$pair.Name], 'update-skills-catalog-lock\.ps1 -Check')).Count 1 "$($pair.Name) must run the Lock entrypoint once."
         }
-        Assert-Match $workflows.Lock 'ref: \$\{\{ github\.event_name == ''push'' && github\.event\.before \|\| github\.event\.pull_request\.base\.sha \|\| github\.sha \}\}' 'SYP86 must check out the push before or protected PR base.'
+        Assert-Match $workflows.Lock 'ref: \$\{\{ github\.event_name == ''push'' && github\.event\.before \|\| github\.event\.pull_request\.base\.sha \|\| github\.workflow_sha \}\}' 'SYP86 must check out the push before, protected PR base, or protected dispatch workflow commit.'
+        Assert-Match $workflows.Lock '(?m)^    if: \$\{\{ github\.event_name != ''workflow_dispatch'' \|\| \(github\.ref == ''refs/heads/main'' && github\.ref_protected && github\.workflow_sha == github\.sha\) \}\}\r?$' 'SYP86 must gate manual dispatch before checking out or executing any files.'
+        Assert-Match $workflows.Lock '(?s)    steps:\r?\n      - name: Verify manual dispatch provenance\r?\n(?:(?!\r?\n      - name:).)*\$env:GITHUB_REF -cne ''refs/heads/main''.*?\r?\n      - name: Checkout' 'SYP86 must enforce the exact case of the protected dispatch ref before checkout.'
         Assert-Match $workflows.Lock 'head_sha = \$env:PR_HEAD_SHA' 'SYP86 must report its verdict on the event PR head.'
         Assert-Match $workflows.Smoke '(?m)^          & \./scripts/update-skills-catalog-lock\.ps1 -Check\r?$' 'Install Smoke must use the verifier in its PR merge checkout.'
         Assert-NotMatch $workflows.Smoke '(?m)^          ref:|Stage protected lock validator' 'Install Smoke must keep the default event checkout.'

@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import re
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -24,16 +23,6 @@ PAYLOAD_FIELDS = ("catalogId", "catalogSha256", "projectionContractSha256", "sou
 PINS = "catalog/skills-catalog.sources.json"
 PIN_FIELDS = ("requestedRef", "requestedRefType", "resolvedCommit", "resolvedVersion")
 REMOTE_MAIN = "refs/remotes/origin/main"
-BRIDGE_SCRIPT = "scripts/skills-catalog-lock-bridge.py"
-VALIDATOR_FILES = (
-    BRIDGE_SCRIPT,
-    "consumer/bootstrap/central_lock.py",
-    "scripts/Build-SkillsCatalogPayload.ps1",
-    "scripts/skills-catalog-contract.psm1",
-    "scripts/skills-source-retrieval.psm1",
-    "scripts/skills-source-acquisition.psm1",
-    "scripts/safe-zip.psm1",
-)
 JSON_SPACE = re.compile(r"[ \t\r\n]*")
 
 
@@ -375,15 +364,27 @@ def exact_commit(repo, sha, reason):
     return sha
 
 
+def workflow_candidate(repo, sha):
+    reason = "candidate-commit-unavailable"
+    require(matches(SHA, sha) and sha != "0" * 40, reason)
+    # Fetch the immutable object if needed. A branch or PR ref may already have moved.
+    try:
+        return exact_commit(repo, sha, reason)
+    except Rejected:
+        identify(repo, "fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance",
+                 "--no-write-fetch-head", "origin", sha, reason=reason, fetch=True)
+    return exact_commit(repo, sha, reason)
+
+
 def workflow_endpoints(repo, checkout, explicit_candidate, authority):
     event = os.environ.get("GITHUB_EVENT_NAME")
     ref = os.environ.get("GITHUB_REF")
     if event != "push":
         require(os.environ.get("GITHUB_SHA") == checkout, "candidate-commit-mismatch")
-    if event == "workflow_dispatch":
+    if event == "workflow_dispatch" and not authority:
         candidate = exact_commit(repo, explicit_candidate, "candidate-commit-unavailable") if explicit_candidate else checkout
         return protected_tip(repo), candidate
-    require(explicit_candidate is None, "candidate-commit-mismatch")
+    require(explicit_candidate is None or event == "workflow_dispatch", "candidate-commit-mismatch")
     reason = "invalid-workflow-event"
     event_path = os.environ.get("GITHUB_EVENT_PATH")
     require(event_path, reason)
@@ -392,6 +393,12 @@ def workflow_endpoints(repo, checkout, explicit_candidate, authority):
     repository_id = payload["repository"].get("id")
     require(type(repository_id) is int and repository_id > 0
             and str(repository_id) == os.environ.get("GITHUB_REPOSITORY_ID"), reason)
+
+    if event == "workflow_dispatch":
+        require(ref == "refs/heads/main" and os.environ.get("GITHUB_REF_PROTECTED") == "true"
+                and os.environ.get("GITHUB_WORKFLOW_SHA") == checkout, "invalid-protected-dispatch-event")
+        require(protected_tip(repo) == checkout, "protected-base-stale")
+        return checkout, workflow_candidate(repo, explicit_candidate or checkout)
 
     if event == "push":
         require(ref == payload.get("ref") == "refs/heads/main"
@@ -414,20 +421,17 @@ def workflow_endpoints(repo, checkout, explicit_candidate, authority):
     require(type(number) is int and number > 0 and base.get("ref") == "main"
             and isinstance(base.get("repo"), dict) and base["repo"].get("id") == repository_id
             and matches(SHA, head) and head != "0" * 40, "invalid-pull-request-event")
+    event_base = exact_commit(repo, base.get("sha"), "protected-base-unavailable")
     if event == "pull_request_target":
-        require(ref == "refs/heads/main" and checkout == base.get("sha"), "candidate-commit-mismatch")
-        # Fetch the immutable event object when absent. The PR ref may already point at a later run.
-        try:
-            exact_commit(repo, head, "candidate-commit-unavailable")
-        except Rejected:
-            identify(repo, "fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance",
-                     "--no-write-fetch-head", "origin", head, reason="candidate-commit-unavailable", fetch=True)
+        require(ref == "refs/heads/main" and checkout == event_base, "candidate-commit-mismatch")
+        candidate = workflow_candidate(repo, head)
     else:
         require(ref == f"refs/pull/{number}/merge", "invalid-pull-request-event")
-        actual_head = resolve_commit(repo, f"{checkout}^2", "candidate-commit-unavailable")
-        require(actual_head == head and resolve_commit(repo, f"{checkout}^1", "candidate-commit-unavailable")
-                == base.get("sha"), "candidate-commit-mismatch")
-    return protected_tip(repo), exact_commit(repo, head, "candidate-commit-unavailable")
+        candidate = resolve_commit(repo, f"{checkout}^2", "candidate-commit-unavailable")
+        require(candidate == head and resolve_commit(repo, f"{checkout}^1", "candidate-commit-unavailable")
+                == event_base, "candidate-commit-mismatch")
+    require(protected_tip(repo) == event_base, "protected-base-stale")
+    return event_base, candidate
 
 
 def smoke_workflow_check():
@@ -464,32 +468,6 @@ def working_tree_snapshot(args):
     )
 
 
-def validate_with_protected_code(baseline, candidate):
-    reason = "protected-validator-unavailable"
-    with tempfile.TemporaryDirectory(prefix="catalog-validator-") as directory:
-        root = Path(directory)
-        for path in VALIDATOR_FILES:
-            target = root / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(git_blob(baseline.repository, baseline.commit, path, reason))
-
-        # Give the protected script its own reader, even though the launcher imported one.
-        search_path = sys.path[:]
-        reader = sys.modules.pop("central_lock")
-        sys.path.remove(READER_DIRECTORY)
-        try:
-            validator = runpy.run_path(str(root / BRIDGE_SCRIPT))
-            try:
-                return validator["validate_transition"](baseline, candidate, candidate.plan)
-            except validator["Rejected"] as error:
-                raise Rejected(str(error)) from None
-        except (ImportError, KeyError, SyntaxError):
-            raise Rejected(reason) from None
-        finally:
-            sys.path[:] = search_path
-            sys.modules["central_lock"] = reader
-
-
 def run(args):
     repo = args.repository
     if args.base_lock:
@@ -513,10 +491,7 @@ def run(args):
         require(candidate.lock is not None, "candidate-lock-unavailable")
 
     # Only a missing destination requests generation. Existing bytes are always a candidate.
-    if args.workflow_check and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        verified = validate_with_protected_code(baseline, candidate)
-    else:
-        verified = validate_transition(baseline, candidate, candidate.plan)
+    verified = validate_transition(baseline, candidate, candidate.plan)
     require(resolve_commit(repo, "HEAD", "candidate-commit-unavailable") == checkout, "candidate-head-changed")
     if not args.check and candidate.lock != verified:
         require(working_tree_snapshot(args) == candidate, "candidate-working-tree-changed")

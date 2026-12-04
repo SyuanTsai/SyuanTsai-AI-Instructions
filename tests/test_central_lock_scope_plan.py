@@ -75,6 +75,11 @@ def production_workflow_entries(test):
         if workflow == INSTALL_SMOKE:
             test.assertIn("& ./scripts/update-skills-catalog-lock.ps1 -Check\n", step_text)
             test.assertNotIn("Stage protected lock validator", raw)
+        else:
+            test.assertIn("workflow_dispatch:\n    inputs:\n      candidate_sha:", raw)
+            test.assertIn("github.ref == 'refs/heads/main' && github.ref_protected", raw)
+            test.assertIn("github.workflow_sha == github.sha", raw)
+            test.assertIn("DISPATCH_CANDIDATE_SHA: ${{ inputs.candidate_sha }}", step_text)
         yield workflow, "\n".join(line[10:] for line in block[1].splitlines())
 
 
@@ -490,7 +495,8 @@ class ScopePlan(unittest.TestCase):
             script.write_text(command + "\n", encoding="utf-8")
             self.workflow_commands[workflow] = script
 
-    def run_workflows(self, event, base, candidate, code, *, before=None, only=None, pr_ref_head=None):
+    def run_workflows(self, event, base, candidate, code, *, before=None, only=None, pr_ref_head=None,
+                      dispatch_ref="refs/heads/main"):
         for workflow, script in self.workflow_commands.items():
             if only is not None and workflow != only:
                 continue
@@ -500,6 +506,12 @@ class ScopePlan(unittest.TestCase):
                 payload = {"repository": {"id": 99, "private": False}}
                 name = event
                 ref = "refs/heads/main"
+                dispatch_candidate = ""
+                if event == "workflow_dispatch" and workflow.startswith("syp86"):
+                    checkout = base
+                    ref = dispatch_ref
+                    dispatch_candidate = candidate if candidate != base else ""
+                    self.git("checkout", "-q", "-f", "--detach", checkout)
                 if event == "push":
                     payload.update(ref=ref, before=before if before is not None else base, after=candidate,
                                    deleted=False, forced=False, created=False)
@@ -525,7 +537,8 @@ class ScopePlan(unittest.TestCase):
                 event_path.write_bytes(encode(payload))
                 env = {**os.environ, "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": name, "GITHUB_REF": ref,
                        "GITHUB_SHA": candidate if event == "push" else checkout, "GITHUB_EVENT_PATH": str(event_path),
-                       "GITHUB_REPOSITORY_ID": "99", "GITHUB_REF_PROTECTED": "true"}
+                       "GITHUB_REPOSITORY_ID": "99", "GITHUB_REF_PROTECTED": "true",
+                       "GITHUB_WORKFLOW_SHA": checkout, "DISPATCH_CANDIDATE_SHA": dispatch_candidate}
                 message = self.assert_verdict(self.invoke(script, env=env), code)
                 if code == "ok":
                     self.assertIn(f"lockSourceCommit={base}", message)
@@ -594,6 +607,39 @@ class ScopePlan(unittest.TestCase):
                            only=INSTALL_SMOKE)
         self.run_workflows("push", self.selected, candidate, "ok", only="syp86-production-lock.yml")
         self.run_workflows("push", self.selected, candidate, "fixture-schema-check", only=INSTALL_SMOKE)
+
+    # Scenario: A manually selected candidate changes the PowerShell entry point itself.
+    # Purpose: Only protected main supplies executable files to the SYP86 diagnostic.
+    def test_InterT75_manual_dispatch_reads_candidate_without_running_its_entrypoint(self):
+        self.install_workflow_entrypoints()
+        self.plan_path.unlink()
+        (self.repo / GENERATOR.relative_to(ROOT)).write_text("throw 'candidate entry point ran'\n", encoding="utf-8")
+        candidate = self.commit()
+        self.run_workflows("workflow_dispatch", self.selected, candidate, "ok",
+                           only="syp86-production-lock.yml")
+        self.run_workflows("workflow_dispatch", self.selected, candidate, "invalid-protected-dispatch-event",
+                           only="syp86-production-lock.yml", dispatch_ref="refs/heads/feature")
+
+    # Scenario: Main advances after the event with a new verifier and the same Lock bytes.
+    # Purpose: A successful verdict must bind the verified base to the rule version used for that event.
+    def test_InterT75_rejects_event_when_main_advances_with_new_verifier(self):
+        self.install_workflow_entrypoints()
+        self.plan_path.unlink()
+        candidate = self.commit()
+        self.git("checkout", "-q", "-f", "--detach", self.selected)
+        bridge = self.repo / BRIDGE
+        raw = bridge.read_text(encoding="utf-8")
+        marker = "def validate_transition(baseline, candidate, raw_plan):\n"
+        self.assertIn(marker, raw)
+        bridge.write_text(raw.replace(marker, marker + '    raise Rejected("fixture-new-main-rule")\n', 1),
+                          encoding="utf-8")
+        latest = self.commit()
+        self.protect(latest)
+        self.run_workflows("pull_request", self.selected, candidate, "protected-base-stale")
+        self.run_workflows("workflow_dispatch", self.selected, candidate, "protected-base-stale",
+                           only="syp86-production-lock.yml")
+        self.run_workflows("pull_request", latest, candidate, "fixture-new-main-rule",
+                           only="syp86-production-lock.yml")
 
     # Scenario: The tool is introduced while the v3 Lock and absence of a plan are unchanged.
     # Purpose: Smoke verifies the first PR before the protected workflow has been deployed.

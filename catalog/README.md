@@ -203,13 +203,19 @@ candidate. When `before` still has the legacy v3 verifier, SYP86 requires
 identical Catalog, pins, Lock and plan blobs before running that verifier.
 On a PR to main, SYP86 runs the workflow
 and validator from the event's protected base, reads the verified PR head as
-data, and checks it against the fetched main tip. Windows Install Smoke runs
-the same check with the validator in the PR merge commit so changes to the
-validator are exercised before merge. When a PR changes the validator, require
-both verdicts to pass. Pending runs for a superseded PR head are canceled.
+data, and checks it against that same event base. Both PR checks return
+`protected-base-stale` if the fetched main tip has advanced beyond the event
+base. Update the PR against main to obtain a fresh check. Windows Install
+Smoke uses the validator in the PR merge commit so changes to the validator
+are exercised before merge. When a PR changes the validator, require both
+verdicts to pass. Pending runs for a superseded PR head are canceled.
 
-A manual SYP86 dispatch loads the verifier from the fetched main tip. Local
-checks use the verifier in the working checkout and are advisory. The CI result
+A manual SYP86 dispatch requires selecting the protected `main` branch. Set
+the optional `candidate_sha` input to a full commit SHA to check another
+snapshot as data. Leave the input blank to check the dispatch commit. The
+workflow, verifier, and baseline use the dispatch commit. If main has moved,
+dispatch the diagnostic again. Local checks use the verifier in the working
+checkout and are advisory. The CI result
 records `lockSourceCommit` and the SHA-256 revisions of the original and verified
 Lock bytes. Deploy the validator and SYP86 workflow while main still has its
 unchanged v3 Lock. Then prepare the v4 initialization plan against the
