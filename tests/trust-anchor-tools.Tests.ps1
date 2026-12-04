@@ -2192,8 +2192,8 @@ Describe 'PR-K1 trust-anchor regression inventory' {
     # Purpose: Ensure CI exercises the worker's inherited default owner without rewriting it.
     It 'UnitT88_runner_transport_has_no_token_owner_override' {
         $runnerFiles=Get-ChildItem -LiteralPath (Join-Path $script:RepositoryRoot 'scripts/ci') -File -Recurse
-        $matches=@($runnerFiles|Select-String -SimpleMatch -Pattern 'SetTokenInformation','--use-current-user-as-default-owner')
-        $matches.Count|Should Be 0
+        $overrideHits=@($runnerFiles|Select-String -SimpleMatch -Pattern 'SetTokenInformation','--use-current-user-as-default-owner')
+        $overrideHits.Count|Should Be 0
     }
 
     # Scenario: The test AST is inspected for native-host registration and runtime-only RSA generation.

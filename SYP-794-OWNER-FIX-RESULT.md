@@ -48,3 +48,9 @@ ConPTY 現在以繼承的 token 直接啟動 worker。新增測試以正式金�
 - `licensing-scope.json`
 
 **未提交**。
+
+## PR #218 自動變數名稱回歸修正
+
+`UnitT88_runner_transport_has_no_token_owner_override` 原先把搜尋結果存入 `$matches`。PowerShell 變數名稱不分大小寫，會寫入自動變數 `$Matches`；已改為 `$overrideHits`，搜尋條件與零命中斷言維持不變。依 `tests/automatic-variable-names.Tests.ps1` 的自動變數受檢清單檢視 PR 新增的 PowerShell 程式碼，這是唯一命中項，沒有其他自動變數寫入需要改名。
+
+驗證：PowerShell 7.6.10、Pester 6.2.0；執行前設定 `POWERSHELL_TELEMETRY_OPTOUT=1` 與 `DOTNET_CLI_TELEMETRY_OPTOUT=1`。因本機限制拒絕建立 Pester 的 Registry fixture，重跑時停用與此套件無關的 `TestRegistry` fixture。`tests/automatic-variable-names.Tests.ps1` 共 18 項通過、0 項失敗、0 項跳過；全庫 AST 檢查 `UnitT30` 通過。
