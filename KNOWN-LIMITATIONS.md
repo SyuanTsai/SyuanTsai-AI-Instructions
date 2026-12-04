@@ -19,7 +19,10 @@
 | Linux run 46703686934 在 `.evidence/run-46703686934-failed.log` 第 524–530、550–560 行記錄 PSGallery 名稱解析失敗。缺少當時的登錄、provider 和 runner 設定快照。 | 登錄修復限於明確的來源缺失。須用相同 runner image 與 gate 選定的 PowerShell 確認 PackageManagement 錯誤分類及登錄後的 endpoint。 |
 | macOS run 47172907401 在 `.evidence/run-47172907401-failed.log` 第 1168–1204、1282–1294 行記錄 300 秒期限與空 stderr。缺少確切子命令、傳輸狀態和當時的 tarball 清冊。 | 退避與內容快取處理可分類的取得失敗。最新版和依賴 lock 仍向核准 registry 解析，快取只供應 lock 綁定的 tarball。私有工作目錄採盡力移除，歷史資料無法證明清理成功。 |
 | 快取第二版需要發布時的內容 SHA-256。 | 首次使用第二版會重新取得工具。快取 SHA-256 用於檢查保存內容，Pester payload 與 npm tarball 仍各自以中央核准雜湊或 lock integrity 驗證。 |
-| npm 離線案例使用模擬回應延遲與錯誤輸出驗證 130 秒回應及 HTTP 重試。 | Hosted runner 上的實際 HTTPS 延遲與 npm 錯誤輸出格式仍需在 CI 驗證。若單一請求用盡 300 秒共用預算，resolver 會回報取得失敗。 |
+| npm 的離線案例以模擬輸出驗證 130 秒回應、傳輸重試與 HTTP 永久拒絕，並以離線 tarball 驗證快取。 | Hosted runner 上的 HTTPS 延遲、401 驗證挑戰／405 的實際診斷，以及適用平台的 optional tarball 收到 HTTP 503 時的行為仍待 CI 驗證。若單一請求用盡 300 秒共用預算，resolver 會回報取得失敗。 |
+| Linux `libc = null` 的快取案例以模擬平台資料覆蓋發布與還原。 | 在 Linux hosted runner 的實際 npm 環境確認 libc 探測和冷／暖快取的一致性。 |
+| Windows 的 entry-point binding 測試需要可建立長路徑的 Git fixture。 | 本機 checkout 下的 `.tmp-test` 即使縮短子目錄，仍可在複製 Git 物件時觸發 `Filename too long`。正式 runner 在較短的暫存路徑驗證。 |
+| Optional dependency 需有可核對的平台條件才可省略 tarball。 | Linux libc 未偵測到時，依 npm 的平台判斷，lock 中帶有有效 `libc` 條件的 optional 套件會被排除。冷安裝即使沒有 `RUNNER_TEMP` 仍會驗證 tarball。冷安裝或舊快取若缺少當前平台適用的 tarball，resolver 會回報套件路徑並中止，須從完整下載重新取得。 |
 | Linux run 47172907401 在 `.evidence/run-47172907401-failed.log` 第 550–555 行只記錄 PID 6102 歸屬無法確認。 | 仍需實際 Linux 的 fork、reparent、wait／reap 與 pidfd 時序，才能判定歷史 PID 的身分。若目前的 root／parent 證據不足，gate 仍失敗。本機程序 fixture 驗證合成觀測與結果。 |
 | 選定的中央 Lock launcher 對執行環境採白名單，暫存目錄會隨執行結束清理。 | 離線測試在 resolver 邊界驗證取得，並以 Python 子程序驗證 launcher 的 cache 路徑交接。完整 launcher 故障注入與診斷保存仍需具備中央 Lock fixture 的 CI job。 |
 | 本機 `.tmp-test/` 位於被測的 authority checkout 內。 | Resolver suite 的既有 `UnitT34` 在本次與同樣配置的基準 `65fc948` 都觸發 artifacts 路徑隔離。正式 runner 的暫存目錄位於 checkout 外。 |

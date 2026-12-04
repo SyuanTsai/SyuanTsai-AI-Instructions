@@ -2512,12 +2512,45 @@ function Get-CanonicalNpmBinTarget {
     return [string]::Join('/', [string[]]$segments.ToArray())
 }
 
+function Test-NpmLockPlatformExcluded {
+    param($Package, $Platform)
+
+    $optional = Get-NpmJsonObjectProperty -Token $Package -Name 'optional'
+    if ($null -eq $Platform -or (Get-NpmJsonTokenType -Token $optional) -cne 'Boolean' -or -not $optional.Value) {
+        return $false
+    }
+    foreach ($field in @('os', 'cpu', 'libc')) {
+        $constraint = Get-NpmJsonObjectProperty -Token $Package -Name $field
+        $tokens = switch (Get-NpmJsonTokenType -Token $constraint) {
+            'String' { $constraint }
+            'Array' { $constraint.Items }
+        }
+        if ($null -eq $tokens) { continue }
+        $values = @($tokens | Where-Object { $_.TokenType -ceq 'String' -and $_.Value -cmatch '^!?[a-z0-9][a-z0-9_-]*$' } |
+            ForEach-Object { $_.Value })
+        if ($values.Count -eq 0 -or $values.Count -ne @($tokens).Count) { continue }
+
+        $hostValue = $Platform[$field]
+        if (-not $hostValue) {
+            # npm rejects a libc constraint whenever no libc family is detected.
+            if ($field -ceq 'libc') { return $true }
+            continue
+        }
+        if ($values.Count -eq 1 -and $values[0] -ceq 'any') { continue }
+        if ($values -ccontains "!$hostValue") { return $true }
+        $allowed = @($values | Where-Object { -not $_.StartsWith('!') })
+        if ($allowed.Count -gt 0 -and $allowed -cnotcontains $hostValue) { return $true }
+    }
+    return $false
+}
+
 function Get-NpmLockIdentity {
     param(
         [Parameter(Mandatory = $true)][string] $LockPath,
         [Parameter(Mandatory = $true)][string] $ApprovedRegistry,
         [Parameter(Mandatory = $true)][string] $ExpectedRootIntegrity,
-        [Parameter(Mandatory = $true)][string] $ExpectedVersion
+        [Parameter(Mandatory = $true)][string] $ExpectedVersion,
+        [System.Collections.IDictionary] $Platform
     )
 
     try {
@@ -2592,6 +2625,7 @@ function Get-NpmLockIdentity {
 
     $approved = Normalize-RegistryUri -Value $ApprovedRegistry
     $entries = @()
+    $platformExcludedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($property in @(Get-NpmJsonObjectProperties -Token $packages | Sort-Object Name)) {
         $packagePath = [string]$property.Name
         if ($packagePath -ceq '') {
@@ -2650,6 +2684,9 @@ function Get-NpmLockIdentity {
             resolved = $resolved
             integrity = $integrity
         }
+        if ($packagePath -cne 'node_modules/skill-tools' -and (Test-NpmLockPlatformExcluded -Package $package -Platform $Platform)) {
+            [void]$platformExcludedPaths.Add($packagePath)
+        }
     }
     if ($entries.Count -eq 0) {
         throw 'npm package-lock dependency closure is empty.'
@@ -2699,6 +2736,7 @@ function Get-NpmLockIdentity {
         closureSha256 = $closureSha256
         rootBinTarget = $rootBinTarget
         entries = $entries
+        platformExcludedPaths = $platformExcludedPaths
     }
 }
 
@@ -3565,10 +3603,19 @@ function Invoke-SkillToolsNpmAcquisition {
         param($failure)
         if ($CacheHit) { return $false }
         $message = $failure.Exception.Message
-        $codePrefix = '(?im)(?:^|with exit code \d+: )[ \t]*npm (?:error|ERR!) code '
-        return $message -match ($codePrefix + '(?:EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ESOCKETTIMEDOUT|E408|E420|E429|E5[0-9]{2})\s*$') -or
-            ($message -match ($codePrefix + 'FETCH_ERROR[ \t]*\r?$') -and
-             $message -match '(?im)^[ \t]*npm (?:error|ERR!) network timeout at: https?://\S+')
+        # Retry npm exit failures by default, but propagate local resolver and process-ownership failures.
+        if ($message -notmatch '^[^\r\n]+ failed with exit code -?\d+:') { return $false }
+        $codePrefix = '(?im)(?:^|with exit code -?\d+: )[ \t]*npm (?:error|ERR!) code '
+        if ($message -match ($codePrefix + 'E(4[0-9]{2})[ \t]*\r?$')) {
+            # npm's fetch layer retries these three client-error responses.
+            return $Matches[1] -in @('408', '420', '429')
+        }
+        # Repeating the same operation cannot repair these configuration, permission or certificate failures.
+        if ($message -match ($codePrefix + '(?:EOTP|EAUTHIP|ENEEDAUTH|EINTEGRITY|ETARGET|EUSAGE|EJSONPARSE|EBADPLATFORM|EBADENGINE|ERESOLVE|EACCES|EROFS|CERT_HAS_EXPIRED)[ \t]*\r?$')) {
+            return $false
+        }
+        return -not ($message -match ($codePrefix + 'FETCH_ERROR[ \t]*\r?$') -and
+            $message -match '(?im)^[ \t]*npm (?:error|ERR!) invalid json response body at ')
     } -Action {
         param($remaining)
         if ($LockPath -and (Get-FileSha256 -Path $LockPath) -cne $LockSha256) {
@@ -3582,35 +3629,62 @@ function Invoke-SkillToolsNpmAcquisition {
     }
 }
 
-function Copy-SkillToolsTarballCache {
-    param([string] $Source, [string] $Destination, [object[]] $Entries, [string] $ExpectedContentSha256)
+function Get-SkillToolsNpmPlatform {
+    param([string] $NodeCommand, [int] $TimeoutSeconds)
 
-    if (-not $ExpectedContentSha256 -and -not (Test-Path -LiteralPath $Source)) { return }
-    Assert-ResolverCacheTree -Path $Source
-    $hasRoot = $false
+    # npm uses Node's OS and architecture and checks Linux ldd before the runtime report.
+    $probe = @'
+const os = process.platform;
+let libc = null;
+if (os === 'linux') {
+    let ldd;
+    try { ldd = require('node:fs').readFileSync('/usr/bin/ldd', 'utf8'); }
+    catch { /* use the runtime report when ldd is unavailable */ }
+    if (ldd !== undefined) {
+        if (ldd.includes('musl')) libc = 'musl';
+        else if (ldd.includes('GNU C Library')) libc = 'glibc';
+    } else {
+        process.report.excludeNetwork = true;
+        const { header, sharedObjects } = process.report.getReport();
+        if (header.glibcVersionRuntime) libc = 'glibc';
+        else if (sharedObjects?.some(path => /libc\.musl-|ld-musl-/.test(path))) libc = 'musl';
+    }
+}
+JSON.stringify({ os, cpu: process.arch, libc })
+'@
+    $platform = (Invoke-CheckedCommand -Command $NodeCommand -Arguments @('-p', $probe) -TimeoutSeconds $TimeoutSeconds) -join "`n" |
+        ConvertFrom-Json
+    return @{ os = $platform.os; cpu = $platform.cpu; libc = $platform.libc }
+}
+
+function Copy-SkillToolsTarballCache {
+    param([string] $Source, [string] $Destination, $LockIdentity, [string] $ExpectedContentSha256)
+
+    if (Test-Path -LiteralPath $Source) { Assert-ResolverCacheTree -Path $Source }
     $copiedEntries = [Collections.Generic.List[string]]::new()
-    foreach ($entry in $Entries) {
+    foreach ($entry in $LockIdentity.entries) {
         # npm/pacote looks up locked tarballs by SRI in cacache's content store.
         $hex = ([BitConverter]::ToString([Convert]::FromBase64String($entry.integrity.Substring(7))) -replace '-', '').ToLowerInvariant()
         $relative = Join-Path $hex.Substring(0, 2) (Join-Path $hex.Substring(2, 2) $hex.Substring(4))
         $file = Join-Path $Source $relative
-        if (-not (Test-Path -LiteralPath $file)) { continue } # platform-excluded entries may be absent at publication
+        if (-not (Test-Path -LiteralPath $file)) {
+            if ($LockIdentity.platformExcludedPaths.Contains($entry.path)) { continue }
+            throw "skill-tools cache failed content verification: missing locked tarball for '$($entry.path)'."
+        }
         $item = Get-Item -LiteralPath $file -Force -ErrorAction Stop
         if ($item -isnot [IO.FileInfo]) {
             throw 'skill-tools tarball cache content must be a regular file.'
         }
-        $target = Join-Path $Destination $relative
-        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
-        [IO.File]::Copy($file, $target, $true)
-        if ((Get-FileHash -LiteralPath $target -Algorithm SHA512).Hash -ine $hex) {
+        $verifiedFile = $file
+        if ($Destination) {
+            $verifiedFile = Join-Path $Destination $relative
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $verifiedFile))
+            [IO.File]::Copy($file, $verifiedFile, $true)
+        }
+        if ((Get-FileHash -LiteralPath $verifiedFile -Algorithm SHA512).Hash -ine $hex) {
             throw 'skill-tools tarball cache failed SHA-512 verification.'
         }
         $copiedEntries.Add("$($entry.path)`t$($entry.integrity)`n")
-        if ($entry.path -ceq 'node_modules/skill-tools') { $hasRoot = $true }
-    }
-    if (-not $hasRoot) {
-        if ($ExpectedContentSha256) { throw 'skill-tools cache is missing the locked root tarball.' }
-        return
     }
     $contentSha256 = Get-BytesSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes(($copiedEntries -join '')))
     if ($ExpectedContentSha256 -and $contentSha256 -cne $ExpectedContentSha256) {
@@ -3707,7 +3781,11 @@ function Resolve-SkillTools {
                 if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) {
                     throw 'npm did not create the required package-lock.json.'
                 }
-                $lockIdentity = Get-NpmLockIdentity -LockPath $lockPath -ApprovedRegistry $approvedRegistry -ExpectedRootIntegrity $integrity -ExpectedVersion $version
+                $platform = Invoke-ResolverAcquisitionRetry -Stage 'skill-tools platform probe' -Clock $clock -IsTransient { $false } -Action {
+                    param($remaining)
+                    Get-SkillToolsNpmPlatform -NodeCommand $nodeCommand -TimeoutSeconds $remaining
+                }
+                $lockIdentity = Get-NpmLockIdentity -LockPath $lockPath -ApprovedRegistry $approvedRegistry -ExpectedRootIntegrity $integrity -ExpectedVersion $version -Platform $platform
                 $lockBeforeInstall = [string]$lockIdentity.packageLockSha256
 
                 $cacheDirectory = Get-ResolverCacheDirectory "skill-tools-$lockBeforeInstall"
@@ -3715,7 +3793,7 @@ function Resolve-SkillTools {
                 $contentPath = Join-Path $env:NPM_CONFIG_CACHE '_cacache/content-v2/sha512'
                 if ($cacheHit) {
                     $cachedSha256 = Get-ResolverCacheContentSha256 -CacheDirectory $cacheDirectory
-                    [void](Copy-SkillToolsTarballCache -Source (Join-Path $cacheDirectory 'content') -Destination $contentPath -Entries $lockIdentity.entries -ExpectedContentSha256 $cachedSha256)
+                    [void](Copy-SkillToolsTarballCache -Source (Join-Path $cacheDirectory 'content') -Destination $contentPath -LockIdentity $lockIdentity -ExpectedContentSha256 $cachedSha256)
                 }
                 Write-Verbose "skill-tools tarball cache hit: $([bool]$cacheHit)"
                 [void](Invoke-SkillToolsNpmAcquisition -Stage 'skill-tools locked install' -Clock $clock -Command $npmCommand -CacheHit:$cacheHit -LockPath $lockPath -LockSha256 $lockBeforeInstall -Arguments @(
@@ -3725,6 +3803,10 @@ function Resolve-SkillTools {
                 ))
                 if ((Get-FileSha256 -Path $lockPath) -cne $lockBeforeInstall) {
                     throw 'npm ci modified the verified package-lock.json.'
+                }
+                if (-not $cacheHit) {
+                    $staging = if ($cacheDirectory) { Join-Path $workRoot 'verified-tarballs' }
+                    $contentSha256 = Copy-SkillToolsTarballCache -Source $contentPath -Destination $staging -LockIdentity $lockIdentity
                 }
                 [void](Invoke-CheckedCommand -Command $npmCommand -Arguments @(
                     'ls', '--all', '--loglevel=error', "--prefix=$toolInstallPath"
@@ -3785,11 +3867,7 @@ function Resolve-SkillTools {
                 $nodeSha256 = Get-FileSha256 -Path $nodeCommand
                 $installedClosureSha256 = [string](Get-DirectoryClosureIdentity -Path $toolInstallPath).sha256
                 if ($cacheDirectory -and -not $cacheHit) {
-                    $staging = Join-Path $workRoot 'verified-tarballs'
-                    $contentSha256 = Copy-SkillToolsTarballCache -Source $contentPath -Destination $staging -Entries $lockIdentity.entries
-                    if ($contentSha256) {
-                        Publish-ResolverCache -Source $staging -Destination $cacheDirectory -ContentSha256 $contentSha256
-                    }
+                    Publish-ResolverCache -Source $staging -Destination $cacheDirectory -ContentSha256 $contentSha256
                 }
                 Add-ProcessPathValue -Name 'PATH' -Value (Split-Path -Parent $executablePath)
             }

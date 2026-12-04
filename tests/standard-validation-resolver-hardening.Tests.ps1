@@ -2789,6 +2789,185 @@ Describe 'Consumer resolver acquisition stability' {
         $state.delays.Count | Should -Be 0
     }
 
+    # Scenario: npm reports a transport failure without one of the previously recognized codes or messages.
+    # Purpose: Retry incomplete diagnostics and fail fast on a definite rejection.
+    It 'UnitT82_retries_npm_transport_failures_unless_the_diagnostic_is_permanent' -TestCases @(
+        @{ Code = 'EADDRINUSE'; Detail = 'bind failed'; Attempts = 2 }
+        @{ Code = 'ECONNRESET'; Detail = 'connection reset'; Attempts = 2 }
+        @{ Code = 'ETIMEDOUT'; Detail = 'connection timed out'; Attempts = 2 }
+        @{ Code = 'FETCH_ERROR'; Detail = 'request-timeout'; Attempts = 2 }
+        @{ Code = 'E408'; Detail = 'Request Timeout'; Attempts = 2 }
+        @{ Code = 'E429'; Detail = 'Too Many Requests'; Attempts = 2 }
+        @{ Code = 'E500'; Detail = 'Internal Server Error'; Attempts = 2 }
+        @{ Code = 'E502'; Detail = 'Bad Gateway'; Attempts = 2 }
+        @{ Code = 'E503'; Detail = 'Service Unavailable'; Attempts = 2 }
+        @{ Code = 'E504'; Detail = 'Gateway Timeout'; Attempts = 2 }
+        @{ Code = 'E520'; Detail = 'Unknown Error'; Attempts = 2 }
+        @{ Code = 'E400'; Detail = 'Bad Request'; Attempts = 1 }
+        @{ Code = 'E401'; Detail = 'Unauthorized'; Attempts = 1 }
+        @{ Code = 'EOTP'; Detail = 'One-time password required'; Attempts = 1 }
+        @{ Code = 'EAUTHIP'; Detail = 'Client IP rejected'; Attempts = 1 }
+        @{ Code = 'E403'; Detail = 'Forbidden'; Attempts = 1 }
+        @{ Code = 'E404'; Detail = 'Not Found'; Attempts = 1 }
+        @{ Code = 'E405'; Detail = 'Method Not Allowed'; Attempts = 1 }
+        @{ Code = 'ETARGET'; Detail = 'No matching version found'; Attempts = 1 }
+        @{ Code = 'EINTEGRITY'; Detail = 'Integrity check failed'; Attempts = 1 }
+        @{ Code = 'EACCES'; Detail = 'Permission denied'; Attempts = 1 }
+        @{ Code = 'EROFS'; Detail = 'Read-only file system'; Attempts = 1 }
+        @{ Code = 'CERT_HAS_EXPIRED'; Detail = 'Certificate has expired'; Attempts = 1 }
+    ) {
+        param($Code, $Detail, $Attempts)
+        $state = @{ count = 0; delays = [Collections.Generic.List[int]]::new() }
+        function Start-Sleep { param($Seconds) $state.delays.Add($Seconds) }
+        function Invoke-CheckedCommand {
+            param($Command, $Arguments, $TimeoutSeconds)
+            $state.count++
+            if ($state.count -eq 1) { throw "npm failed with exit code 1: npm error code $Code`nnpm error $Detail" }
+            'success'
+        }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        if ($Attempts -eq 1) {
+            Assert-AcquisitionFailure { Invoke-SkillToolsNpmAcquisition 'skill-tools version lookup' $clock npm @('view') } "skill-tools version lookup failed: .*$Code"
+            $state.delays.Count | Should -Be 0
+        }
+        else {
+            Invoke-SkillToolsNpmAcquisition 'skill-tools version lookup' $clock npm @('view') | Should -Be 'success'
+            ($state.delays -join ',') | Should -Be '2'
+        }
+        $state.count | Should -Be $Attempts
+    }
+
+    # Scenario: A locked tarball is absent when publishing, or a formerly published inventory already omits it.
+    # Purpose: Permit omission only for optional packages whose lock metadata excludes this platform.
+    It 'UnitT83_requires_missing_tarballs_unless_the_optional_entry_excludes_the_platform' -TestCases @(
+        @{ Metadata = '"optional":true,"os":["darwin"]'; Libc = 'glibc'; Excluded = $true }
+        @{ Metadata = '"optional":true,"cpu":"!x64"'; Libc = 'glibc'; Excluded = $true }
+        @{ Metadata = '"optional":true,"libc":["musl"]'; Libc = 'glibc'; Excluded = $true }
+        @{ Metadata = '"optional":true,"os":["linux","!linux"]'; Libc = 'glibc'; Excluded = $true }
+        @{ Metadata = '"optional":true,"os":["linux"],"cpu":["x64"],"libc":["glibc"]'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"optional":true,"os":["!darwin"],"cpu":["any"]'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"optional":true'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"optional":true,"os":["darwin",null]'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"optional":"true","os":["darwin"]'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"os":["darwin"]'; Libc = 'glibc'; Excluded = $false }
+        @{ Metadata = '"optional":true,"libc":["glibc"]'; Libc = $null; Excluded = $true }
+        @{ Metadata = '"optional":true,"libc":["any"]'; Libc = $null; Excluded = $true }
+        @{ Metadata = '"optional":true'; Libc = $null; Excluded = $false }
+        @{ Metadata = '"libc":["glibc"]'; Libc = $null; Excluded = $false }
+    ) {
+        param($Metadata, $Libc, $Excluded)
+        $rootBytes = [Text.Encoding]::UTF8.GetBytes('skill-tools fixture')
+        $sha = [Security.Cryptography.SHA512]::Create()
+        try {
+            $hash = $sha.ComputeHash($rootBytes)
+            $rootIntegrity = 'sha512-' + [Convert]::ToBase64String($hash)
+            $missingIntegrity = 'sha512-' + [Convert]::ToBase64String($sha.ComputeHash([byte[]]@(1)))
+        }
+        finally { $sha.Dispose() }
+        $hex = ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+        $caseRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $seed = Join-Path $caseRoot 'seed'
+        $rootContent = Join-Path $seed "$($hex.Substring(0, 2))/$($hex.Substring(2, 2))/$($hex.Substring(4))"
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $rootContent))
+        [IO.File]::WriteAllBytes($rootContent, $rootBytes)
+        $lockPath = Join-Path $caseRoot 'package-lock.json'
+        [IO.File]::WriteAllText($lockPath, @"
+{"lockfileVersion":3,"packages":{
+  "":{"dependencies":{"skill-tools":"1.0.0"}},
+  "node_modules/skill-tools":{"version":"1.0.0","resolved":"https://registry.npmjs.org/skill-tools/-/skill-tools-1.0.0.tgz","integrity":"$rootIntegrity","bin":{"skill-tools":"entry.js"}},
+  "node_modules/fixture-missing":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture-missing/-/fixture-missing-1.0.0.tgz","integrity":"$missingIntegrity",$Metadata}}}
+"@)
+        $platform = @{ os = 'linux'; cpu = 'x64'; libc = $Libc }
+        $locked = Get-NpmLockIdentity -LockPath $lockPath -ApprovedRegistry 'https://registry.npmjs.org/' -ExpectedRootIntegrity $rootIntegrity -ExpectedVersion '1.0.0' -Platform $platform
+        $staging = Join-Path $caseRoot 'staging'
+        $cache = Join-Path $caseRoot 'published'
+        $restored = Join-Path $caseRoot 'restored'
+        $rootOnlyInventory = Get-BytesSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes("node_modules/skill-tools`t$rootIntegrity`n"))
+        if ($Excluded) {
+            $digest = Copy-SkillToolsTarballCache $seed $staging $locked
+            $digest | Should -Be $rootOnlyInventory
+            Publish-ResolverCache -Source $staging -Destination $cache -ContentSha256 $digest
+            Copy-SkillToolsTarballCache (Join-Path $cache 'content') $restored $locked -ExpectedContentSha256 $digest | Should -Be $digest
+        }
+        else {
+            Assert-AcquisitionFailure {
+                $digest = Copy-SkillToolsTarballCache $seed $staging $locked
+                Publish-ResolverCache -Source $staging -Destination $cache -ContentSha256 $digest
+            } "missing locked tarball for 'node_modules/fixture-missing'"
+            Test-Path -LiteralPath $cache | Should -Be $false
+            Assert-AcquisitionFailure {
+                Copy-SkillToolsTarballCache $seed $restored $locked -ExpectedContentSha256 $rootOnlyInventory
+            } "missing locked tarball for 'node_modules/fixture-missing'"
+        }
+    }
+
+    # Scenario: A cold npm ci succeeds with a missing optional tarball and no RUNNER_TEMP.
+    # Purpose: Verify the normal resolver checks the private cache before npm ls, even without shared caching.
+    It 'UnitT84_validates_cold_install_tarballs_without_runner_temp' -TestCases @(
+        @{ OptionalOs = 'linux'; Expected = "missing locked tarball for 'node_modules/fixture-optional'"; ReachesLs = $false }
+        @{ OptionalOs = 'darwin'; Expected = 'fixture reached npm ls'; ReachesLs = $true }
+    ) {
+        param($OptionalOs, $Expected, $ReachesLs)
+        $rootBytes = [Text.Encoding]::UTF8.GetBytes('skill-tools fixture')
+        $sha = [Security.Cryptography.SHA512]::Create()
+        try {
+            $hash = $sha.ComputeHash($rootBytes)
+            $rootIntegrity = 'sha512-' + [Convert]::ToBase64String($hash)
+            $missingIntegrity = 'sha512-' + [Convert]::ToBase64String($sha.ComputeHash([byte[]]@(1)))
+        }
+        finally { $sha.Dispose() }
+        $hex = ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+        $installPath = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($installPath)
+        $fixtureLock = @"
+{"lockfileVersion":3,"packages":{
+  "":{"dependencies":{"skill-tools":"1.0.0"}},
+  "node_modules/skill-tools":{"version":"1.0.0","resolved":"https://registry.npmjs.org/skill-tools/-/skill-tools-1.0.0.tgz","integrity":"$rootIntegrity","bin":{"skill-tools":"entry.js"},"optionalDependencies":{"fixture-optional":"1.0.0"}},
+  "node_modules/fixture-optional":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture-optional/-/fixture-optional-1.0.0.tgz","integrity":"$missingIntegrity","optional":true,"os":["$OptionalOs"]}}}
+"@
+        $state = @{ ci = 0; ls = 0 }
+        function Assert-NpmCommand { 'npm' }
+        function Assert-Command { param($Name) $Name }
+        function New-RunOwnedInstallDirectory { $installPath }
+        function Assert-NoConflictingNpmEnvironment {}
+        function Assert-ApprovedNpmRegistry { param($NpmCommand, $ExpectedRegistry) $ExpectedRegistry }
+        function Get-SkillToolsNpmPlatform { @{ os = 'linux'; cpu = 'x64'; libc = 'glibc' } }
+        function Invoke-SkillToolsNpmAcquisition {
+            param($Stage, $Clock, $Command, $Arguments, [switch]$CacheHit, $LockPath, $LockSha256)
+            switch ($Stage) {
+                'skill-tools version lookup' { '"1.0.0"' }
+                'skill-tools integrity lookup' { ConvertTo-Json -InputObject $rootIntegrity -Compress }
+                'skill-tools lock generation' {
+                    [IO.File]::WriteAllText((Join-Path $installPath 'package-lock.json'), $fixtureLock)
+                }
+                'skill-tools locked install' {
+                    $CacheHit.IsPresent | Should -Be $false
+                    $rootContent = Join-Path $env:NPM_CONFIG_CACHE "_cacache/content-v2/sha512/$($hex.Substring(0, 2))/$($hex.Substring(2, 2))/$($hex.Substring(4))"
+                    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $rootContent))
+                    [IO.File]::WriteAllBytes($rootContent, $rootBytes)
+                    $state.ci++
+                }
+                default { throw "Unexpected acquisition stage '$Stage'." }
+            }
+        }
+        function Invoke-CheckedCommand {
+            param($Command, $Arguments)
+            $Arguments[0] | Should -Be 'ls'
+            $state.ls++
+            throw 'fixture reached npm ls'
+        }
+        $policyPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'docs/standards/validation-toolchain.json'
+        $distribution = (Get-Content -Raw -LiteralPath $policyPath | ConvertFrom-Json).tools.'skill-tools'.npmDistribution
+        $oldRunnerTemp = $env:RUNNER_TEMP
+        try {
+            $env:RUNNER_TEMP = $null
+            Assert-AcquisitionFailure { Resolve-SkillTools $true 'https://registry.npmjs.org/' $distribution } $Expected
+            $state.ci | Should -Be 1
+            $state.ls | Should -Be ([int]$ReachesLs)
+        }
+        finally { $env:RUNNER_TEMP = $oldRunnerTemp }
+    }
+
     # Scenario: Root and optional tarballs are restored under an HTTPS lock with an additional platform-excluded entry.
     # Purpose: Verify offline npm consumes valid bytes and that cache restoration rejects lost or altered published bytes.
     It 'InterT79_installs_a_locked_tarball_offline_and_rejects_corrupt_content' {
@@ -2830,15 +3009,16 @@ Describe 'Consumer resolver acquisition stability' {
   "node_modules/fixture-optional":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture-optional/-/fixture-optional-1.0.0.tgz","integrity":"$optionalIntegrity","optional":true},
   "node_modules/fixture-other-platform":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture-other-platform/-/fixture-other-platform-1.0.0.tgz","integrity":"$excludedIntegrity","optional":true,"os":["unsupported-platform"]}}}
 "@)
-        $locked = Get-NpmLockIdentity -LockPath $lockPath -ApprovedRegistry 'https://registry.npmjs.org/' -ExpectedRootIntegrity $integrity -ExpectedVersion '1.0.0'
+        $platform = Get-SkillToolsNpmPlatform -NodeCommand (Assert-Command -Name 'node') -TimeoutSeconds 30
+        $locked = Get-NpmLockIdentity -LockPath $lockPath -ApprovedRegistry 'https://registry.npmjs.org/' -ExpectedRootIntegrity $integrity -ExpectedVersion '1.0.0' -Platform $platform
         $content = '_cacache/content-v2/sha512'
         $cache = Join-Path $TestDrive 'published'
         $staging = Join-Path $TestDrive 'staging'
-        $contentSha256 = Copy-SkillToolsTarballCache (Join-Path $seed $content) $staging $locked.entries
+        $contentSha256 = Copy-SkillToolsTarballCache (Join-Path $seed $content) $staging $locked
         Publish-ResolverCache -Source $staging -Destination $cache -ContentSha256 $contentSha256
         $publishedContent = Join-Path $cache 'content'
         $expectedSha256 = Get-ResolverCacheContentSha256 -CacheDirectory $cache
-        Copy-SkillToolsTarballCache $publishedContent (Join-Path $restored $content) $locked.entries -ExpectedContentSha256 $expectedSha256 |
+        Copy-SkillToolsTarballCache $publishedContent (Join-Path $restored $content) $locked -ExpectedContentSha256 $expectedSha256 |
             Should -Be $contentSha256
         & $npm ci "--prefix=$project" "--cache=$restored" @config 2>$null | Out-Null
         $LASTEXITCODE | Should -Be 0
@@ -2849,14 +3029,28 @@ Describe 'Consumer resolver acquisition stability' {
         $optionalContent = Get-ChildItem -LiteralPath $publishedContent -File -Recurse | Where-Object Name -eq $optionalHash.Substring(4)
         Remove-Item -LiteralPath $optionalContent.FullName
         Assert-AcquisitionFailure {
-            Copy-SkillToolsTarballCache $publishedContent (Join-Path $TestDrive 'incomplete') $locked.entries -ExpectedContentSha256 $expectedSha256
+            Copy-SkillToolsTarballCache $publishedContent (Join-Path $TestDrive 'incomplete') $locked -ExpectedContentSha256 $expectedSha256
         } 'skill-tools cache failed content verification'
+
+        $missingOptional = Get-ChildItem -LiteralPath (Join-Path $restored $content) -File -Recurse | Where-Object Name -eq $optionalHash.Substring(4)
+        $optionalBytes = [IO.File]::ReadAllBytes($missingOptional.FullName)
+        Remove-Item -LiteralPath $missingOptional.FullName
+        & $npm ci "--prefix=$project" "--cache=$restored" @config 2>$null | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        Test-Path (Join-Path $project 'node_modules/fixture-optional/package.json') | Should -Be $false
+        $incompleteCache = Join-Path $TestDrive 'incomplete-publication'
+        Assert-AcquisitionFailure {
+            $digest = Copy-SkillToolsTarballCache (Join-Path $restored $content) (Join-Path $TestDrive 'incomplete-staging') $locked
+            Publish-ResolverCache -Source (Join-Path $TestDrive 'incomplete-staging') -Destination $incompleteCache -ContentSha256 $digest
+        } "missing locked tarball for 'node_modules/fixture-optional'"
+        Test-Path -LiteralPath $incompleteCache | Should -Be $false
 
         $rootHash = (Get-FileHash -LiteralPath $tarball -Algorithm SHA512).Hash
         $cacheFile = Get-ChildItem (Join-Path $restored $content) -File -Recurse | Where-Object Name -eq $rootHash.Substring(4)
         [IO.File]::WriteAllText($cacheFile.FullName, 'different bytes')
+        [IO.File]::WriteAllBytes($missingOptional.FullName, $optionalBytes)
         Assert-AcquisitionFailure {
-            Copy-SkillToolsTarballCache (Join-Path $restored $content) (Join-Path $TestDrive 'never-published') $locked.entries -ExpectedContentSha256 $expectedSha256
+            Copy-SkillToolsTarballCache (Join-Path $restored $content) (Join-Path $TestDrive 'never-published') $locked -ExpectedContentSha256 $expectedSha256
         } 'SHA-512 verification'
         & $npm ci "--prefix=$project" "--cache=$restored" @config 2>$null | Out-Null
         $LASTEXITCODE | Should -Not -Be 0
