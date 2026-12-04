@@ -28,7 +28,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -41,7 +41,52 @@ jobs:
         id: production-lock
         shell: pwsh
         run: |
-          & ./scripts/update-skills-catalog-lock.ps1 -Check -WorkflowCheck
+          $checkArgs = @{ WorkflowCheck = $true }
+          $legacyBase = $null
+          try {
+            if ($env:GITHUB_EVENT_NAME -ceq 'push' -and !(Test-Path -LiteralPath ./scripts/skills-catalog-lock-bridge.py -PathType Leaf)) {
+              # The predecessor of the tool deployment only supports the v3 checker.
+              $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+              $before = $event.before
+              $after = $event.after
+              if ($env:GITHUB_REF -cne 'refs/heads/main' -or $event.ref -cne $env:GITHUB_REF -or
+                  $env:GITHUB_REF_PROTECTED -cne 'true' -or $event.repository.id -le 0 -or
+                  [string]$event.repository.id -cne $env:GITHUB_REPOSITORY_ID -or
+                  $event.created -cne $false -or $event.deleted -cne $false -or $event.forced -cne $false -or
+                  $before -cnotmatch '^[0-9a-f]{40}$' -or $after -cnotmatch '^[0-9a-f]{40}$' -or
+                  $before -ceq $after -or $after -cne $env:GITHUB_SHA -or
+                  $before -cne (git --no-replace-objects rev-parse --verify HEAD)) {
+                throw 'Invalid protected push event for the v3 Lock checker.'
+              }
+              git --no-replace-objects merge-base --is-ancestor $before $after
+              if ($LASTEXITCODE -ne 0) { throw 'Invalid protected push ancestry.' }
+              git --no-replace-objects diff-tree -r --quiet --no-ext-diff --no-textconv $before $after -- `
+                catalog/skills-catalog.json catalog/skills-catalog.sources.json catalog/skills-catalog-lock.json `
+                catalog/skills-catalog-lock-scope-plan.json
+              if ($LASTEXITCODE -ne 0) { throw 'The v3 Lock checker requires identical Catalog, pins, Lock and plan blobs.' }
+              $lockPath = 'catalog/skills-catalog-lock.json'
+              $lockBlob = git --no-replace-objects rev-parse --verify "${before}:${lockPath}"
+              $checkedOutBlob = git --no-replace-objects hash-object --no-filters -- $lockPath
+              if ($LASTEXITCODE -ne 0 -or $checkedOutBlob -cne $lockBlob) {
+                throw 'The checked-out Lock differs from the protected push baseline.'
+              }
+              $lockRevision = (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              $candidateTree = git --no-replace-objects rev-parse --verify "${after}^{tree}"
+              if ($LASTEXITCODE -ne 0) { throw 'The protected push candidate tree is unavailable.' }
+              $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json -AsHashtable
+              if ($lock.schemaVersion -ne 3 -or $lock.Contains('consumerCi')) { throw 'Expected a v3 Lock.' }
+              $legacyBase = New-TemporaryFile
+              Copy-Item -LiteralPath $lockPath -Destination $legacyBase.FullName -Force
+              $checkArgs = @{ BaseLockPath = $legacyBase.FullName }
+            }
+            & ./scripts/update-skills-catalog-lock.ps1 -Check @checkArgs
+            if ($legacyBase) {
+              Write-Output "lockSourceCommit=$before baseLockRevision=$lockRevision candidateCommit=$after tree=$candidateTree lockRevision=$lockRevision"
+              Write-Output 'catalog-lock-verdict {"accepted": true, "code": "ok"}'
+            }
+          } finally {
+            if ($legacyBase) { Remove-Item -LiteralPath $legacyBase.FullName -Force }
+          }
 
       - name: Report production lock on the PR head
         if: ${{ always() && github.event_name == 'pull_request_target' }}

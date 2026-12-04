@@ -375,10 +375,11 @@ def exact_commit(repo, sha, reason):
     return sha
 
 
-def workflow_endpoints(repo, checkout, explicit_candidate):
+def workflow_endpoints(repo, checkout, explicit_candidate, authority):
     event = os.environ.get("GITHUB_EVENT_NAME")
     ref = os.environ.get("GITHUB_REF")
-    require(os.environ.get("GITHUB_SHA") == checkout, "candidate-commit-mismatch")
+    if event != "push":
+        require(os.environ.get("GITHUB_SHA") == checkout, "candidate-commit-mismatch")
     if event == "workflow_dispatch":
         candidate = exact_commit(repo, explicit_candidate, "candidate-commit-unavailable") if explicit_candidate else checkout
         return protected_tip(repo), candidate
@@ -399,7 +400,8 @@ def workflow_endpoints(repo, checkout, explicit_candidate):
                 "invalid-protected-push-event")
         before = exact_commit(repo, payload.get("before"), "protected-push-base-unavailable")
         after = exact_commit(repo, payload.get("after"), "protected-push-after-unavailable")
-        require(checkout == after and before != after, "candidate-commit-mismatch")
+        require(os.environ.get("GITHUB_SHA") == after and before != after
+                and checkout == (before if authority else after), "candidate-commit-mismatch")
         identify(repo, "merge-base", "--is-ancestor", before, after, reason="invalid-protected-push-event")
         return before, after
 
@@ -501,7 +503,7 @@ def run(args):
     require(committed or args.candidate_commit is None, "candidate-commit-requires-committed-check")
     checkout = resolve_commit(repo, "HEAD", "candidate-commit-unavailable")
     if args.workflow_check or (committed and smoke_workflow_check()):
-        base, head = workflow_endpoints(repo, checkout, args.candidate_commit)
+        base, head = workflow_endpoints(repo, checkout, args.candidate_commit, args.workflow_check)
     else:
         base = protected_tip(repo)
         head = exact_commit(repo, args.candidate_commit, "candidate-commit-unavailable") if args.candidate_commit else checkout

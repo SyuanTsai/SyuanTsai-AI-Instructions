@@ -503,6 +503,9 @@ class ScopePlan(unittest.TestCase):
                 if event == "push":
                     payload.update(ref=ref, before=before if before is not None else base, after=candidate,
                                    deleted=False, forced=False, created=False)
+                    if workflow.startswith("syp86"):
+                        checkout = base
+                        self.git("checkout", "-q", "-f", "--detach", checkout)
                 if event == "pull_request":
                     number = 51
                     payload.update(number=number, pull_request={
@@ -521,7 +524,7 @@ class ScopePlan(unittest.TestCase):
                 event_path = self.root / "event.json"
                 event_path.write_bytes(encode(payload))
                 env = {**os.environ, "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": name, "GITHUB_REF": ref,
-                       "GITHUB_SHA": checkout, "GITHUB_EVENT_PATH": str(event_path),
+                       "GITHUB_SHA": candidate if event == "push" else checkout, "GITHUB_EVENT_PATH": str(event_path),
                        "GITHUB_REPOSITORY_ID": "99", "GITHUB_REF_PROTECTED": "true"}
                 message = self.assert_verdict(self.invoke(script, env=env), code)
                 if code == "ok":
@@ -571,8 +574,8 @@ class ScopePlan(unittest.TestCase):
         self.generate(error="plan-not-allowed-in-repair")
         self.assertFalse(self.output.exists())
 
-    # Scenario: A PR changes the verifier to reject a previously valid candidate.
-    # Purpose: The authority runs the base verifier while Smoke and the local check exercise the new rule.
+    # Scenario: A PR and its main push carry a verifier that rejects a previously valid candidate.
+    # Purpose: SYP86 runs the prior verifier for each event while Smoke exercises the new rule.
     def test_InterT74_pr_workflows_exercise_both_validator_versions(self):
         self.install_workflow_entrypoints()
         self.generate()
@@ -589,6 +592,8 @@ class ScopePlan(unittest.TestCase):
                            only="syp86-production-lock.yml")
         self.run_workflows("pull_request", self.selected, candidate, "fixture-schema-check",
                            only=INSTALL_SMOKE)
+        self.run_workflows("push", self.selected, candidate, "ok", only="syp86-production-lock.yml")
+        self.run_workflows("push", self.selected, candidate, "fixture-schema-check", only=INSTALL_SMOKE)
 
     # Scenario: The tool is introduced while the v3 Lock and absence of a plan are unchanged.
     # Purpose: Smoke verifies the first PR before the protected workflow has been deployed.

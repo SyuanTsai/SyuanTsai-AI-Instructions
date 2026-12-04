@@ -714,7 +714,8 @@ jobs:
         @{ Mutation = 'top-level-env'; Target = 'core' },
         @{ Mutation = 'missing-cancelled-guard'; Target = 'core' },
         @{ Mutation = 'aggregate-upload-always'; Target = 'core' },
-        @{ Mutation = 'install-job-name'; Target = 'install' }
+        @{ Mutation = 'install-job-name'; Target = 'install' },
+        @{ Mutation = 'install-inserted-step'; Target = 'install' }
     ) {
         param($Mutation,$Target)
         $core = ConvertTo-WorkflowLf (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:RepositoryRoot '.github/workflows/pr8-powershell-validation.yml'))
@@ -738,6 +739,7 @@ jobs:
             'missing-cancelled-guard' { $tampered = [regex]::Replace($workflow, '(?ms)\n      - name: Fail a cancelled Windows Core aggregate\n.*\z', "`n") }
             'aggregate-upload-always' { $tampered = $workflow.Replace('        if: always() && !cancelled()', '        if: always()') }
             'install-job-name' { $tampered = $workflow.Replace('    name: Windows Install Smoke', '    name: Windows Install Smoke changed') }
+            'install-inserted-step' { $tampered = $workflow.Replace("      - name: Check production lock", "      - name: Bypass`n        run: exit 0`n`n      - name: Check production lock") }
         }
         $tampered | Should Not Be $workflow
         $copyPath = Join-Path $TestDrive "$Mutation.yml"
@@ -1133,7 +1135,7 @@ jobs:
             Assert-NotMatch $step.Value '(?m)^        if:' "$($pair.Name) must run the Lock step unconditionally."
             Assert-Equal ([regex]::Matches($workflows[$pair.Name], 'update-skills-catalog-lock\.ps1 -Check')).Count 1 "$($pair.Name) must run the Lock entrypoint once."
         }
-        Assert-Match $workflows.Lock 'ref: \$\{\{ github\.event\.pull_request\.base\.sha \|\| github\.sha \}\}' 'SYP86 must check out the protected PR base.'
+        Assert-Match $workflows.Lock 'ref: \$\{\{ github\.event_name == ''push'' && github\.event\.before \|\| github\.event\.pull_request\.base\.sha \|\| github\.sha \}\}' 'SYP86 must check out the push before or protected PR base.'
         Assert-Match $workflows.Lock 'head_sha = \$env:PR_HEAD_SHA' 'SYP86 must report its verdict on the event PR head.'
         Assert-Match $workflows.Smoke '(?m)^          & \./scripts/update-skills-catalog-lock\.ps1 -Check\r?$' 'Install Smoke must use the verifier in its PR merge checkout.'
         Assert-NotMatch $workflows.Smoke '(?m)^          ref:|Stage protected lock validator' 'Install Smoke must keep the default event checkout.'

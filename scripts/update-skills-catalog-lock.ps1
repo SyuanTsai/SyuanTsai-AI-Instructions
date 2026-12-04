@@ -26,6 +26,14 @@ $explicitOutput = [bool]$OutputPath
 if (!$CatalogPath) { $CatalogPath = Join-Path $BridgeRepositoryPath 'catalog/skills-catalog.json' }
 if (!$OutputPath) { $OutputPath = Join-Path $BridgeRepositoryPath 'catalog/skills-catalog-lock.json' }
 
+# Explicit archives can prepare a legacy Lock. The protected check still validates committed data separately.
+if ($SourceArchivePaths.Count -gt 0 -and !($Check -or $WorkflowCheck -or $CheckWorkingTree -or $CandidateCommit -or $BaseLockPath)) {
+    if (!$SourcePinsPath) { $SourcePinsPath = Join-Path $BridgeRepositoryPath 'catalog/skills-catalog.sources.json' }
+    & (Join-Path $scriptRoot 'Build-SkillsCatalogPayload.ps1') -CatalogPath $CatalogPath `
+        -SourcePinsPath $SourcePinsPath -OutputPath $OutputPath -SourceArchivePaths $SourceArchivePaths
+    return
+}
+
 $shellPath = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
 $bridgeArguments = @($BridgeRepositoryPath, $CatalogPath, $OutputPath, '--powershell', $shellPath)
 $inputs = [ordered]@{

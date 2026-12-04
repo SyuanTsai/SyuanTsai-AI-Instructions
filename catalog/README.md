@@ -190,11 +190,18 @@ new Lock bytes in an unused path. Copy the generated file to
 `scripts/update-skills-catalog-lock.ps1 -Check` to verify the committed snapshot.
 `-CandidateCommit <full SHA>` selects a specific commit. `-Check -CheckWorkingTree`
 checks the working tree. `-Check -OutputPath <path>` checks an alternate Lock.
-The generator validates an existing destination exactly as a check would. If the
-existing bytes differ from the expected Lock, generation fails and preserves them.
+The protected generator validates an existing destination exactly as a check
+would. If the existing bytes differ from the expected Lock, generation fails
+and preserves them. For legacy Lock authoring, pass `-SourceArchivePaths` to
+rebuild from explicit archives. This can prepare an updated v3 pin and Skill
+inventory. It preserves any existing v4 Lock and leaves committed verification
+to the protected check.
 
-The validator compares one transition. A protected main push uses the verified
-event's `before` and `after` commits. On a PR to main, SYP86 runs the workflow
+The validator compares one transition. On a protected main push, SYP86 runs the
+verifier checked out at the event's `before` commit and reads `after` as the
+candidate. When `before` still has the legacy v3 verifier, SYP86 requires
+identical Catalog, pins, Lock and plan blobs before running that verifier.
+On a PR to main, SYP86 runs the workflow
 and validator from the event's protected base, reads the verified PR head as
 data, and checks it against the fetched main tip. Windows Install Smoke runs
 the same check with the validator in the PR merge commit so changes to the

@@ -574,7 +574,7 @@ Describe 'production Skills Catalog' {
     # Purpose: Keep ordinary generation on the archive path instead of blocking valid maintenance in conversion checks.
     It 'InterT36_recomputes_from_archives_when_a_pin_advances_and_a_Skill_is_added' {
         $fixture=New-TestCatalogLockInputs -Root (Join-Path $TestDrive 'ordinary-maintenance')
-        $generator=Join-Path $repositoryRoot 'scripts/Build-SkillsCatalogPayload.ps1'
+        $generator=Join-Path $repositoryRoot 'scripts/update-skills-catalog-lock.ps1'
         & $generator -CatalogPath $fixture.CatalogPath -SourcePinsPath $fixture.PinsPath -OutputPath $fixture.OutputPath -SourceArchivePaths @{'agent-skills'=$fixture.ArchivePath}|Out-Null
 
         $updated=New-TestCatalogLockInputs -Root (Join-Path $TestDrive 'ordinary-maintenance-updated') -SkillIds @('work-with-jira','new-fixture-skill')
@@ -613,12 +613,7 @@ Describe 'production Skills Catalog' {
             throw 'Production tests must read the committed candidate Lock.'
         }
         # The same check authorizes changes and verifies full carry-forward when no plan applies.
-        $check = @{ Check = $true }
-        if ($env:GITHUB_EVENT_NAME -ceq 'pull_request' -or
-            ($env:GITHUB_EVENT_NAME -ceq 'push' -and $env:GITHUB_REF -ceq 'refs/heads/main')) {
-            $check.WorkflowCheck = $true
-        }
-        & (Join-Path $repositoryRoot 'scripts/update-skills-catalog-lock.ps1') @check | Out-Null
+        & (Join-Path $repositoryRoot 'scripts/update-skills-catalog-lock.ps1') -Check | Out-Null
     }
 
     # Scenario: One of four eligible fixture rows is in a quarantine plan.
@@ -634,5 +629,28 @@ Describe 'production Skills Catalog' {
         { Assert-ConsumerScope $actual $prior $plan } | Should Not Throw
         $actual['12'] = $quarantined
         { Assert-ConsumerScope $actual $prior $plan } | Should Throw 'Consumer scope does not match the plan for repository 12.'
+    }
+
+    # Scenario: Offline archive authoring targets a Lock with an existing consumer scope.
+    # Purpose: Preserve the v4 Lock bytes when legacy authoring is requested through the public entry point.
+    It 'InterT39_archive_generation_preserves_an_existing_v4_lock' {
+        $fixture = New-TestCatalogLockInputs -Root (Join-Path $TestDrive 'archive-v4-protection')
+        $generator = Join-Path $repositoryRoot 'scripts/update-skills-catalog-lock.ps1'
+        $inputs = @{
+            CatalogPath = $fixture.CatalogPath
+            SourcePinsPath = $fixture.PinsPath
+            OutputPath = $fixture.OutputPath
+            SourceArchivePaths = @{'agent-skills' = $fixture.ArchivePath}
+        }
+        & $generator @inputs | Out-Null
+        $lock = Get-Content -LiteralPath $fixture.OutputPath -Raw | ConvertFrom-Json -AsHashtable
+        $lock.schemaVersion = 4
+        $lock.catalogSchemaVersion = 3
+        $lock.consumerCi = @{activationEpoch = $null; repositories = @{}}
+        [IO.File]::WriteAllText($fixture.OutputPath, (($lock | ConvertTo-Json -Depth 20 -Compress) + "`n"))
+        $before = (Get-FileHash -LiteralPath $fixture.OutputPath).Hash
+
+        { & $generator @inputs | Out-Null } | Should Throw 'Skills Catalog lock v4 requires the protected consumer scope-plan generator.'
+        (Get-FileHash -LiteralPath $fixture.OutputPath).Hash | Should Be $before
     }
 }
