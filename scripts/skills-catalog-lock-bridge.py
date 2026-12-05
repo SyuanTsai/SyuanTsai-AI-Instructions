@@ -145,7 +145,11 @@ def write_candidate(path, raw):
     try:
         with stream:
             stream.write(raw)
-        os.replace(temp, path)
+        try:
+            # Publish the complete temporary file only if the destination is still absent.
+            os.link(temp, path)
+        except FileExistsError:
+            raise Rejected("candidate-working-tree-changed") from None
     finally:
         temp.unlink(missing_ok=True)
 
@@ -440,7 +444,7 @@ def smoke_uses_event_endpoints():
     require(os.environ.get("GITHUB_ACTIONS") == "true", "invalid-smoke-check-event")
     if event == "push" and ref == "refs/heads/syp-101":
         return False
-    require(event in ("pull_request", "workflow_dispatch") or (event == "push" and ref == "refs/heads/main"),
+    require(event in ("pull_request", "workflow_dispatch", "push"),
             "invalid-smoke-check-event")
     return True
 

@@ -1,17 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the Lock generator with real local commits and candidate-owned scope plans."""
 
+import argparse
+import ast
 import copy
+import errno
 import hashlib
+import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -556,7 +563,7 @@ class ScopePlan(unittest.TestCase):
             self.workflow_commands[workflow] = script
 
     def run_workflows(self, event, base, candidate, code, *, before=None, only=None, pr_ref_head=None,
-                      dispatch_ref="refs/heads/main"):
+                      dispatch_ref="refs/heads/main", push_fields=None, push_protected=True):
         for workflow, script in self.workflow_commands.items():
             if only is not None and workflow != only:
                 continue
@@ -575,6 +582,8 @@ class ScopePlan(unittest.TestCase):
                 if event == "push":
                     payload.update(ref=ref, before=before if before is not None else base, after=candidate,
                                    deleted=False, forced=False, created=False)
+                    payload.update(push_fields or {})
+                    ref = payload["ref"]
                     if workflow.startswith("syp86"):
                         checkout = base
                         self.git("checkout", "-q", "-f", "--detach", checkout)
@@ -597,7 +606,8 @@ class ScopePlan(unittest.TestCase):
                 event_path.write_bytes(encode(payload))
                 env = {**os.environ, "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": name, "GITHUB_REF": ref,
                        "GITHUB_SHA": candidate if event == "push" else checkout, "GITHUB_EVENT_PATH": str(event_path),
-                       "GITHUB_REPOSITORY_ID": "99", "GITHUB_REF_PROTECTED": "true",
+                       "GITHUB_REPOSITORY_ID": "99",
+                       "GITHUB_REF_PROTECTED": "true" if push_protected else "false",
                        "GITHUB_WORKFLOW_SHA": checkout, "DISPATCH_CANDIDATE_SHA": dispatch_candidate}
                 message = self.assert_verdict(self.invoke(script, env=env), code)
                 if code == "ok":
@@ -720,6 +730,34 @@ class ScopePlan(unittest.TestCase):
         candidate = self.snapshot_commit(self.selected, pristine, readme="first\n")
         later = self.snapshot_commit(candidate, pristine, readme="second\n")
         self.run_workflows("pull_request", self.selected, candidate, "ok", pr_ref_head=later)
+
+    # Scenario: Protected main has advanced past a push event with independently varied metadata.
+    # Purpose: Both workflow entrypoints validate the event and never substitute the newer main.
+    def test_InterT78_validates_protected_push_metadata_at_both_entries(self):
+        self.install_workflow_entrypoints()
+        base = self.selected
+        lock = self.base_lock.read_bytes()
+        candidate = self.snapshot_commit(base, lock, readme="push candidate fixture\n")
+        current = self.snapshot_commit(candidate, lock, readme="later protected main fixture\n")
+        self.protect(current)
+
+        invalid = "invalid-protected-push-event"
+        cases = (
+            ("protected main", {}, True, "ok"),
+            ("nearby branch", {"ref": "refs/heads/main2"}, True, invalid),
+            ("case-variant branch", {"ref": "refs/heads/Main"}, True, invalid),
+            ("case-variant ref", {"ref": "REFS/HEADS/MAIN"}, True, invalid),
+            ("unprotected main", {}, False, invalid),
+            ("forced push", {"forced": True}, True, invalid),
+            ("created ref", {"created": True}, True, invalid),
+            ("deleted ref", {"deleted": True}, True, invalid),
+            ("unavailable before", {"before": "f" * 40}, True, "protected-push-base-unavailable"),
+            ("unavailable after", {"after": "e" * 40}, True, "protected-push-after-unavailable"),
+        )
+        for label, payload, protected, verdict in cases:
+            with self.subTest(case=label):
+                self.run_workflows("push", base, candidate, verdict,
+                                   push_fields=payload, push_protected=protected)
 
     # Scenario: Both production workflow commands and all local entry modes see the same snapshots.
     # Purpose: Enforce identical verdicts for legal and illegal one-step Lock transitions.
@@ -1091,6 +1129,136 @@ class ScopePlan(unittest.TestCase):
         self.generate("-Check", committed=True)
 
 
+
+class PublicationBoundary(unittest.TestCase):
+    existing = b"existing fixture bytes"
+    generated = b"validated fixture bytes"
+
+    def publish(self, *, occupied=False, unsupported=False, check_flags=(), reject=False):
+        # The snapshot and publication models are independent test doubles.
+        # An occupied publication target is preloaded, never created by another process.
+        output = "/fixture/output"
+        temporary = "/fixture/.output.temp"
+        files = {output: self.existing} if occupied else {}
+        actions = []
+        test = self
+
+        class VirtualPath(PurePosixPath):
+            def mkdir(self, **_options):
+                test.assertEqual(str(self), "/fixture")
+
+            def unlink(self, *, missing_ok):
+                test.assertTrue(missing_ok)
+                test.assertEqual(str(self), temporary)
+                files.pop(str(self), None)
+                actions.append("cleanup")
+
+        class TemporaryFile:
+            name = temporary
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_error):
+                actions.append("closed")
+
+            def write(self, raw):
+                files[self.name] = raw
+                actions.append("written")
+
+        def named_temporary_file(*, dir, prefix, delete):
+            self.assertEqual(str(dir), "/fixture")
+            self.assertEqual(prefix, ".output.")
+            self.assertFalse(delete)
+            actions.append("temporary")
+            return TemporaryFile()
+
+        def link(source, target):
+            self.assertEqual((str(source), str(target)), (temporary, output))
+            self.assertEqual(actions[-2:], ["written", "closed"])
+            self.assertEqual(files[temporary], self.generated)
+            actions.append("link")
+            if unsupported:
+                raise OSError(errno.ENOTSUP, "fixture does not support links")
+            if output in files:
+                raise FileExistsError(errno.EEXIST, "occupied fixture destination")
+            files[output] = files[temporary]
+
+        def replace(source, target):
+            actions.append("replace")
+            files[str(target)] = files.pop(str(source))
+
+        class Rejected(Exception):
+            pass
+
+        def require(condition, reason):
+            if not condition:
+                raise Rejected(reason)
+
+        def committed_snapshot(_repo, _commit, *, protected=False):
+            lock = b"fixture baseline" if protected else self.existing if reject else self.generated
+            return SimpleNamespace(lock=lock, plan=None)
+
+        def validate(_baseline, candidate, _plan):
+            require(candidate.lock in (None, self.generated), "candidate-bytes-mismatch")
+            return self.generated
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        names = {"run", "write_candidate", "emit_verdict", "main"}
+        nodes = [
+            node for node in ast.parse((ROOT / BRIDGE).read_bytes()).body
+            if isinstance(node, ast.FunctionDef) and node.name in names
+        ]
+        self.assertEqual({node.name for node in nodes}, names)
+        context = {
+            "argparse": argparse, "Path": VirtualPath, "json": json, "digest": sha256,
+            "Rejected": Rejected, "require": require, "sys": SimpleNamespace(stdout=stdout, stderr=stderr),
+            "print": lambda *values, file=stdout: print(*values, file=file),
+            "os": SimpleNamespace(link=link, replace=replace),
+            "tempfile": SimpleNamespace(NamedTemporaryFile=named_temporary_file),
+            "subprocess": SimpleNamespace(SubprocessError=subprocess.SubprocessError),
+            "resolve_commit": lambda *_a: "fixture-head", "protected_tip": lambda _repo: "fixture-base",
+            "workflow_endpoints": lambda *_a: ("fixture-base", "fixture-head"),
+            "smoke_uses_event_endpoints": lambda: True,
+            "committed_snapshot": committed_snapshot,
+            "working_tree_snapshot": lambda _args: SimpleNamespace(lock=None, plan=None),
+            "Baseline": lambda _r, _c, snap, _p: SimpleNamespace(snapshot=snap),
+            "validate_transition": validate, "identify": lambda *_a, **_k: b"fixture-tree",
+        }
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), BRIDGE, "exec"), context)
+        with patch.object(sys, "argv", ["fixture-bridge", "/fixture", "/fixture/catalog", output, *check_flags]):
+            code = context["main"]()
+        lines = (stdout.getvalue() + stderr.getvalue()).splitlines()
+        verdicts = [json.loads(line.split(" ", 1)[1]) for line in lines if line.startswith("catalog-lock-verdict ")]
+        self.assertEqual(len(verdicts), 1, lines)
+        self.assertNotIn(temporary, files)
+        return code, verdicts[0], files.get(output), actions
+
+    def test_publication_preserves_destination_when_atomic_create_reports_occupied(self):
+        code, verdict, raw, actions = self.publish(occupied=True)
+        self.assertEqual(raw, self.existing)
+        self.assertEqual((code, verdict), (1, {"accepted": False, "code": "candidate-working-tree-changed"}))
+        self.assertEqual(actions, ["temporary", "written", "closed", "link", "cleanup"])
+
+    def test_publication_creates_destination_only_after_temporary_file_is_complete(self):
+        code, verdict, raw, actions = self.publish()
+        self.assertEqual((code, verdict, raw), (0, {"accepted": True, "code": "ok"}, self.generated))
+        self.assertEqual(actions, ["temporary", "written", "closed", "link", "cleanup"])
+
+    def test_publication_refuses_an_unsupported_link_without_fallback(self):
+        code, verdict, raw, actions = self.publish(unsupported=True)
+        self.assertEqual((code, verdict, raw), (1, {"accepted": False, "code": "bridge-io-or-format-error"}, None))
+        self.assertEqual(actions, ["temporary", "written", "closed", "link", "cleanup"])
+
+    def test_committed_checks_never_publish_their_verdict(self):
+        for flags in (("--check",), ("--check", "--workflow-check"), ("--check", "--smoke-check")):
+            for reject in (False, True):
+                with self.subTest(flags=flags, reject=reject):
+                    code, verdict, raw, actions = self.publish(check_flags=flags, reject=reject)
+                    expected_code = "candidate-bytes-mismatch" if reject else "ok"
+                    self.assertEqual((code, verdict), (int(reject), {"accepted": not reject, "code": expected_code}))
+                    self.assertIsNone(raw)
+                    self.assertEqual(actions, [])
 
 if __name__ == "__main__":
     unittest.main()
