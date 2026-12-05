@@ -245,6 +245,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
         private Func<int, Tuple<int, int, int>> waitForChild;
         private Func<int, int, bool, Tuple<int, int, int>> waitPidfd = WaitLinuxPidfd;
         private Func<Tuple<int, int>> peekLinuxChildren = PeekLinuxChildren;
+        private Func<DateTimeOffset> utcNow = () => DateTimeOffset.UtcNow;
         private Func<int, uint, IntPtr, int, Tuple<int, int>> waitDarwin = (kind, pid, info, options) =>
         { int result = waitid(kind, pid, info, options); return Tuple.Create(result, result < 0 ? Marshal.GetLastWin32Error() : 0); };
         public int Pid { get; private set; }
@@ -253,6 +254,8 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
         public bool Exited { get; private set; }
         public int? ExitCode { get; private set; }
         internal bool CandidateCleanupCensusPending { get { return candidateReapedCensus >= 0; } }
+        internal DateTimeOffset? CandidateCleanupObservedAt { get; private set; }
+        internal DateTimeOffset UtcNow() { return utcNow(); }
         public string Uncertainty
         {
             get
@@ -1129,6 +1132,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                                 // This census started before the proof. A later
                                 // census must also account for newly adopted children.
                                 candidateReapedCensus = censusGeneration;
+                                CandidateCleanupObservedAt = null;
                                 reapedCandidates.Add(value.Pid);
                                 unattributed.Remove(value.Pid);
                                 last.Remove(value.Pid);
@@ -1226,10 +1230,13 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                 // reparenting or visibility restrictions. Only the kernel's
                 // ECHILD result establishes that there are no children left.
                 Tuple<int, int> wait = peekLinuxChildren();
+                bool noChildren = wait.Item1 == -1 && wait.Item2 == 10;
+                // Sample after waitid returns so a late ECHILD cannot satisfy the deadline.
+                if (noChildren) CandidateCleanupObservedAt = UtcNow();
                 candidateCleanupWaitCensus = censusGeneration;
                 candidateCleanupWaitResult = wait.Item1;
                 candidateCleanupWaitErrno = wait.Item2;
-                if (wait.Item1 == -1 && wait.Item2 == 10) candidateReapedCensus = -1;
+                if (noChildren) candidateReapedCensus = -1;
             }
         }
 

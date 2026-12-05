@@ -35,3 +35,9 @@
 | 選定的中央 Lock launcher 對執行環境採白名單，暫存目錄會隨執行結束清理。 | 離線測試在 resolver 邊界驗證取得，並以 Python 子程序驗證 launcher 的 cache 路徑交接。完整 launcher 故障注入與診斷保存仍需具備中央 Lock fixture 的 CI job。 |
 | 本機 `.tmp-test/` 位於被測的 authority checkout 內。 | Resolver suite 的既有 `UnitT34` 在本次與同樣配置的基準 `65fc948` 都觸發 artifacts 路徑隔離。正式 runner 的暫存目錄位於 checkout 外。 |
 | 本機 Windows 測試工具與 Git fixture 的限制。 | Pester 4.10.1 本機模組缺少 PowerShellGet metadata，四個 Pester runtime 安裝案例在基準和本次均失敗。Ordinary authority 的 `UnitT50_rejects_dirty_candidate_without_development_opt_in` 在測試從基準 commit 建立乾淨 snapshot 的準備步驟即回報 Git 刪除狀態。這些案例待正式 runner 重跑。 |
+
+## SYP-802
+
+Linux 候選清理期限以 `waitid` 回傳 `ECHILD` 後讀取的 UTC 觀測時間判定。若執行緒在 syscall 回傳後、讀取時鐘前暫停至期限，該次清理仍會被保守判為逾時。Windows 的 `UnitT267` 使用 syscall 與時鐘替身驗證期限邊界，實際 Linux 核心時序仍待 Linux runner 驗證。
+
+Windows 沙箱無法完成需要原生程序隔離的驗證。完整 platform runtime 測試在 `b70d843a` 基準與修正版均重現 `owned-process` 不可用、子程序輸出驗證失敗及擷取超時。信任錨點的私有金鑰測試要求在 Git 工作樹外建立暫存，本次僅能在工作樹內執行。
