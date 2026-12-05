@@ -5991,7 +5991,7 @@ Describe 'SYP352 cross-platform and three-AI Standard contract' -Tag 'SYP352' {
         $adoptionTransitionLine.Count | Should -Be 1
         $matrixCiLine.Count | Should -Be 1
         (& $hashText $adoptionTransitionLine[0]) | Should -Be '86dce868d1a763933b24d719153001b348625e5dee1ffda638cc45378f8c1865'
-        (& $hashText $matrixCiLine[0]) | Should -Be 'b003a613ddc37a578327cb7dbcbb6c39ed041a3d6aa300956c8778889c550ab6'
+        (& $hashText $matrixCiLine[0]) | Should -Be '42f6b36ba113244bc312870333e955756d6f54eb18309de6eeb0cc9833a8dd68'
 
         $adoption | Should -Match '已 pin 舊版 Standard 的 repository \*\*MUST\*\* 依其 authority commit 與 member hashes 判定，不追溯套用本次規範'
         $adoption | Should -Match '採用中央 Lock 或更新中央治理工具時，\*\*MUST\*\* 同時採用三平台 matrix 與全部 leg 聚合語意'

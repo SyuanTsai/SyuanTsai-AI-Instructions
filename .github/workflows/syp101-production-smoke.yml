@@ -10,6 +10,10 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -36,7 +40,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          & ./scripts/update-skills-catalog-lock.ps1 -Check
+          & ./scripts/update-skills-catalog-lock.ps1 -Check -SmokeCheck
           if (-not $?) { throw 'The checked-in production catalog lock is stale or invalid.' }
 
       - name: Run real pinned-archive production install and idempotence smoke

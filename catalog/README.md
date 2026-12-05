@@ -184,4 +184,62 @@ The runtime v3 / sync config v5 combination accepts Catalog v3 with either Lock 
 Runtime v2 / sync config v4 retains its Catalog v2 / Lock v2 route. The v1 loaders and archived bundles retain their own immutable version pairing.
 Catalog and Lock digests are computed over the original UTF-8 bytes, including any JSON document-final newline.
 The consumer reader verifies activation and qualification against protected state in the same central tree.
-The v1–v3 writer refuses an existing v4 document. A protected scope-plan writer is required before v4 publication.
+Use `scripts/update-skills-catalog-lock.ps1 -OutputPath <new-path>` to generate
+new Lock bytes in an unused path. Copy the generated file to
+`catalog/skills-catalog-lock.json` after reviewing the diff, and run
+`scripts/update-skills-catalog-lock.ps1 -Check` to verify the committed snapshot.
+`-CandidateCommit <full SHA>` selects a specific commit. `-Check -CheckWorkingTree`
+checks the working tree. `-Check -OutputPath <path>` checks an alternate Lock.
+The protected generator validates an existing destination exactly as a check
+would. If the existing bytes differ from the expected Lock, generation fails
+and preserves them. For legacy Lock authoring, pass `-SourceArchivePaths` to
+rebuild from explicit archives. This can prepare an updated v3 pin and Skill
+inventory. It preserves any existing v4 Lock and leaves committed verification
+to the protected check.
+
+The validator compares one transition. On a protected main push, SYP86 runs the
+verifier checked out at the event's `before` commit and reads `after` as the
+candidate. When `before` still has the legacy v3 verifier, SYP86 requires
+identical Catalog, pins, Lock and plan blobs before running that verifier.
+On a PR to main, SYP86 runs the workflow
+and validator from the event's protected base, reads the verified PR head as
+data, and checks it against that same event base. Both PR checks return
+`protected-base-stale` if the fetched main tip has advanced beyond the event
+base. Update the PR against main to obtain a fresh check. Windows Install
+Smoke uses the validator in the PR merge commit so changes to the validator
+are exercised before merge. When a PR changes the validator, require both
+verdicts to pass. Pending runs for a superseded PR head are canceled.
+
+A manual SYP86 dispatch requires selecting the protected `main` branch. Set
+the optional `candidate_sha` input to a full commit SHA to check another
+snapshot as data. Leave the input blank to check the dispatch commit. The
+workflow, verifier, and baseline use the dispatch commit. If main has moved,
+dispatch the diagnostic again. Local checks use the verifier in the working
+checkout and are advisory. The CI result
+records `lockSourceCommit` and the SHA-256 revisions of the original and verified
+Lock bytes. Deploy the validator and SYP86 workflow while main still has its
+unchanged v3 Lock. Then prepare the v4 initialization plan against the
+post-deployment main tip.
+
+Put a scope plan at `catalog/skills-catalog-lock-scope-plan.json` in any candidate
+that changes `consumerCi`. Set `schemaVersion` to 1 and `expectedParent` to the
+full protected base SHA. Supply `repositories` with a numeric `repositoryId` and
+the full `before` and `after` values for each affected row. Supply both
+`activationEpoch.before` and `activationEpoch.after`. Initialization starts from
+an empty mapping and a null epoch and lists all four initial rows. The bridge
+preserves the epoch and leaves activation changes to C05.
+
+A missing or stale plan requires the original `consumerCi` value bytes to stay
+identical. An inconsistent protected baseline with a clearly identified Lock
+version permits a fully valid candidate that preserves those bytes or preserves
+the absence of `consumerCi` in v3. A plan bound to that baseline returns
+`plan-not-allowed-in-repair`. A mixed-version baseline requires one-time manual
+handling.
+The validator compares the complete rebuilt Lock byte for byte. It rejects new
+Skill rows using unchanged pins, source reacquisition, and Skill hash updates.
+
+The user approves the PR. Subject to the recorded authorization, the coordinator
+may merge SYP-778 PRs after CI and required checks pass and are reported. Enable
+strict required-status-check protection for main and require the
+`Production lock check` context from the trusted integration before relying on
+the merge guard.

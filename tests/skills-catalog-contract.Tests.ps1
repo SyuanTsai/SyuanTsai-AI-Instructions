@@ -258,15 +258,17 @@ function Get-TestManagedManifestV4 {
         ($catalogProfileIds -join "`n") | Should Be ($expectedProfileIds -join "`n")
     }
 
-    # Scenario: Production Catalog switches to canonical source packages after the source repositories merge.
-    # Purpose: Prevent a legacy source path or stale immutable pin from silently returning to production.
+    # Scenario: The production Lock binds the v3 Catalog before and after the v4 bridge.
+    # Purpose: Keep the canonical source paths, projections and immutable pins during the bridge.
     It 'UnitT10a_binds_production_catalog_v3_to_canonical_sources_projections_and_lock' {
         $catalog = Test-SkillsCatalogDocument -CatalogPath $script:ProductionCatalog
         $pins = Test-SkillsCatalogSourcePinsDocument -SourcePinsPath $script:ProductionPins -CatalogPath $script:ProductionCatalog
         $lock = Test-SkillsCatalogLockDocument -LockPath $script:ProductionLock -CatalogPath $script:ProductionCatalog
 
         $catalog.schemaVersion | Should Be 3
-        $lock.schemaVersion | Should Be 3
+        $lockVersion = if ($null -eq $lock.PSObject.Properties['consumerCi']) { 3 } else { 4 }
+        $lock.schemaVersion | Should Be $lockVersion
+        if ($lockVersion -eq 4) { $lock.catalogSchemaVersion | Should Be 3 }
         (@($catalog.projections | ForEach-Object { "$($_.id)|$($_.scope)|$($_.root)" }) -join "`n") |
             Should Be (@('user-agents|user|.agents/skills', 'user-claude|user|.claude/skills') -join "`n")
         @($catalog.skills).Count | Should Be 17

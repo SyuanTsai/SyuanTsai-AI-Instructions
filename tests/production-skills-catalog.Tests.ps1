@@ -27,6 +27,24 @@ Describe 'production Skills Catalog' {
             }
         }
 
+        # Compare each row with the protected prior state and the applicable scope plan.
+        function Assert-ConsumerScope($Actual, $Prior, $Plan) {
+            $expected = @{}
+            foreach ($key in $Prior.Keys) { $expected[$key] = $Prior[$key] }
+            foreach ($change in $Plan.repositories) {
+                $key = [string]$change.repositoryId
+                if ($null -eq $change.after) { $expected.Remove($key) }
+                else { $expected[$key] = $change.after }
+            }
+            Assert-StringSequence @($Actual.Keys | Sort-Object) @($expected.Keys | Sort-Object)
+            foreach ($key in $expected.Keys) {
+                if ($Actual[$key].status -cne $expected[$key].status -or
+                    $Actual[$key].centralCommit -cne $expected[$key].centralCommit) {
+                    throw "Consumer scope does not match the plan for repository $key."
+                }
+            }
+        }
+
         function New-TestCatalogSourceArchive {
             param(
                 [Parameter(Mandatory=$true)][string]$ArchivePath,
@@ -390,10 +408,12 @@ Describe 'production Skills Catalog' {
     }
 
     # Scenario: Production uses the projection-aware Catalog while preserving canonical source packages.
-    # Purpose: Guard the v3 cutover without dropping a Skill, changing a source package, or adding an unsupported projection.
+    # Purpose: Guard both production Lock stages while retaining the v3 Catalog, Skill packages and projections.
     It 'InterT31_binds_production_catalog_and_lock_to_the_two_USER_projections' {
         $script:catalog.schemaVersion | Should Be 3
-        $script:lock.schemaVersion | Should Be 3
+        $lockVersion = if ($null -eq $script:lock.PSObject.Properties['consumerCi']) { 3 } else { 4 }
+        $script:lock.schemaVersion | Should Be $lockVersion
+        if ($lockVersion -eq 4) { $script:lock.catalogSchemaVersion | Should Be 3 }
         Assert-StringSequence -Actual @($script:catalog.projections.id) -Expected @('user-agents','user-claude')
         Assert-StringSequence -Actual @($script:catalog.projections.scope) -Expected @('user','user')
         Assert-StringSequence -Actual @($script:catalog.projections.root) -Expected @('.agents/skills','.claude/skills')
@@ -511,11 +531,13 @@ Describe 'production Skills Catalog' {
             [IO.File]::ReadAllBytes([string]$snapshotFile.Value).Length | Should Be ([int64]$blobSize)
         }
 
-        $generator = Join-Path $repositoryRoot 'scripts/update-skills-catalog-lock.ps1'
+        $generator = Join-Path $repositoryRoot 'scripts/Build-SkillsCatalogPayload.ps1'
         $engine = (Get-Process -Id $PID).Path
 
-        $generateOutput = @(& $engine -NoProfile -NonInteractive -File $generator `
-            -CatalogPath $historicalCatalogPath -SourcePinsPath $historicalSourcePinsPath -OutputPath $generatedPath -BaseLockPath $baselinePath 2>&1)
+        $generateOutput = @(
+            & $engine -NoProfile -NonInteractive -File $generator `
+                -CatalogPath $historicalCatalogPath -SourcePinsPath $historicalSourcePinsPath -OutputPath $generatedPath -BaseLockPath $baselinePath 2>&1
+        )
         $LASTEXITCODE | Should Be 0
         ($generateOutput -join "`n") | Should Match 'existing immutable pins'
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($generatedPath)) | Should Be ([Convert]::ToBase64String([IO.File]::ReadAllBytes($historicalLockPath)))
@@ -525,23 +547,27 @@ Describe 'production Skills Catalog' {
     # Purpose: Recompute archive and Skill hashes so a checked Lock cannot validate itself.
     It 'InterT34_rejects_a_tampered_64_hex_hash_during_ordinary_archive_check' {
         $fixture=New-TestCatalogLockInputs -Root (Join-Path $TestDrive 'ordinary-check')
-        $generator=Join-Path $repositoryRoot 'scripts/update-skills-catalog-lock.ps1'
+        $generator=Join-Path $repositoryRoot 'scripts/Build-SkillsCatalogPayload.ps1'
         & $generator -CatalogPath $fixture.CatalogPath -SourcePinsPath $fixture.PinsPath -OutputPath $fixture.OutputPath -SourceArchivePaths @{'agent-skills'=$fixture.ArchivePath}|Out-Null
         $candidate=Get-Content -Raw -Encoding UTF8 -LiteralPath $fixture.OutputPath|ConvertFrom-Json
         $candidate.skills[0].contentSha256='f'*64
         [IO.File]::WriteAllText($fixture.OutputPath,(($candidate|ConvertTo-Json -Depth 20 -Compress)+"`n"),[Text.UTF8Encoding]::new($false))
 
-        {& $generator -CatalogPath $fixture.CatalogPath -SourcePinsPath $fixture.PinsPath -OutputPath $fixture.OutputPath -SourceArchivePaths @{'agent-skills'=$fixture.ArchivePath} -Check|Out-Null}|Should Throw 'Skills Catalog lock is stale. Run scripts/update-skills-catalog-lock.ps1 and commit the result.'
+        {
+            & $generator -CatalogPath $fixture.CatalogPath -SourcePinsPath $fixture.PinsPath -OutputPath $fixture.OutputPath -SourceArchivePaths @{'agent-skills'=$fixture.ArchivePath} -Check|Out-Null
+        } | Should Throw 'Skills Catalog lock is stale. Run scripts/update-skills-catalog-lock.ps1 and commit the result.'
     }
 
     # Scenario: The explicitly supplied conversion base resolves to the same file as the requested output.
     # Purpose: Prevent conversion and Check from using the candidate output as a trust source.
     It 'InterT35_rejects_an_explicit_conversion_base_that_equals_the_output' {
         $fixture=New-TestCatalogLockInputs -Root (Join-Path $TestDrive 'same-base-output')
-        $generator=Join-Path $repositoryRoot 'scripts/update-skills-catalog-lock.ps1'
+        $generator=Join-Path $repositoryRoot 'scripts/Build-SkillsCatalogPayload.ps1'
         & $generator -CatalogPath $fixture.CatalogPath -SourcePinsPath $fixture.PinsPath -OutputPath $fixture.OutputPath -SourceArchivePaths @{'agent-skills'=$fixture.ArchivePath}|Out-Null
 
-        {& $generator -CatalogPath $fixture.CatalogPath -SourcePinsPath $fixture.PinsPath -OutputPath $fixture.OutputPath -BaseLockPath $fixture.OutputPath|Out-Null}|Should Throw 'Skills Catalog base Lock path must not equal the output path.'
+        {
+            & $generator -CatalogPath $fixture.CatalogPath -SourcePinsPath $fixture.PinsPath -OutputPath $fixture.OutputPath -BaseLockPath $fixture.OutputPath|Out-Null
+        } | Should Throw 'Skills Catalog base Lock path must not equal the output path.'
     }
 
     # Scenario: An existing v3 Lock is followed by a source pin advance and a newly active Skill with a matching local archive.
@@ -558,9 +584,73 @@ Describe 'production Skills Catalog' {
         $pins.sources[0].resolvedVersion='1.1.0'
         [IO.File]::WriteAllText($fixture.PinsPath,(($pins|ConvertTo-Json -Depth 10)+"`n"),[Text.UTF8Encoding]::new($false))
 
-        {& $generator -CatalogPath $fixture.CatalogPath -SourcePinsPath $fixture.PinsPath -OutputPath $fixture.OutputPath -SourceArchivePaths @{'agent-skills'=$updated.ArchivePath}|Out-Null}|Should Not Throw
+        {
+            & $generator -CatalogPath $fixture.CatalogPath -SourcePinsPath $fixture.PinsPath -OutputPath $fixture.OutputPath -SourceArchivePaths @{'agent-skills'=$updated.ArchivePath}|Out-Null
+        } | Should Not Throw
         $lock=Get-Content -Raw -Encoding UTF8 -LiteralPath $fixture.OutputPath|ConvertFrom-Json
         [string]$lock.sources[0].resolvedCommit|Should Be '89abcdef0123456789abcdef0123456789abcdef'
         (@($lock.skills.id|Sort-Object)-join ',')|Should Be 'new-fixture-skill,work-with-jira'
+    }
+
+    # Scenario: Core tests run against the committed production Lock and its protected baseline.
+    # Purpose: Verify the complete repository mapping, including additions and removals authorized by the plan.
+    It 'InterT37_verifies_the_committed_repository_scope_against_the_applicable_plan' {
+        $rawLock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json -AsHashtable
+        if ($rawLock.schemaVersion -eq 3) {
+            $rawLock.Contains('consumerCi') | Should Be $false
+        } else {
+            $null -eq $rawLock.consumerCi.activationEpoch | Should Be $true
+            $actual = $rawLock.consumerCi.repositories
+            foreach ($key in $actual.Keys) {
+                $actual[$key].status | Should Match '^(eligible|quarantined)$'
+                $actual[$key].centralCommit | Should Match '^[0-9a-f]{40}$'
+            }
+        }
+        $candidateBlob = & git --no-replace-objects --no-lazy-fetch -C $repositoryRoot rev-parse --verify 'HEAD:catalog/skills-catalog-lock.json'
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot read the production candidate Lock blob.' }
+        $actualBlob = & git -C $repositoryRoot hash-object --no-filters -- $lockPath
+        if ($LASTEXITCODE -ne 0 -or $actualBlob -cne $candidateBlob) {
+            throw 'Production tests must read the committed candidate Lock.'
+        }
+        # The same check authorizes changes and verifies full carry-forward when no plan applies.
+        & (Join-Path $repositoryRoot 'scripts/update-skills-catalog-lock.ps1') -Check | Out-Null
+    }
+
+    # Scenario: One of four eligible fixture rows is in a quarantine plan.
+    # Purpose: Reject an additional, unplanned quarantine in the resulting mapping.
+    It 'InterT38_accepts_planned_quarantine_and_rejects_unapproved_quarantine' {
+        $tool = 'a' * 40
+        $eligible = @{status = 'eligible'; centralCommit = $tool}
+        $quarantined = @{status = 'quarantined'; centralCommit = $tool}
+        $prior = @{'11' = $eligible; '12' = $eligible; '13' = $eligible; '14' = $eligible}
+        $plan = @{repositories = @(@{repositoryId = 11; before = $eligible; after = $quarantined})}
+        $actual = $prior.Clone()
+        $actual['11'] = $quarantined
+        { Assert-ConsumerScope $actual $prior $plan } | Should Not Throw
+        $actual['12'] = $quarantined
+        { Assert-ConsumerScope $actual $prior $plan } | Should Throw 'Consumer scope does not match the plan for repository 12.'
+    }
+
+    # Scenario: Offline archive authoring targets a Lock with an existing consumer scope.
+    # Purpose: Preserve the v4 Lock bytes when legacy authoring is requested through the public entry point.
+    It 'InterT39_archive_generation_preserves_an_existing_v4_lock' {
+        $fixture = New-TestCatalogLockInputs -Root (Join-Path $TestDrive 'archive-v4-protection')
+        $generator = Join-Path $repositoryRoot 'scripts/update-skills-catalog-lock.ps1'
+        $inputs = @{
+            CatalogPath = $fixture.CatalogPath
+            SourcePinsPath = $fixture.PinsPath
+            OutputPath = $fixture.OutputPath
+            SourceArchivePaths = @{'agent-skills' = $fixture.ArchivePath}
+        }
+        & $generator @inputs | Out-Null
+        $lock = Get-Content -LiteralPath $fixture.OutputPath -Raw | ConvertFrom-Json -AsHashtable
+        $lock.schemaVersion = 4
+        $lock.catalogSchemaVersion = 3
+        $lock.consumerCi = @{activationEpoch = $null; repositories = @{}}
+        [IO.File]::WriteAllText($fixture.OutputPath, (($lock | ConvertTo-Json -Depth 20 -Compress) + "`n"))
+        $before = (Get-FileHash -LiteralPath $fixture.OutputPath).Hash
+
+        { & $generator @inputs | Out-Null } | Should Throw 'Skills Catalog lock v4 requires the protected consumer scope-plan generator.'
+        (Get-FileHash -LiteralPath $fixture.OutputPath).Hash | Should Be $before
     }
 }

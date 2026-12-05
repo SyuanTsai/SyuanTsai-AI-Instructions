@@ -230,6 +230,8 @@ function Read-PesterShardJson {
 }
 
 function Get-PesterShardChildEnvironment {
+    param([switch]$IncludeCatalogLockContext)
+
     # Explicit allowlist: no prefix wildcards, runtime injection, or inherited PSModulePath.
     # Cmdlet output (Join-Path/ConvertTo-Json) can retain a PSObject wrapper in a
     # hashtable. P3's native IDictionary contract requires actual CLR strings,
@@ -237,8 +239,12 @@ function Get-PesterShardChildEnvironment {
     $isWindowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
     $comparer = if ($isWindowsHost) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
     $values = [Collections.Generic.Dictionary[string,string]]::new($comparer)
-    foreach ($name in @('PATH','PATHEXT','COMSPEC','SYSTEMROOT','WINDIR','TEMP','TMP','TMPDIR','HOME','USERPROFILE','APPDATA','LOCALAPPDATA','LANG','LC_ALL','NUMBER_OF_PROCESSORS',
-        'SYP154_PESTER_P02A_SELECTED_WITNESS','SYP154_PESTER_P02A_UNSELECTED_WITNESS','SYP154_PESTER_P02A_ALPHA_WITNESS','SYP154_PESTER_P02A_BETA_WITNESS','SYP154_PESTER_P02A_RUNTIME_PATH','SYP154_PESTER_P02A_EVIDENCE_ROOT')) {
+    $names = @('PATH','PATHEXT','COMSPEC','SYSTEMROOT','WINDIR','TEMP','TMP','TMPDIR','HOME','USERPROFILE','APPDATA','LOCALAPPDATA','LANG','LC_ALL','NUMBER_OF_PROCESSORS',
+        'SYP154_PESTER_P02A_SELECTED_WITNESS','SYP154_PESTER_P02A_UNSELECTED_WITNESS','SYP154_PESTER_P02A_ALPHA_WITNESS','SYP154_PESTER_P02A_BETA_WITNESS','SYP154_PESTER_P02A_RUNTIME_PATH','SYP154_PESTER_P02A_EVIDENCE_ROOT')
+    if ($IncludeCatalogLockContext) {
+        $names += 'GITHUB_ACTIONS','GITHUB_EVENT_NAME','GITHUB_REF','GITHUB_SHA','GITHUB_EVENT_PATH','GITHUB_REPOSITORY_ID','GITHUB_REF_PROTECTED'
+    }
+    foreach ($name in $names) {
         $value = [Environment]::GetEnvironmentVariable($name,'Process')
         if ($null -ne $value) { $values[$name] = $value }
     }
@@ -1570,7 +1576,10 @@ foreach ($shard in @($selectedShards.ToArray())) {
     $stderrPath = Join-Path $EvidenceRoot ("pester-shard-{0}-{1}.stderr.log" -f $safeName, $runToken)
     $childScriptPath = Join-Path $EvidenceRoot ("pester-shard-{0}-{1}.child.ps1" -f $safeName, $runToken)
     Write-PesterShardBytes $childScriptPath ([Text.UTF8Encoding]::new($false).GetBytes($childScript))
-    $environment = Get-PesterShardChildEnvironment
+    $includeCatalogLockContext = @($shard.Paths | Where-Object {
+        [IO.Path]::GetFileName($_) -ceq 'production-skills-catalog.Tests.ps1'
+    }).Count -gt 0
+    $environment = Get-PesterShardChildEnvironment -IncludeCatalogLockContext:$includeCatalogLockContext
     $environment['SYP154_PESTER_SHARD_PATHS'] = ConvertTo-Json -InputObject ([string[]]$shard.Paths) -Compress
     $environment['SYP154_PESTER_MODULE_PATH'] = $PesterModulePath
     $environment['SYP154_PESTER_RESULT_PATH'] = $resultPath
