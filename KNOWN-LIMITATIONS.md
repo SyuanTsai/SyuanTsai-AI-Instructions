@@ -41,3 +41,11 @@
 Linux 候選清理期限以 `waitid` 回傳 `ECHILD` 後讀取的 UTC 觀測時間判定。若執行緒在 syscall 回傳後、讀取時鐘前暫停至期限，該次清理仍會被保守判為逾時。Windows 的 `UnitT267` 使用 syscall 與時鐘替身驗證期限邊界，實際 Linux 核心時序仍待 Linux runner 驗證。
 
 Windows 沙箱無法完成需要原生程序隔離的驗證。完整 platform runtime 測試在 `b70d843a` 基準與修正版均重現 `owned-process` 不可用、子程序輸出驗證失敗及擷取超時。信任錨點的私有金鑰測試要求在 Git 工作樹外建立暫存，本次僅能在工作樹內執行。
+
+## SYP-778 public reader
+
+| 限制 | 重現 | 影響及範圍 |
+| --- | --- | --- |
+| 四個來源庫（Skill-General、Skill-Code-Collaboration、Skill-Atlassian-Ecosystem、Skill-Knowledge-Content）的 `scripts/central_lock.py` reader 副本仍要求 private。 | 在 public 來源庫執行仍使用舊 reader 的中央 Lock workflow。 | 舊 reader 仍會拒絕 public repository。四庫副本將在階段 C 切換 PR 時同步修改。 |
+| Fork PR 一律被中央範本的 reader 拒絕。 | 從 fork 對 `main` 開啟 PR。需要受保護 Environment 的 jobs 會跳過，直接呼叫 reader 則回傳 `fork-pull-request`。 | 外部貢獻者的變更需由維護者改以同庫分支重開 PR，才能執行 Central Lock 檢查。 |
+| 本機 Pester 6.2.0 無法執行既有的 `UnitT983` 斷言。 | 停用 TestRegistry 後，以 Pester 6.2.0 執行 `Consumer central Lock Standard contract.*`。基準已使用相同的 `Should Be` 語法，該斷言回報 `ParameterBindingException`。 | 案例驗證路徑表達式的 cast 語意。中央 Lock 准入與 workflow 的五個相關 Pester 案例均通過。 |

@@ -131,10 +131,10 @@ class Contract(unittest.TestCase):
     def test_UnitT40_only_two_retries_on_the_same_tuple(self):
         base, head, merge = ("a" * 40, "b" * 40, "c" * 40)
         pending = {"number": 10, "state": "open", "base": {"ref": "main", "repo": {"id": 1},
-                   "sha": base}, "head": {"sha": head, "repo": {"id": 2}}, "merge_commit_sha": None}
+                   "sha": base}, "head": {"sha": head, "repo": {"id": 1}}, "merge_commit_sha": None}
         event = {"number": 10, "pull_request": pending}
         ready = {**pending, "merge_commit_sha": merge}
-        moved_repo = {**ready, "head": {**ready["head"], "repo": {"id": 3}}}
+        moved_repo = {**ready, "head": {**ready["head"], "repo": {"id": 2}}}
         for responses, error in (([pending, ready], None), ([pending, pending, ready], None),
                                  ([pending] * 3, "invalid-pull-request"),
                                  ([moved_repo], "stale-pull-request"),
@@ -151,12 +151,162 @@ class Contract(unittest.TestCase):
                 else:
                     result = reader.read_pull_tuple("example/repo", "", 1, event, base, (0, 0))
                     self.assertEqual(result["candidateCommit"], merge)
-                    self.assertEqual(result["headRepositoryId"], 2)
+                    self.assertEqual(result["headRepositoryId"], 1)
                 self.assertEqual(request.call_count, len(responses))
         invalid_event = {"number": 10, "pull_request": {**pending, "head": {"sha": head, "repo": {"id": True}}}}
         with patch.object(reader, "github") as request, self.assertRaisesRegex(reader.Rejected, "stale-pull-request"):
             reader.read_pull_tuple("example/repo", "", 1, invalid_event, base, (0, 0))
         request.assert_not_called()
+
+
+class GitHubAdmission(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="cl-api-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.base, self.source, self.head, self.merge = (letter * 40 for letter in "abcd")
+        self.consumer = "example/consumer"
+        self.central = "example/central"
+        self.config = self.root / "config/central-lock-binding.json"
+        write(self.root, "config/central-lock-binding.json", raw({
+            "consumerRepositoryId": 1, "centralRepositoryId": 2, "centralRepository": self.central,
+        }))
+        self.env = {
+            "GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_EVENT_PATH": str(self.root / "event.json"),
+            "GITHUB_SHA": self.base, "GITHUB_WORKFLOW_SHA": self.base, "GITHUB_REF": reader.MAIN,
+            "GITHUB_REPOSITORY": self.consumer, "GITHUB_RUN_ID": "100", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_WORKFLOW_REF": f"{self.consumer}/.github/workflows/central-lock.yml@{reader.MAIN}",
+            "CENTRAL_LOCK_EVENT_REPOSITORY_ID": "1", "CENTRAL_LOCK_PUBLISHER_APP_ID": "3",
+            "CENTRAL_LOCK_CONSUMER_TOKEN": "fixture-consumer", "CENTRAL_LOCK_READ_TOKEN": "fixture-central",
+        }
+        self.pull = {"number": 10, "state": "open", "merge_commit_sha": self.merge,
+                     "base": {"ref": "main", "repo": {"id": 1}, "sha": self.base},
+                     "head": {"repo": {"id": 1}, "sha": self.head}}
+        self.consumer_path = f"repos/{self.consumer}"
+        self.central_path = f"repos/{self.central}"
+        self.pull_path = f"{self.consumer_path}/pulls/10"
+        self.responses = {
+            self.consumer_path: {"id": 1, "private": False, "default_branch": "main"},
+            self.central_path: {"id": 2, "private": False, "default_branch": "main"},
+            f"{self.consumer_path}/branches/main": {"protected": True, "commit": {"sha": self.base}},
+            f"{self.central_path}/branches/main": {"protected": True, "commit": {"sha": self.source}},
+            self.pull_path: deepcopy(self.pull),
+        }
+        self.enterContext(patch.object(reader, "CHECKOUT", self.root))
+        self.enterContext(patch.object(reader, "revision", return_value=self.base))
+        self.prepare = self.enterContext(patch.object(reader, "prepare"))
+        self.github = self.enterContext(patch.object(reader, "github", side_effect=self.github_response))
+
+    def github_response(self, path, token):
+        self.assertEqual(token, self.env["CENTRAL_LOCK_READ_TOKEN" if path.startswith(self.central_path)
+                                        else "CENTRAL_LOCK_CONSUMER_TOKEN"])
+        return self.responses[path]
+
+    def prepare_event(self):
+        event = self.env["GITHUB_EVENT_NAME"]
+        if event == "pull_request_target":
+            payload = {"number": 10, "pull_request": self.pull}
+        elif event == "push":
+            payload = {"before": self.head, "after": self.base}
+        else:
+            payload = {}
+        write(self.root, "event.json", raw(payload))
+        with patch.dict(os.environ, self.env):
+            return reader.prepare_github(self.root / "prepared")
+
+    # Scenario: Both repositories are public or private and the event uses protected main.
+    # Purpose: Admit each trusted event with the same exact GitHub binding regardless of visibility.
+    def test_UnitT51_admits_protected_events_regardless_of_visibility(self):
+        for private in (False, True):
+            for event, canonical, base, candidate in (
+                ("push", "push", self.head, self.base),
+                ("workflow_dispatch", "workflow_dispatch", self.base, self.base),
+                ("pull_request_target", "pull_request", self.base, self.merge),
+            ):
+                with self.subTest(private=private, event=event):
+                    self.responses[self.consumer_path]["private"] = private
+                    self.responses[self.central_path]["private"] = private
+                    self.env["GITHUB_EVENT_NAME"] = event
+                    self.prepare.reset_mock()
+                    self.assertIs(self.prepare_event(), self.prepare.return_value)
+                    self.prepare.assert_called_once()
+                    binding = self.prepare.call_args.args[2]
+                    self.assertEqual(binding["canonicalEvent"], canonical)
+                    self.assertEqual(binding["baseCommit"], base)
+                    self.assertEqual(binding["candidateCommit"], candidate)
+                    self.assertEqual(self.prepare.call_args.kwargs["expected_source"], self.source)
+                    if event == "pull_request_target":
+                        self.assertEqual(binding["headRepositoryId"], 1)
+
+    # Scenario: The protected probe reads both public repositories.
+    # Purpose: Allow public identities through the probe while binding the expected central commit.
+    def test_UnitT52_probes_public_repositories(self):
+        with patch.dict(os.environ, self.env):
+            result = reader.probe_github(self.config, self.consumer, self.source, "3", self.root / "probe")
+        self.assertIs(result, self.prepare.return_value)
+        self.prepare.assert_called_once()
+        self.assertEqual(self.prepare.call_args.args[2]["canonicalEvent"], "probe")
+        self.assertEqual(self.prepare.call_args.kwargs["expected_source"], self.source)
+
+    # Scenario: A public fork retains its upstream binding and receives a PR from that upstream.
+    # Purpose: Reject a PR whose head matches the binding but differs from the event repository before using a token.
+    def test_UnitT50_rejects_upstream_head_with_copied_binding_before_github_access(self):
+        self.env["CENTRAL_LOCK_EVENT_REPOSITORY_ID"] = "4"
+        self.responses[self.consumer_path]["id"] = 4
+
+        for base_id, reason in ((4, "fork-pull-request"), (1, "consumer-identity-mismatch")):
+            with self.subTest(base_id=base_id):
+                self.pull["base"]["repo"]["id"] = base_id
+                with self.assertRaisesRegex(reader.Rejected, f"^{reason}$"):
+                    self.prepare_event()
+                self.github.assert_not_called()
+
+    # Scenario: A public repository receives a PR whose head repository is unknown or different.
+    # Purpose: Reject before any authenticated GitHub API read.
+    def test_UnitT53_rejects_untrusted_event_heads_before_github_access(self):
+        for head_repo in ({"repo": {"id": 2}}, {"repo": None}, {}, {"repo": {"id": "1"}},
+                          {"repo": {"id": True}}):
+            with self.subTest(head_repo=head_repo):
+                self.pull["head"] = {"sha": self.head, **head_repo}
+                with self.assertRaisesRegex(reader.Rejected, "^fork-pull-request$"):
+                    self.prepare_event()
+                self.github.assert_not_called()
+                self.prepare.assert_not_called()
+
+    # Scenario: The payload is same-repository but GitHub returns a different or invalid live head.
+    # Purpose: Reject every untrusted live tuple before selecting central authority.
+    def test_UnitT54_rejects_untrusted_live_heads(self):
+        for head_repo, reason in (({"repo": {"id": 2}}, "stale-pull-request"),
+                                  ({"repo": None}, "invalid-pull-request"),
+                                  ({}, "invalid-pull-request"),
+                                  ({"repo": {"id": "1"}}, "invalid-pull-request"),
+                                  ({"repo": {"id": True}}, "invalid-pull-request")):
+            with self.subTest(head_repo=head_repo):
+                self.responses[self.pull_path]["head"] = {"sha": self.head, **head_repo}
+                self.github.reset_mock()
+                with self.assertRaisesRegex(reader.Rejected, f"^{reason}$"):
+                    reader.pull_tuple(self.responses[self.pull_path], 1)
+                with self.assertRaisesRegex(reader.Rejected, f"^{reason}$"):
+                    self.prepare_event()
+                self.assertEqual([call.args[0] for call in self.github.call_args_list],
+                                 [self.consumer_path, f"{self.consumer_path}/branches/main", self.pull_path])
+                self.prepare.assert_not_called()
+
+    # Scenario: A public repository has an identity, protected branch, or workflow ref mismatch.
+    # Purpose: Require the same trust evidence from public repositories as from private ones.
+    def test_UnitT55_rejects_untrusted_public_contexts(self):
+        for data, key, value, reason in (
+            (self.env, "GITHUB_REF", "refs/heads/topic", "untrusted-workflow-context"),
+            (self.env, "CENTRAL_LOCK_EVENT_REPOSITORY_ID", "9", "consumer-identity-mismatch"),
+            (self.responses[self.consumer_path], "id", 9, "consumer-identity-mismatch"),
+            (self.responses[self.central_path], "id", 9, "central-identity-mismatch"),
+            (self.responses[f"{self.consumer_path}/branches/main"], "protected", False, "consumer-main-mismatch"),
+            (self.responses[f"{self.central_path}/branches/main"], "protected", False, "central-main-unprotected"),
+        ):
+            with self.subTest(reason=reason), patch.dict(data, {key: value}):
+                with self.assertRaisesRegex(reader.Rejected, f"^{reason}$"):
+                    self.prepare_event()
+                self.prepare.assert_not_called()
 
 
 class FrozenAttempt(unittest.TestCase):

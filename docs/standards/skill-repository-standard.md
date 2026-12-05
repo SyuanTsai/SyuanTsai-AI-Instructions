@@ -52,6 +52,8 @@ Conformance evidence **MUST** 記錄 `standardVersion`、authority repository、
 
 採用中央 Lock 的 source repository **MUST** 以受保護 base 的 `scripts/central_lock.py` 及 `config/central-lock-binding.json` 固定中央 GitHub 倉庫、不可變中央與 base Repo ID。治理工具版本 **MUST** 只取自中央受保護 `refs/heads/main` 的 `catalog/skills-catalog-lock.json`，用平台查回的 base Repo ID 查找唯一合格列。Reader **MUST** 驗證完整 Lock、Catalog、原始 bytes 的 SHA-256、工具介面與當期准入證據，並用 `git merge-base --is-ancestor` 確認工具提交是 Lock 來源 commit 的祖先或本身。缺檔、缺列、隔離或無法證實資格時 **MUST** 阻擋。完成切換的 repository **MUST** 移除 `config/authority-pin.json` 與 `scripts/Invoke-PinnedAuthority.ps1`，候選內容 **MUST NOT** 指定本次治理工具。
 
+中央 Lock 准入判定 **MUST** 忽略 repository 可見性，並驗證中央與 consumer 的 Repo ID、受保護 `main` 及受信任的事件與 workflow 來源。對 `pull_request_target`，reader **MUST** 在首次使用任何憑證呼叫 GitHub API 前確認事件的 PR head Repo ID 等於 consumer Repo ID，並對 API 回傳的 PR 重驗相同條件。Workflow **MUST** 在 job 層級排除 fork PR 及 head repository 缺失的 PR，使它們無法進入使用受保護 Environment 的 jobs，也無法取得其中的 secrets 或 App 寫入權。
+
 Reader、工具與准入 entrypoint **MUST** 遵循 [中央 Lock consumer 介面](../../consumer/README.md)。Authority **MUST** 支援受管 consumer base 仍在使用的介面，並保留介面退役與替代版本的證據。尚未切換的 repository 適用其受保護舊版本。歷史 `consumer-gate-v1` 的 `retiredInterfaces` 契約由原介面保留。
 
 ### 3.3 Effective scope
