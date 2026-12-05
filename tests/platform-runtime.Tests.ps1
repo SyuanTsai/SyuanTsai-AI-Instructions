@@ -2076,12 +2076,16 @@ public static class UnixObservationFixture
         @{ mode = 'child-census-resolves'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = $null }
         @{ mode = 'child-census-times-out'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-cleanup-census-pending' }
         @{ mode = 'child-census-resolves-after-deadline'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-cleanup-census-pending' }
+        @{ mode = 'echild-before-deadline-judged-late'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = $null; deadlineOffsetTicks = -1 }
+        @{ mode = 'echild-at-deadline'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-cleanup-census-pending'; deadlineOffsetTicks = 0 }
+        @{ mode = 'echild-after-deadline'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-cleanup-census-pending'; deadlineOffsetTicks = 1 }
+        @{ mode = 'still-pending-at-deadline'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-cleanup-census-pending'; deadlineOffsetTicks = 0 }
         @{ mode = 'candidate-pid-reused'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 10; failure = 'candidate-start-identity-changed' }
         @{ mode = 'pidfd-probe-denied'; parentErrno = 0; probeErrno = 1; waitPid = -1; waitErrno = 10; failure = 'candidate-no-longer-observed' }
         @{ mode = 'exited-but-still-waitable'; parentErrno = 0; probeErrno = 0; waitPid = 500; waitErrno = 0; failure = 'candidate-no-longer-observed' }
         @{ mode = 'waitid-state-unknown'; parentErrno = 0; probeErrno = 3; waitPid = -1; waitErrno = 22; failure = 'candidate-no-longer-observed' }
     ) {
-        param($mode, $parentErrno, $probeErrno, $waitPid, $waitErrno, $failure)
+        param($mode, $parentErrno, $probeErrno, $waitPid, $waitErrno, $failure, $deadlineOffsetTicks)
         $f = New-UnixObservationFixture
         $state = $f.State
         $state.Pids = [int[]]@(100, 200, 300)
@@ -2117,7 +2121,8 @@ public static class UnixObservationFixture
         Invoke-UnixTestMethod $f.Control Poll
         $lateDescendant = $mode -in @('late-descendant-denied','late-descendant-adopted')
         $retryChildCensus = $mode -in @('child-census-resolves','child-census-times-out','child-census-resolves-after-deadline')
-        $kernelCheck = $retryChildCensus -or $mode -in @('late-descendant-after-vanished-parent','hidden-descendant','child-probe-denied')
+        $controlledDeadline = $null -ne $deadlineOffsetTicks
+        $kernelCheck = $controlledDeadline -or $retryChildCensus -or $mode -in @('late-descendant-after-vanished-parent','hidden-descendant','child-probe-denied')
         if ($null -eq $failure -or $lateDescendant -or $kernelCheck) { $f.Control.Uncertainty | Should -Be 'candidate-cleanup-census-pending' }
         else { $f.Control.Uncertainty | Should -Match $failure }
         $f.Owned.ContainsKey(500) | Should -Be $false
@@ -2186,6 +2191,25 @@ public static class UnixObservationFixture
                 return $state.ChildWait
             }.GetNewClosure())
         }
+        if ($controlledDeadline) {
+            $state.ObservationClockReads = 0
+            Set-UnixTestField $f.Control peekLinuxChildren ([Func[Tuple[int,int]]]{
+                $state.Clock = $state.ProcessUntil.AddTicks($deadlineOffsetTicks)
+                if ($mode -ne 'still-pending-at-deadline') {
+                    $state.ChildWait = [Tuple]::Create(-1,10)
+                }
+                return $state.ChildWait
+            }.GetNewClosure())
+            Set-UnixTestField $f.Control utcNow ([Func[DateTimeOffset]]{
+                $sample = $state.Clock
+                if ($state.ChildWait.Item2 -eq 10 -and $state.ObservationClockReads -eq 0) {
+                    $state.ObservationClockReads++
+                    # Advance immediately after sampling ECHILD, before Stop can judge it.
+                    $state.Clock = $state.ProcessUntil.AddTicks(1)
+                }
+                return $sample
+            }.GetNewClosure())
+        }
         $type = [SyuanTsai.AIInstructions.PlatformRuntime.OwnedProcessLease]
         $flags = [Reflection.BindingFlags]'Instance,NonPublic'
         $lease = [Activator]::CreateInstance($type,$flags,$null,[object[]]@([DateTimeOffset]::UtcNow.AddSeconds(10),[long]4096),$null)
@@ -2193,11 +2217,22 @@ public static class UnixObservationFixture
         $type.GetField('captureClosed',$flags).SetValue($lease,$true)
         try {
             $stopUntil = [DateTimeOffset]::UtcNow.AddSeconds(1)
+            if ($mode -eq 'echild-before-deadline-judged-late') {
+                # An expired wall-clock deadline makes the old receipt check fail deterministically.
+                $stopUntil = [DateTimeOffset]::UtcNow.AddSeconds(-1)
+            }
             $state.ProcessUntil = $stopUntil.AddMilliseconds(-100)
+            if ($controlledDeadline) { $state.Clock = $state.ProcessUntil.AddMilliseconds(-20) }
             $receipt = $lease.Stop([TimeSpan]::Zero,$stopUntil,$null)
             $receipt.CleanedUp | Should -Be ($null -eq $failure)
             $receipt.RemainingPids.Count | Should -Be 0
             $receipt.UnixObservation.InventoryComplete | Should -Be $true
+            if ($controlledDeadline) {
+                $expectEchild = $mode -ne 'still-pending-at-deadline'
+                $state.ObservationClockReads | Should -Be ([int]$expectEchild)
+                $receipt.UnixObservation.CandidateCleanupWaitErrno | Should -Be $(if ($expectEchild) { 10 } else { 0 })
+                ($state.Clock -ge $state.ProcessUntil) | Should -BeTrue
+            }
             if ($lateDescendant -or ($kernelCheck -and $null -ne $failure)) {
                 $receipt.Uncertainty | Should -Match $failure
                 $receipt.UnixObservation.GroupProbeErrno | Should -Be 3
@@ -2266,7 +2301,12 @@ public static class UnixObservationFixture
                 $exitProbe.WaitBinding | Should -Be 'waitid-P_PIDFD'
                 $exitProbe.Result | Should -Be $(if ($probeErrno -eq 3 -and $waitErrno -eq 10) { 'externally-reaped' } elseif ($waitPid -eq 500) { 'exited' } else { 'unconfirmed' })
             }
-        } finally { $lease.Dispose() }
+        } finally {
+            if ($controlledDeadline) {
+                Set-UnixTestField $f.Control utcNow ([Func[DateTimeOffset]]{ return [DateTimeOffset]::UtcNow })
+            }
+            $lease.Dispose()
+        }
     }
 
     # Scenario: A census verifies enough candidates to exceed the receipt's event budget.
