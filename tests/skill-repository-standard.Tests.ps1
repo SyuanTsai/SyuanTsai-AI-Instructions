@@ -6840,6 +6840,12 @@ Describe 'Consumer central Lock Standard contract' {
         $standard=Get-Content -Raw -Encoding UTF8 (Join-Path $root 'docs/standards/skill-repository-standard.md')
         foreach($required in @('immutable commit／tree checkout','只有實際使用 archive 時','config/central-lock-binding.json','catalog/skills-catalog-lock.json','git merge-base --is-ancestor','完成切換的 repository **MUST** 移除','retiredInterfaces')){$standard.Contains($required)|Should -Be $true}
         $standard.Contains('acquired authority bundle/archive 的 SHA-256')|Should -Be $false
+        foreach ($required in @('中央 Lock 准入判定 **MUST** 忽略 repository 可見性',
+                '在首次使用任何憑證呼叫 GitHub API 前確認事件的 PR head Repo ID 等於 consumer Repo ID',
+                '對 API 回傳的 PR 重驗相同條件',
+                '在 job 層級排除 fork PR 及 head repository 缺失的 PR')) {
+            $standard.Contains($required) | Should -Be $true
+        }
     }
     # Scenario: Source CI changes from protected local readers to the authority consumer gate.
     # Purpose: Preserve template bytes, prepare-only credentials, App-sourced contexts, and strict remote alignment.

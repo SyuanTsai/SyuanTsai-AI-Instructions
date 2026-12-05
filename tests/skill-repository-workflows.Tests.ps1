@@ -90,6 +90,35 @@ Describe 'Central Lock consumer workflow contract' {
         $central.IndexOf('uses: ./controller/.github/actions/runner-prerequisites') | Should -BeLessThan ($central.IndexOf('Execute the frozen central check'))
         $central | Should -Match "(?m)if: github.event_name == 'push' && github.ref == 'refs/heads/main' && [^\r\n]+\r?\n\s+uses: actions/cache/save@"
     }
+
+    # Scenario: A fork or a deleted head repository triggers pull_request_target.
+    # Purpose: Block protected environments and Checks App writes while preserving existing permissions.
+    It 'UnitT996_excludes_fork_pull_requests_from_protected_jobs' {
+        $root = Split-Path -Parent $PSScriptRoot
+        $template = Get-Content -Raw (Join-Path $root 'consumer/workflows/central-lock.yml')
+        $template = $template.Replace("`r`n", "`n")
+        $template | Should -Match '(?m)^permissions: \{\}$'
+        $template | Should -Match '(?m)^          permission-checks: write$'
+        @([regex]::Matches($template, '(?m)^\s+[a-z-]+: write$')).Count | Should -Be 1
+
+        $sameRepo = 'github.event.pull_request.head.repo.id != null && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id'
+        $allowNonPr = "github.event_name != 'pull_request_target' || ($sameRepo)"
+        $main = "github.ref == 'refs/heads/main'"
+        $report = '${{ always() && !cancelled() && github.event_name == ''pull_request_target'' && ' + $main + ' && ' + $sameRepo + ' }}'
+        $jobs = @{
+            prepare = @{ Condition = "$main && ($allowNonPr)"; Environment = 'central-lock-read' }
+            verify = @{ Condition = $allowNonPr; Environment = 'central-lock-read' }
+            report = @{ Condition = $report; Environment = 'consumer-gate' }
+        }
+        foreach ($job in $jobs.Keys) {
+            $body = [regex]::Match($template, "(?ms)^  ${job}:\n(.*?)(?=^  [\w-]+:\n|\z)").Groups[1].Value
+            $condition = [regex]::Match($body, '(?m)^    if: >-\n((?:^      [^\n]+\n)+)').Groups[1].Value
+            ($condition.Trim() -replace '\s+', ' ') | Should -BeExactly $jobs[$job].Condition
+            $body | Should -Match "(?m)^    environment: $($jobs[$job].Environment)$"
+            $body | Should -Match '(?m)^    permissions:\n      contents: read\n      pull-requests: read\n    \S'
+        }
+        $template | Should -Match '(?m)^  check:\n    needs: prepare\n    timeout-minutes: 150\n    permissions:\n      contents: read\n    \S'
+    }
 }
 
 Describe 'SYP353 policy and workflow authority inventory parity' {

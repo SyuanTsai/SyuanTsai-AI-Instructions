@@ -15,7 +15,11 @@ concurrency:
 
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'pull_request_target' ||
+      (github.event.pull_request.head.repo.id != null &&
+      github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id))
     runs-on: ubuntu-latest
     environment: central-lock-read
     permissions:
@@ -141,6 +145,10 @@ jobs:
 
   verify:
     needs: [prepare, check]
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      (github.event.pull_request.head.repo.id != null &&
+      github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id)
     runs-on: ubuntu-latest
     environment: central-lock-read
     permissions:
@@ -192,7 +200,10 @@ jobs:
 
   report:
     needs: verify
-    if: ${{ always() && !cancelled() && github.event_name == 'pull_request_target' && github.ref == 'refs/heads/main' }}
+    if: >-
+      ${{ always() && !cancelled() && github.event_name == 'pull_request_target' &&
+      github.ref == 'refs/heads/main' && github.event.pull_request.head.repo.id != null &&
+      github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id }}
     runs-on: ubuntu-latest
     environment: consumer-gate
     permissions:
