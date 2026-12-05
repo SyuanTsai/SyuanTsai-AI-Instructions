@@ -357,6 +357,7 @@ foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
                            "mandatoryRepositories": []},
             "policy": {"c04": {"authorId": 1, "approverId": 2, "authorityPromotion": "b" * 64,
                                "enforcementBinding": "c" * 64},
+                       "designatedApproverId": 2,
                        "repositories": {"1": {"repository": "example/consumer",
                                               "events": ["push", "pull_request"], "publisherAppId": 300}}},
             "security": {"revokedCommits": []}, "pause": {"global": False, "repositories": [], "skills": []},
@@ -427,6 +428,40 @@ foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
             with self.assertRaises(FileNotFoundError):
                 reader.aggregate(bundle, checksum, self.binding, self.root, self.root / "summary.json")
 
+    # Scenario: The designated approver is also the author of the C04 record.
+    # Purpose: Admit approval by the designated GitHub user even when they authored the change.
+    def test_InterT25_admits_designated_approver_as_author(self):
+        policy = self.state["policy"]
+        policy["c04"]["authorId"] = policy["designatedApproverId"]
+
+        bundle, _ = self.publish_fixture()
+
+        receipt = json.loads((bundle / "prepare.json").read_bytes())
+        self.assertEqual(receipt["selectedCentralCommit"], self.tool)
+
+    # Scenario: The protected C04 policy has an invalid approver, designation, or evidence digest.
+    # Purpose: Reject each invalid policy through the real admission entrypoint.
+    def test_InterT26_rejects_invalid_c04_policies(self):
+        valid_policy = self.state["policy"]
+        cases = (
+            ("different-approver", {}, {"approverId": 3}),
+            ("missing-designation", {}, {}),
+            ("zero-designation", {"designatedApproverId": 0}, {}),
+            ("boolean-designation", {"designatedApproverId": True}, {"approverId": 1}),
+            ("string-designation", {"designatedApproverId": "2"}, {}),
+            ("invalid-authority-promotion", {}, {"authorityPromotion": "z" * 64}),
+            ("invalid-enforcement-binding", {}, {"enforcementBinding": "z" * 64}),
+        )
+        for name, policy_updates, record_updates in cases:
+            with self.subTest(case=name):
+                policy = {**valid_policy, **policy_updates,
+                          "c04": {**valid_policy["c04"], **record_updates}}
+                if name == "missing-designation":
+                    del policy["designatedApproverId"]
+                self.state["policy"] = policy
+                with self.assertRaisesRegex(reader.Rejected, "admission-denied"):
+                    self.publish_fixture(name)
+
     # Scenario: Verify succeeds before the row is quarantined or the tool is revoked.
     # Purpose: Force report to use the reread snapshot and reject inactive or inconsistent epochs.
     def test_InterT30_rechecks_controls_at_report_time(self):
@@ -461,7 +496,7 @@ foreach ($check in @('repository-contract','skill-validator','skill-tools')) {
         controls = "consumer/central-lock-admission.json"
         history = bytearray(b"feature done\n")
         for index in range(2500):
-            self.state["policy"]["c04"]["approverId"] = index + 3
+            self.state["policy"]["c04"]["authorId"] = index + 3
             proof = raw(self.state)
             history.extend(
                 b"commit refs/heads/main\n"
