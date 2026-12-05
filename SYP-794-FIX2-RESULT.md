@@ -1,5 +1,31 @@
 # SYP-794 FIX2 下游 consumer gate 準備穩定性
 
+## 第 12 次修正 · PR #217 合併後的 Linux 收據誤擋
+
+Linux 在 root 退出後保留其程序身分，以便後續 census 找出同一程序群組的候選程序。保留的身分沒有 `State`，因此候選提名可帶有 `Observed.State = null`。準備收據 schema 現在接受該 `null` 或原有的非空字串。清理邏輯維持原樣。
+
+- 逐欄核對 `CandidateEvents[]` 的 `Sequence`、`CensusGeneration`、`Stage` 與 `Result`，確認計數、階段及可為 `null` 的結果符合既有 schema。`Pid`、`StartIdentity`、`ParentPid`、`GroupId` 與事件本身的 `State` 來自 Linux stat。`AnchorPid` 可為非負整數或 `null`。
+- `Observed` 可為 `null` 或固定欄位的物件。其 `Pid`、`StartIdentity`、`ParentPid` 與 `GroupId` 來自 Linux stat 或保留的 root 身分，僅 `State` 需要新增 `null`。事件和 `Observed` 均保留 `additionalProperties: false`。
+- `StatClassification`、`StatErrno`、`PidfdOpenErrno` 與 `PidfdProbeErrno` 保留既有的分類值、非負 errno 與 `null`。`WaitBinding`、`WaitResult`、`WaitPid`、`WaitErrno`、`WaitSiCode` 與 `WaitStatus` 的既有值域涵蓋未執行等待及有等待結果的路徑。
+
+### 本機離線驗證
+
+- 修正前，合成正例重現 `/cleanup/UnixObservation/CandidateEvents/0/Observed/State` 遭拒。修正後，新增收據案例 7/7 通過，涵蓋 `null` 正例、兩層未知欄位、錯誤型別、事件本身的 `State = null` 與空字串。
+- Pester 4.10.1 的 Unix 程序觀測回歸 72/72 通過。既有 21 項合成收據、gate descriptor schema 驗證及 `git diff --check` 均通過。
+- Gate 與程序收據相關的 authority 契約測試通過 3/3，licensing scope 通過 5/5。本機 Pester 停用沙箱無法建立的 `TestRegistry`。
+
+### 變更檔案
+
+- `docs/standards/schemas/validation-security-gate-v1.schema.json`
+- `tests/platform-runtime.Tests.ps1`
+- `SYP-794-FIX2-RESULT.md`
+
+### 已知限制
+
+- 本機 WSL 回報 `Wsl/E_ACCESSDENIED`，Linux 實際程序清理仍待 Linux runner 驗證。
+- Ordinary authority 的 `internal-source-continuation` 通過 25/25。後續 Standard 整檔在此輪中止前未產生摘要。另一次 workflow 與 licensing 執行合計 84/85 通過，唯一失敗是 workflow 子程序找不到 Pester 4.10.1。
+- 沙箱拒絕建立 linked worktree 的 `index.lock`，因此變更保留在工作目錄。
+
 ## 第 11 次修正 · PR #217 Linux Core shard 02 收據 schema
 
 `InterT20_preparation_preserves_streams_exit_and_ownership_receipt` 在準備階段驗證 `processOwnership` 時，拒絕了第 9、10 次修正新增的六個 `cleanup.UnixObservation` 欄位。

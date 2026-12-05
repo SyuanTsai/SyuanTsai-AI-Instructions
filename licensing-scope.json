@@ -200,6 +200,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "SYP-778-PUBLIC-READER-RESULT.md",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "SYP-794-CI216-RESULT.md",
       "license": "Apache-2.0"
     },
