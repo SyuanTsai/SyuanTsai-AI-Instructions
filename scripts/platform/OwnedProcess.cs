@@ -503,6 +503,7 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                 // process cleanup; a slow final Poll/Remaining cannot starve joins.
                 Interlocked.Exchange(ref captureStopDeadlineTicks, processUntil.UtcTicks);
                 var unix = control as UnixProcessControl;
+                DateTimeOffset ReadClock() { return unix == null ? DateTimeOffset.UtcNow : unix.UtcNow(); }
                 string expiredCandidateCensus = null;
                 bool PollAndTrackCandidateCensus()
                 {
@@ -510,14 +511,18 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                     bool observed = PollCleanup(ref failure);
                     // A late ECHILD can update the observation, but cannot resolve
                     // the pending census within this stop attempt's cleanup budget.
-                    if (pendingCensus != null && !unix.CandidateCleanupCensusPending && DateTimeOffset.UtcNow >= processUntil)
-                        expiredCandidateCensus = pendingCensus;
+                    if (pendingCensus != null && !unix.CandidateCleanupCensusPending)
+                    {
+                        DateTimeOffset? observedAt = unix.CandidateCleanupObservedAt;
+                        if (!observedAt.HasValue || observedAt.Value >= processUntil)
+                            expiredCandidateCensus = pendingCensus;
+                    }
                     return observed;
                 }
 
                 PollAndTrackCandidateCensus();
                 signals += SignalCleanup(false, ref failure);
-                DateTimeOffset now = DateTimeOffset.UtcNow;
+                DateTimeOffset now = ReadClock();
                 DateTimeOffset graceEnd = processUntil > now && grace < processUntil - now ? now.Add(grace) : processUntil;
                 bool killed = false;
                 do
@@ -526,9 +531,9 @@ namespace SyuanTsai.AIInstructions.PlatformRuntime
                     bool counted = RemainingCleanup(ref remaining, ref failure);
                     if (counted && remaining.Length == 0 && (observed || killed) &&
                         (unix == null || !unix.CandidateCleanupCensusPending)) break;
-                    if (!killed && (DateTimeOffset.UtcNow >= graceEnd || DateTimeOffset.UtcNow >= processUntil))
+                    if (!killed && (ReadClock() >= graceEnd || ReadClock() >= processUntil))
                     { signals += SignalCleanup(true, ref failure); killed = true; }
-                    if (DateTimeOffset.UtcNow >= processUntil) break;
+                    if (ReadClock() >= processUntil) break;
                     Thread.Sleep(20);
                     // Newly discovered owned identities also receive bound KILL.
                     if (killed) signals += SignalCleanup(true, ref failure);
