@@ -632,5 +632,5 @@ Runtime／Instructions／選取的 Skill 會遞送來源版本的授權文件、
 - `scripts/bootstrap-ai-instructions.ps1`、`scripts/agent-artifact-remediation.psm1`：manifest protection、tracked reserved artifact 自癒、local ignore、recovery evidence 與 rollback。
 - `scripts/ai-instructions-rollout.psm1`、`scripts/invoke-ai-instructions-rollout.ps1`：fixed-drive Repository discovery、逐 Repo bootstrap、post-scan 與結構化 rollout report。
 - `scripts/cleanup-ai-instructions-pollution.ps1`：舊 runtime 使用的明確授權 tracked pollution 診斷／cleanup。
-- `catalog/`：schemas、examples、Catalog、source pins 與 Lock。
+- `catalog/`：schemas、examples、Catalog、[來源 pins](catalog/skills-catalog.sources.json) 與 [production Lock](catalog/skills-catalog-lock.json)。
 - `tests/`：PowerShell 7 Pester suites；目前 required CI 的實際平台範圍如上所述。
