@@ -610,7 +610,9 @@ Production smoke 會用目前 clean pinned commit 安裝 temporary Codex Home，
 
 既有 runbook 的 `.\scripts\test-production-cutover.ps1` 仍保留為相容入口，並轉交同一份 SYP-101 smoke。
 
-Required CI 仍只在 Windows 最新穩定 PowerShell 7 執行 regression、production lock 與 production smoke；一般 pull request 只執行 Windows Core 與 Windows Install Smoke，另有 workflow_dispatch 手動三平台診斷 workflow，且其結果不代表三平台 required 驗證。
+自動 CI 回報 `Windows Core` 與 `Windows Install Smoke`（Windows）、`Linux Core`（Linux）和 `macOS Core`（macOS）。必要檢查以當期受保護 `main` 的生效 ruleset 為準。
+以 `main` 為目標的 pull request（包括只改 README）會在 PR head 的 `Production lock check` 回報 SYP86 的受保護基準判定。`Windows Install Smoke` 使用測試合併提交內的驗證器，對 PR head 的 Lock 執行自測。
+另有透過 `workflow_dispatch` 執行的手動三平台診斷，供排查使用。其結果不代表三平台 required 驗證。
 
 ## 授權
 
