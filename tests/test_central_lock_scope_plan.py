@@ -73,7 +73,7 @@ def production_workflow_entries(test):
         step_text = re.search(rf"(?ms)^      - name: {step}\n(.*?)(?=^      - |\Z)", raw)[1]
         test.assertNotRegex(step_text, r"(?m)^        if:")
         if workflow == INSTALL_SMOKE:
-            test.assertIn("& ./scripts/update-skills-catalog-lock.ps1 -Check\n", step_text)
+            test.assertIn("& ./scripts/update-skills-catalog-lock.ps1 -Check -SmokeCheck\n", step_text)
             test.assertNotIn("Stage protected lock validator", raw)
         else:
             test.assertIn("workflow_dispatch:\n    inputs:\n      candidate_sha:", raw)
@@ -451,6 +451,66 @@ class ScopePlan(unittest.TestCase):
         self.generate("-Check", committed=True)
         self.protect(v4)
         self.generate("-Check", committed=True, error="legacy-downgrade")
+
+    # Scenario: A plain committed check runs with inherited CI push metadata.
+    # Purpose: A local check always binds to current protected main.
+    def test_InterT67_keeps_current_protected_base_with_inherited_ci_metadata(self):
+        lock = self.base_lock.read_bytes()
+        candidate = self.snapshot_commit(self.selected, lock, readme="candidate fixture\n")
+        current = self.snapshot_commit(self.selected, lock, readme="protected main fixture\n")
+        self.protect(current)
+        self.git("checkout", "-q", "-f", "--detach", candidate)
+        env = {name: value for name, value in os.environ.items() if not name.startswith("GITHUB_")}
+        env.update(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="push")
+        cases = (
+            ("inherited CI metadata", ("-Check",), "refs/heads/main"),
+            ("legacy branch smoke", ("-Check", "-SmokeCheck"), "refs/heads/syp-101"),
+        )
+        for label, switches, ref in cases:
+            with self.subTest(case=label):
+                message = self.generate(*switches, committed=True, env={**env, "GITHUB_REF": ref})
+                self.assertIn(f"lockSourceCommit={current} ", message)
+                self.assertIn(f"candidateCommit={candidate} ", message)
+
+    # Scenario: A committed candidate changes a row using a plan bound to the previous main.
+    # Purpose: Local checks use current main and reject the stale plan even with an event hint.
+    def test_InterT67_rejects_a_plan_for_the_previous_protected_tip(self):
+        previous = self.initialize()
+        initial_lock = self.base_lock.read_bytes()
+        self.quarantine()
+        stale_plan = self.plan
+        current = self.snapshot_commit(previous, initial_lock, readme="current main fixture\n")
+        proposed = json.loads(initial_lock)
+        proposed["consumerCi"]["repositories"]["11"]["status"] = "quarantined"
+        candidate = self.snapshot_commit(current, encode(proposed), plan=stale_plan)
+        self.protect(current)
+
+        # Observe the actual validation base. The fake event route fails if selected.
+        fixture_bridge = self.repo / BRIDGE
+        source = fixture_bridge.read_text(encoding="utf-8")
+        validation = "    plan = applicable_plan(raw_plan, baseline.commit)\n"
+        event_route = "def workflow_endpoints(repo, checkout, explicit_candidate, authority):\n"
+        self.assertIn(validation, source)
+        self.assertIn(event_route, source)
+        source = source.replace(validation, '    print(f"fixtureBase={baseline.commit}")\n' + validation, 1)
+        source = source.replace(
+            event_route,
+            event_route + '    if os.environ.get("W20_FIXTURE_EVENT_BASE"):\n'
+            '        raise Rejected("fixture-event-route-selected")\n',
+            1,
+        )
+        fixture_bridge.write_text(source, encoding="utf-8")
+
+        env = {name: value for name, value in os.environ.items()
+               if not name.startswith("GITHUB_") and name != "W20_FIXTURE_EVENT_BASE"}
+        hinted_env = {**env, "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push",
+                      "GITHUB_REF": "refs/heads/main", "W20_FIXTURE_EVENT_BASE": previous}
+        for label, check_env in (("no event", env), ("untrusted event hint", hinted_env)):
+            with self.subTest(case=label):
+                self.assertEqual(self.git("rev-parse", "HEAD"), candidate)
+                result = self.invoke(self.repo / GENERATOR.relative_to(ROOT), "-Check", env=check_env)
+                message = self.assert_verdict(result, "scope-plan-required")
+                self.assertEqual(re.findall(r"(?m)^fixtureBase=(\w+)\r?$", message), [current])
 
     # Scenario: Committed and working snapshots disagree about each validator input in turn.
     # Purpose: A dirty working tree cannot mask invalid committed Catalog, pins, or Lock bytes.

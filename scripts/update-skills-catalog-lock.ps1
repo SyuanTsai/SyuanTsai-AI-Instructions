@@ -10,7 +10,8 @@ param(
     [switch] $WorkflowCheck,
     [switch] $CheckWorkingTree,
     [string] $BridgeRepositoryPath,
-    [string] $BridgePython = 'python'
+    [string] $BridgePython = 'python',
+    [switch] $SmokeCheck
 )
 
 Set-StrictMode -Version 2.0
@@ -27,7 +28,7 @@ if (!$CatalogPath) { $CatalogPath = Join-Path $BridgeRepositoryPath 'catalog/ski
 if (!$OutputPath) { $OutputPath = Join-Path $BridgeRepositoryPath 'catalog/skills-catalog-lock.json' }
 
 # Explicit archives can prepare a legacy Lock. The protected check still validates committed data separately.
-if ($SourceArchivePaths.Count -gt 0 -and !($Check -or $WorkflowCheck -or $CheckWorkingTree -or $CandidateCommit -or $BaseLockPath)) {
+if ($SourceArchivePaths.Count -gt 0 -and !($Check -or $WorkflowCheck -or $SmokeCheck -or $CheckWorkingTree -or $CandidateCommit -or $BaseLockPath)) {
     if (!$SourcePinsPath) { $SourcePinsPath = Join-Path $BridgeRepositoryPath 'catalog/skills-catalog.sources.json' }
     & (Join-Path $scriptRoot 'Build-SkillsCatalogPayload.ps1') -CatalogPath $CatalogPath `
         -SourcePinsPath $SourcePinsPath -OutputPath $OutputPath -SourceArchivePaths $SourceArchivePaths
@@ -48,6 +49,7 @@ if ($SourceArchivePaths.Count -gt 0) { $bridgeArguments += '--source-archive' }
 if ($explicitCatalog) { $bridgeArguments += '--explicit-catalog' }
 if ($explicitOutput) { $bridgeArguments += '--explicit-output-path' }
 if ($WorkflowCheck) { $bridgeArguments += '--workflow-check' }
+if ($SmokeCheck) { $bridgeArguments += '--smoke-check' }
 if ($Check) { $bridgeArguments += '--check' }
 if ($CheckWorkingTree) { $bridgeArguments += '--check-working-tree' }
 

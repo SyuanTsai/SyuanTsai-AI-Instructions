@@ -434,12 +434,15 @@ def workflow_endpoints(repo, checkout, explicit_candidate, authority):
     return event_base, candidate
 
 
-def smoke_workflow_check():
+def smoke_uses_event_endpoints():
     event = os.environ.get("GITHUB_EVENT_NAME")
-    return os.environ.get("GITHUB_ACTIONS") == "true" and (
-        event in ("pull_request", "workflow_dispatch")
-        or (event == "push" and os.environ.get("GITHUB_REF") == "refs/heads/main")
-    )
+    ref = os.environ.get("GITHUB_REF")
+    require(os.environ.get("GITHUB_ACTIONS") == "true", "invalid-smoke-check-event")
+    if event == "push" and ref == "refs/heads/syp-101":
+        return False
+    require(event in ("pull_request", "workflow_dispatch") or (event == "push" and ref == "refs/heads/main"),
+            "invalid-smoke-check-event")
+    return True
 
 
 def committed_snapshot(repo, commit, *, protected=False):
@@ -477,10 +480,11 @@ def run(args):
     require(not args.check_working_tree or args.check, "working-tree-check-requires-check")
     committed = args.check and not (args.check_working_tree or args.explicit_output_path)
     require(not args.workflow_check or committed, "workflow-check-requires-commit")
+    require(not args.smoke_check or (committed and not args.workflow_check), "invalid-smoke-check-mode")
     require(not committed or not (args.explicit_catalog or args.source_pins), "committed-check-reads-head")
     require(committed or args.candidate_commit is None, "candidate-commit-requires-committed-check")
     checkout = resolve_commit(repo, "HEAD", "candidate-commit-unavailable")
-    if args.workflow_check or (committed and smoke_workflow_check()):
+    if args.workflow_check or (args.smoke_check and smoke_uses_event_endpoints()):
         base, head = workflow_endpoints(repo, checkout, args.candidate_commit, args.workflow_check)
     else:
         base = protected_tip(repo)
@@ -515,7 +519,7 @@ def main():
     parser.add_argument("--candidate-commit")
     parser.add_argument("--powershell", default="pwsh")
     parser.add_argument("--source-archive", action="store_true")
-    for name in ("workflow-check", "explicit-output-path", "explicit-catalog", "check", "check-working-tree"):
+    for name in ("workflow-check", "smoke-check", "explicit-output-path", "explicit-catalog", "check", "check-working-tree"):
         parser.add_argument(f"--{name}", action="store_true")
     try:
         run(parser.parse_args())
