@@ -105,6 +105,66 @@ Describe 'SYP353 preparation process and private-root delegation' {
     }
 }
 
+Describe 'Preparation process ownership receipt schema' {
+    BeforeAll {
+        $schemaPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'docs/standards/schemas/validation-security-gate-v1.schema.json'
+        $schema = Get-Content -LiteralPath $schemaPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $receiptSchema = $schema.'$defs'.preparationProcessOwnership | ConvertTo-Json -Depth 30
+    }
+
+    BeforeEach {
+        $nomination = @{
+            Sequence = 1; CensusGeneration = 2; Stage = 'nominated'; Result = 'root-group'
+            Pid = 456; StartIdentity = '7890'; ParentPid = 100; GroupId = 123; State = 'S'; AnchorPid = 123
+            Observed = @{ Pid = 123; StartIdentity = '12345'; ParentPid = 100; GroupId = 123; State = $null }
+            StatClassification = $null; StatErrno = $null; PidfdOpenErrno = $null; PidfdProbeErrno = $null
+            WaitBinding = $null; WaitResult = $null; WaitPid = $null; WaitErrno = $null; WaitSiCode = $null; WaitStatus = $null
+        }
+        $linuxLimitations = @('group-signal-external-reaper-race')
+        $receipt = @{
+            schemaVersion = 1; commandPath = '/example/bin/pwsh'; resolvedCommandPath = '/example/bin/pwsh'
+            pid = 123; startIdentity = '12345'; isolation = 'linux-process-group-subreaper'
+            isolationCapability = 'cooperative'
+            limitations = @('same-account-adversarial-writer-out-of-scope', 'no-filesystem-isolation') + $linuxLimitations
+            cleanup = @{
+                CleanedUp = $true; Isolation = 'linux-process-group-subreaper'; Limitations = $linuxLimitations
+                Uncertainty = $null; SignalsSent = 1; RemainingPids = @()
+                CaptureReadersStopped = $true; CaptureResourcesClosed = $true
+                UnixObservation = @{
+                    RootInventory = 'zombie'; ExitInventory = 'zombie'; WaitBinding = 'waitid-P_PIDFD'; ExitCodeSource = 'waitpid'
+                    WaitIdResult = 0; WaitIdPid = 123; WaitIdErrno = 0; WaitPidResult = 123; WaitPidErrno = 0
+                    KqueueExitStatus = $null; GroupProbeErrno = 0; RootReserved = $false
+                    InventoryComplete = $true; GroupSignalsSent = 1; CandidateEvents = @($nomination)
+                    CandidateEventsDropped = 0; CandidateCleanupWaitCensus = $null; CandidateCleanupWaitBinding = $null
+                    CandidateCleanupWaitResult = $null; CandidateCleanupWaitErrno = $null
+                }
+            }
+        }
+    }
+
+    # Scenario: Cleanup succeeds after a census nominates a candidate using the retained exited root.
+    # Purpose: Accept the null state of the reserved root in the nomination evidence.
+    It 'UnitT10_accepts_a_nomination_observing_an_exited_root_with_null_state' {
+        Test-Json -Json ($receipt | ConvertTo-Json -Depth 20) -Schema $receiptSchema | Should -BeTrue
+    }
+
+    # Scenario: A valid nomination receipt gains an unknown field or an invalid field value.
+    # Purpose: Keep both objects closed and preserve the event and observed field type constraints.
+    It 'UnitT20_rejects_invalid_nomination_evidence_<Case>' -TestCases @(
+        @{ Case = 'unknown_event_field'; Field = 'Unexpected'; Value = $true; Observed = $false }
+        @{ Case = 'unknown_observed_field'; Field = 'Unexpected'; Value = $true; Observed = $true }
+        @{ Case = 'wrong_event_pid_type'; Field = 'Pid'; Value = '456'; Observed = $false }
+        @{ Case = 'null_event_state'; Field = 'State'; Value = $null; Observed = $false }
+        @{ Case = 'wrong_observed_state_type'; Field = 'State'; Value = 1; Observed = $true }
+        @{ Case = 'empty_observed_state'; Field = 'State'; Value = ''; Observed = $true }
+    ) {
+        param($Case, $Field, $Value, $Observed)
+        $target = if ($Observed) { $nomination.Observed } else { $nomination }
+        $target[$Field] = $Value
+        Test-Json -Json ($receipt | ConvertTo-Json -Depth 20) -Schema $receiptSchema -ErrorAction SilentlyContinue | Should -BeFalse
+    }
+}
+
 Describe 'Platform setup directory durability close' {
     BeforeAll {
         Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts/platform-runtime.psd1') -Force
