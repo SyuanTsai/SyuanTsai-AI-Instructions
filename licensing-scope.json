@@ -1056,6 +1056,10 @@
       "license": "Apache-2.0"
     },
     {
+      "path": "scripts/skills-catalog-lock-bridge.py",
+      "license": "Apache-2.0"
+    },
+    {
       "path": "scripts/Assert-UnixCoreAggregate.ps1",
       "license": "Apache-2.0"
     },
@@ -1981,6 +1985,10 @@
     },
     {
       "path": "tests/test_central_lock.py",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "tests/test_central_lock_scope_plan.py",
       "license": "Apache-2.0"
     }
   ]
