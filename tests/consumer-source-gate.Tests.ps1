@@ -4087,3 +4087,114 @@ Describe 'Authority-owned consumer source gate' -Tag 'SYP827-parameterized-pair'
         Export-F3Observation $pairRoot
     }
 }
+
+
+Describe 'Authority-owned consumer source gate' -Tag 'SYP827-fix5' {
+    BeforeAll {
+        . $script:ConsumerSourceFixtureSetup
+        function Get-F5CanonicalEquality([string]$Site) {
+            # Extract only the real final comparison; operands below stay ordinary in-memory text.
+            $source=Get-Content -LiteralPath $script:GateModule -Raw
+            $old,$new=switch($Site){
+                'physical' {@('$items[0].Name-cne$name','[string]::Equals($items[0].Name,$name,[StringComparison]::Ordinal)')}
+                'tree' {@('$path-cne$protected','[string]::Equals($path,$protected,[StringComparison]::Ordinal)')}
+                'content' {@('$expected.Replace("`r`n","`n")-cne$actual.Replace("`r`n","`n")','[string]::Equals($expected.Replace("`r`n","`n"),$actual.Replace("`r`n","`n"),[StringComparison]::Ordinal)')}
+                default {throw 'Unknown comparison site.'}
+            }
+            if($source.Contains($new,[StringComparison]::Ordinal)){$expression=$new;$negate=$false}
+            elseif($source.Contains($old,[StringComparison]::Ordinal)){$expression=$old;$negate=$true}
+            else{throw "Actual comparison site not found: $Site"}
+            switch($Site){
+                'physical' {$expression=$expression.Replace('$items[0].Name','$left').Replace('$name','$right')}
+                'tree' {$expression=$expression.Replace('$path','$left').Replace('$protected','$right')}
+                'content' {$expression=$expression.Replace('$expected','$left').Replace('$actual','$right')}
+            }
+            [pscustomobject]@{Expression=[scriptblock]::Create($expression);Negate=$negate}
+        }
+        function Test-F5Equality($Comparison,[string]$Left,[string]$Right) {
+            $value=& $Comparison.Expression
+            if($Comparison.Negate){return -not$value}
+            [bool]$value
+        }
+    }
+
+    # Scenario: Ordinary prose is compared at each actual canonical acceptance expression.
+    # Purpose: Require code-point equality without constructing paths, receipts or gate inputs.
+    It 'UnitT58_canonical_ordinal_<site>_<condition>' -TestCases @(
+        @{site='physical';condition='same'},@{site='physical';condition='case'},@{site='physical';condition='composition'},
+        @{site='tree';condition='same'},@{site='tree';condition='case'},@{site='tree';condition='composition'},
+        @{site='content';condition='same'},@{site='content';condition='case'},@{site='content';condition='composition'}
+    ) {
+        param($site,$condition)
+        # Given: Normal text only; Unicode variants never enter the filesystem or version interface.
+        $left='Summer reading';$right=$left;$expected=$true
+        if($condition-eq'case'){$right='summer reading';$expected=$false}
+        if($condition-eq'composition'){$left="Caf$([char]0x00e9) reading";$right="Cafe$([char]0x0301) reading";$expected=$false}
+        $comparison=Get-F5CanonicalEquality $site
+        # When / Then: Evaluate the real final comparison, with only operands substituted in memory.
+        (Test-F5Equality $comparison $left $right)|Should Be $expected
+    }
+
+    # Scenario: Only the established CRLF-to-LF exception applies to ordinary content.
+    # Purpose: Preserve matching lines while rejecting the existing lone-CR precondition.
+    It 'UnitT59_preserves_content_newline_<condition>' -TestCases @(
+        @{condition='crlf-lf'},@{condition='lf-lf'},@{condition='lone-cr'}
+    ) {
+        param($condition)
+        # Given: No checkout or protected filename is created by this semantic unit.
+        $left="First line`nSecond line`n";$right=$left;$expected=$true
+        if($condition-eq'crlf-lf'){$right=$left.Replace("`n","`r`n")}
+        if($condition-eq'lone-cr'){$right="First line`rSecond line`n";$expected=$false}
+        $comparison=Get-F5CanonicalEquality content
+        # When / Then: The original lone-CR guard remains present and precedes final equality.
+        $source=Get-Content -LiteralPath $script:GateModule -Raw
+        $source.Contains('$expected-match''\r(?!\n)''-or$actual-match''\r(?!\n)''-or',[StringComparison]::Ordinal)|Should Be $true
+        $accepted=($left-notmatch'\r(?!\n)'-and$right-notmatch'\r(?!\n)'-and(Test-F5Equality $comparison $left $right))
+        $accepted|Should Be $expected
+    }
+
+    # Scenario: The five existing version-binding sites must use explicit Ordinal equality.
+    # Purpose: White-box comparison contracts; these are static assertions, not receipt/entry proof.
+    It 'UnitT60_version_ordinal_contract_<site>' -TestCases @(
+        @{site='receipt';fragments=@('[string]::Equals([string]$receipt.resolvedVersion,$Version,[StringComparison]::Ordinal)')},
+        @{site='loaded';fragments=@('[string]::Equals([string]$loadedPester.Version,$PesterVersion,[StringComparison]::Ordinal)')},
+        @{site='discovery';fragments=@('[string]::Equals($PesterVersion,''6.2.0'',[StringComparison]::Ordinal)','[string]::Equals($PesterVersion,''6.3.0'',[StringComparison]::Ordinal)','[string]::Equals([string]$PesterModule.Version,$PesterVersion,[StringComparison]::Ordinal)')},
+        @{site='api';fragments=@('[string]::Equals($PesterVersion,''6.3.0'',[StringComparison]::Ordinal)')},
+        @{site='parameter';fragments=@('[string]::Equals($PesterVersion,''6.2.0'',[StringComparison]::Ordinal)','[string]::Equals($PesterVersion,''6.3.0'',[StringComparison]::Ordinal)')}
+    ) {
+        param($site,$fragments)
+        # Given: Parse the real script; limit the assertion to the specified function or binder.
+        $tokens=$null;$errors=$null
+        $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepositoryRoot 'scripts/consumer/Invoke-ConsumerRepositoryCheck.ps1'),[ref]$tokens,[ref]$errors)
+        @($errors).Count|Should Be 0
+        $functionName=switch($site){'receipt'{'Assert-PesterClosure'}'loaded'{'Invoke-VerifiedConsumerPester'}'discovery'{'Get-ConsumerPesterDiscoveryExpandedPath'}'api'{'Get-ConsumerPesterDiscoveryExpandedPath'}}
+        $text=if($site-eq'parameter'){$ast.Extent.Text.Substring($ast.Extent.Text.IndexOf("if (`$PSBoundParameters.ContainsKey('PesterVersion')"))}else{
+            @($ast.FindAll({param($node)$node-is[Management.Automation.Language.FunctionDefinitionAst]-and$node.Name-ceq$functionName},$true))[0].Extent.Text
+        }
+        if($site-cin@('discovery','api')){
+            $functionAst=@($ast.FindAll({param($node)$node-is[Management.Automation.Language.FunctionDefinitionAst]-and$node.Name-ceq$functionName},$true))[0]
+            $conditions=@($functionAst.FindAll({param($node)$node-is[Management.Automation.Language.IfStatementAst]-and$node.Clauses[0].Item1.Extent.Text.Contains("'6.3.0'",[StringComparison]::Ordinal)},$true))
+            $selected=if($site-eq'discovery'){$conditions[0]}else{$conditions[-1]}
+            $text=$selected.Clauses[0].Item1.Extent.Text
+        }
+        # When / Then: Exact version comparison must state Ordinal at every scoped call site.
+        foreach($fragment in $fragments){$text.Contains($fragment,[StringComparison]::Ordinal)|Should Be $true}
+    }
+
+    # Scenario: Ordinary legal versions remain exact; unsupported, absent or other legal versions differ.
+    # Purpose: ASCII characterization only; the static contracts above supply version-gate Red.
+    It 'UnitT61_exact_version_characterization_<label>' -TestCases @(
+        @{label='620';left='6.2.0';right='6.2.0';expected=$true},
+        @{label='630';left='6.3.0';right='6.3.0';expected=$true},
+        @{label='other';left='6.4.0';right='6.2.0';expected=$false},
+        @{label='missing';left='';right='6.2.0';expected=$false},
+        @{label='620-630';left='6.2.0';right='6.3.0';expected=$false},
+        @{label='630-620';left='6.3.0';right='6.2.0';expected=$false},
+        @{label='missing-630';left='';right='6.3.0';expected=$false}
+    ) {
+        param($label,$left,$right,$expected)
+        # Given / When / Then: Normal versions exercise the shared equality semantics in memory.
+        [string]::Equals($left,$right,[StringComparison]::Ordinal)|Should Be $expected
+        (-not($left-cne$right))|Should Be $expected
+    }
+}

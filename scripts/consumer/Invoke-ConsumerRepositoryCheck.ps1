@@ -69,7 +69,7 @@ function Assert-PesterClosure([string]$WorkRoot,[string]$ReceiptSha256,[string]$
     ) { throw 'Verified Pester receipt changed.' }
     $receipt=Read-ConsumerJson $receiptPath
     if (
-        [string]$receipt.toolName -cne 'pester' -or [string]$receipt.resolvedVersion -cne $Version -or
+        [string]$receipt.toolName -cne 'pester' -or -not [string]::Equals([string]$receipt.resolvedVersion,$Version,[StringComparison]::Ordinal) -or
         [string]$receipt.identityKind -cne 'approved-payload-and-installed-closure' -or
         -not [bool]$receipt.frozenForRun -or $receipt.dependencyClosure -isnot [array] -or
         @($receipt.dependencyClosure).Count -lt 1
@@ -186,7 +186,7 @@ function Assert-ConsumerPesterWorkerDirectory([string]$Directory, [string]$RunRo
 function Invoke-VerifiedConsumerPester([string]$Path, [string]$Manifest, [switch]$DiscoveryOnly) {
     Import-Module -Name $Manifest -Force -ErrorAction Stop
     $loadedPester = Get-Module Pester | Select-Object -First 1
-    if ($null -eq $loadedPester -or [string]$loadedPester.Version -cne $PesterVersion) {
+    if ($null -eq $loadedPester -or -not [string]::Equals([string]$loadedPester.Version,$PesterVersion,[StringComparison]::Ordinal)) {
         throw "Verified runtime did not load Pester $PesterVersion."
     }
     $configuration = New-PesterConfiguration
@@ -209,7 +209,7 @@ function Get-ConsumerPesterContainerFiles($Result, [string]$TestRoot) {
 }
 
 function Get-ConsumerPesterDiscoveryExpandedPath($Test, [Management.Automation.PSModuleInfo]$PesterModule) {
-    if($PesterVersion-cnotin@('6.2.0','6.3.0')-or$null-eq$PesterModule-or[string]$PesterModule.Version-cne$PesterVersion){throw 'Discovery Pester module version differs from the bound version.'}
+    if((-not[string]::Equals($PesterVersion,'6.2.0',[StringComparison]::Ordinal)-and-not[string]::Equals($PesterVersion,'6.3.0',[StringComparison]::Ordinal))-or$null-eq$PesterModule-or-not[string]::Equals([string]$PesterModule.Version,$PesterVersion,[StringComparison]::Ordinal)){throw 'Discovery Pester module version differs from the bound version.'}
     if ($Test.ExpandedPath -notlike '*<*') { return $Test.ExpandedPath }
     # SkipRun 的名稱樣板只交給當次精確版本的 Pester API；保留本層優先的探索資料。
     # 6.3.0 使用原案例 session state，資料注入仍限既有祖先／本層資料。
@@ -245,7 +245,7 @@ function Get-ConsumerPesterDiscoveryExpandedPath($Test, [Management.Automation.P
                     if($key-and-not$dataContext.ContainsKey($key)){throw 'Discovery template is missing required data.'}
                 }
                 $arguments=@($name,$dataContext['_'])
-                if($PesterVersion-eq'6.3.0'){
+                if([string]::Equals($PesterVersion,'6.3.0',[StringComparison]::Ordinal)){
                     if($null-eq${function:Expand-NameFromData}-or$null-eq${function:Format-NicelyForTemplate}){throw 'Discovery expansion API is missing for Pester 6.3.0.'}
                     $state=$script:ScriptBlockSessionStateInternalProperty.GetValue($node.ScriptBlock,$null)
                     if($null-eq$state){throw 'Discovery expansion is missing the original script session state.'}
@@ -572,7 +572,7 @@ try {
             throw "Repository check $name must be a lowercase SHA-256 value."
         }
     }
-    if ($PSBoundParameters.ContainsKey('PesterVersion') -and $PesterVersion -cnotin @('6.2.0','6.3.0')) {
+    if ($PSBoundParameters.ContainsKey('PesterVersion') -and (-not [string]::Equals($PesterVersion,'6.2.0',[StringComparison]::Ordinal) -and -not [string]::Equals($PesterVersion,'6.3.0',[StringComparison]::Ordinal))) {
         throw 'Repository check PesterVersion must be an exact supported version (6.2.0 or 6.3.0).'
     }
     if($Mode -cin @('pester','pester-file')){

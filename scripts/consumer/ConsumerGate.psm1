@@ -1017,7 +1017,7 @@ function Get-GateProtectedPhysicalFile([string]$Root,[string]$Path) {
             (ConvertTo-GateProtectedPathKey $_.Name)-ceq$key
         })
         if($items.Count-eq0){return $null}
-        if($items.Count-ne1-or$items[0].Name-cne$name){Throw-GateResult FAILED "Noncanonical protected path: $Path"}
+        if($items.Count-ne1-or-not[string]::Equals($items[0].Name,$name,[StringComparison]::Ordinal)){Throw-GateResult FAILED "Noncanonical protected path: $Path"}
         $current=$items[0]
         if(($current.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0-or$null-ne$current.LinkType-or
             ($index-lt$parts.Count-1-and-not$current.PSIsContainer)-or($index-eq$parts.Count-1-and$current.PSIsContainer)){
@@ -1050,7 +1050,7 @@ function Get-GateProtectedSnapshot([string]$Root,[string]$Revision) {
             $protectedKey=ConvertTo-GateProtectedPathKey $protected
             if($key-ceq$protectedKey-or$key.StartsWith($protectedKey+'/',[StringComparison]::Ordinal)-or
                 $key.StartsWith($protectedKey+':',[StringComparison]::Ordinal)){
-                if($path-cne$protected-or$type-cne'blob'-or$mode-cnotin@('100644','100755')-or$entries.ContainsKey($protected)){
+                if(-not[string]::Equals($path,$protected,[StringComparison]::Ordinal)-or$type-cne'blob'-or$mode-cnotin@('100644','100755')-or$entries.ContainsKey($protected)){
                     Throw-GateResult FAILED "Noncanonical protected tree path: $protected"
                 }
                 $entries[$protected]=$oid
@@ -1070,7 +1070,7 @@ function Get-GateProtectedSnapshot([string]$Root,[string]$Revision) {
             $encoding=[Text.UTF8Encoding]::new($false,$true)
             $expected=$encoding.GetString($blob);$actual=$encoding.GetString([IO.File]::ReadAllBytes($file.FullName))
         }catch{Throw-GateResult FAILED "Protected file is not valid UTF-8: $path"}
-        if($expected-match'\r(?!\n)'-or$actual-match'\r(?!\n)'-or$expected.Replace("`r`n","`n")-cne$actual.Replace("`r`n","`n")){
+        if($expected-match'\r(?!\n)'-or$actual-match'\r(?!\n)'-or-not[string]::Equals($expected.Replace("`r`n","`n"),$actual.Replace("`r`n","`n"),[StringComparison]::Ordinal)){
             Throw-GateResult FAILED "Protected checkout differs from tree: $path"
         }
     }
