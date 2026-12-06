@@ -56,6 +56,12 @@ Conformance evidence **MUST** 記錄 `standardVersion`、authority repository、
 
 Reader、工具與准入 entrypoint **MUST** 遵循 [中央 Lock consumer 介面](../../consumer/README.md)。Authority **MUST** 支援受管 consumer base 仍在使用的介面，並保留介面退役與替代版本的證據。尚未切換的 repository 適用其受保護舊版本。歷史 `consumer-gate-v1` 的 `retiredInterfaces` 契約由原介面保留。
 
+#### 受保護舊版相容入口
+
+`Invoke-ConsumerSourceGate.ps1` 的 `consumer-gate-v1` Prepare **MAY** 支援尚未採用 Lock 的受保護 base，但 **MUST** 由中央 legacy manifest 的唯一 ready repository identity、protected workflow 提供的 event repository、原 adapter 驗證並綁定的 revisions 及兩端 Git tree 共同決定；不得由 candidate 設定或環境旗標啟用。此相容範圍只涵蓋 `skill-darktide-translate`（`https://github.com/SyuanTsai/Skill-Darktide-Translate.git`）的既有 `pull_request_target` 與 protected-main `push`。兩端 **MUST** 具備有效 config、原 pin 與 bootstrap；workflow blob **MUST** 為 `bc1afe594b56f3b5596f506ac8837210f6e7d4c8`，bootstrap blob **MUST** 為 `e80870b957630da49be493b5f3f3fe71e76cb40a`，且兩端各自與其受綁定 snapshot 一致。兩端 workflow 目錄 **MUST** 僅含 canonical `consumer-gate.yml`。原 adapter 的 pin schema、官方來源及 main 可達性驗證維持，正常 repin 不要求兩端 pin commit 相同。
+
+兩端 Lock reader、workflow、binding 三檔 **MUST** 同時真正缺席，才可進入舊版路徑；Lock 入口則 **MUST** 同時具備三檔，並維持 reader、admission、C04、Repo ID、App、事件及發布前重核。混合或無法證明的狀態 **MUST** 在工具準備前阻擋，包括部分存在、兩端不同世代、Lock 入口雙缺、舊版入口出現 Lock 資料、完成 Lock 切換卻殘留舊 pin／bootstrap、非 canonical 名稱或型態、連結、Git 查詢失敗，以及 tree／工作樹不一致。歷史 `TransitionFromLegacy` 不得啟用此相容路徑；本範圍不處理首次 adoption。
+
 ### 3.3 Effective scope
 
 本 normative authority 的 conformance regression **MUST** 與 Standard v1 的 normative change 在同一 PR 建立或更新；Standard 本身不得依賴未來 migration task 才獲得最基本的 regression protection。
@@ -69,6 +75,8 @@ Source repositories 在宣稱 Standard v1 conformant 前 **MUST** 實作本標�
 跨 repository 共用的平台抽象——路徑安全、程序隔離、鎖、PowerShell runtime 取得與 Pester 準備——**MUST** 由本 Repository（AI-Instructions）提供，並透過第 3.2 節選定的中央工具提交與完整 inventory/hash 分發。各 repository **MUST** 使用該共用模組與契約，**MUST NOT** 各自發展不相容的版本；host adapter 只綁定平台能力與參數。
 
 Consumer source CI 的工具準備、PowerShell 與 Pester runtime、完整性檢查、case identity、證據及 aggregate 驗證 **MUST** 由中央 Lock 選定提交的 `consumer/central-lock-check.py` 與既有中央驗證器提供；source repository **MUST NOT** 保有這些流程的本地副本。Repository-specific 檢查只能由 `config/consumer-gate.json` 的 `repositoryChecks` 宣告，並 **MUST** 涵蓋 `consumer/legacy-migration.json` 對該 repository 列出的全部 `requiredRepositoryChecks`。
+
+第 3.2 節的受保護舊版入口與已採用 Lock 的入口 **MUST** 使用共同正式 resolver 與核准的 Pester payload，保留完整 closure、靜態 manifest、frozen tool/runtime receipt、精確 manifest 匯入、清理及既有報告／三平台 aggregate 綁定。相容分流只決定受保護檔案世代，**MUST NOT** 放寬工具信任、例外 shrink-only、manifest closure、repository checks、憑證時點或 required contexts。
 
 ### 3.5 Upstream interoperability boundary
 

@@ -66,6 +66,18 @@ Describe 'SYP258 explicit source validation contract' {
 }
 
 Describe 'Central Lock consumer workflow contract' {
+    # Scenario: Only the historical Prepare passes protected event identity into compatibility selection.
+    # Purpose: Lock callers keep the default strict route and existing workflows/credentials remain unchanged.
+    It 'UnitT980_scopes_compatibility_to_the_historical_prepare_entry' {
+        # Given
+        $root=Split-Path -Parent $PSScriptRoot
+        $legacy=Get-Content -Raw (Join-Path $root 'scripts/consumer/Invoke-ConsumerSourceGate.ps1')
+        $lock=Get-Content -Raw (Join-Path $root 'scripts/consumer/Invoke-CentralLockCheck.ps1')
+        # When / Then
+        $legacy|Should Match '\(\[bool\]\$TransitionFromLegacy\)\s+\$true\s+\$eventRepository\s+\(\[string\]\$binding.triggerEvent\)'
+        $lock|Should Not Match 'AllowLegacy|LegacyCompatibility|\$true\s+\$repository'
+        $legacy.IndexOf('Assert-GateProtectedFilesWithExceptionShrinkOnly')|Should BeLessThan ($legacy.IndexOf('[void](Invoke-GateCredentialScopedPreparation'))
+    }
     # Scenario: The template validates three platforms and uses isolated workflows to aggregate and report.
     # Purpose: Preserve the established contexts and withhold success whenever live central admission fails.
     It 'UnitT990_binds_platform_legs_and_reauthorizes_before_report' {

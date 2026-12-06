@@ -998,9 +998,145 @@ function Test-GateTrackedBlobsEqual([string]$LeftRoot,[string]$LeftRevision,[str
     $null-ne$leftOid-and$null-ne$rightOid-and$leftOid-ceq$rightOid
 }
 
+function ConvertTo-GateProtectedPathKey([string]$Path) {
+    (($Path.Replace('\','/').Normalize([Text.NormalizationForm]::FormKC).Split('/') | ForEach-Object {
+        $_.TrimEnd([char[]]@(' ','.')).ToLowerInvariant()
+    }) -join '/')
+}
+
+function Get-GateProtectedPhysicalFile([string]$Root,[string]$Path) {
+    $current=Get-Item -LiteralPath $Root -Force -ErrorAction Stop
+    if(-not$current.PSIsContainer-or($current.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0-or$null-ne$current.LinkType){
+        Throw-GateResult FAILED 'Protected snapshot root must be a physical directory.'
+    }
+    $parts=$Path.Split('/')
+    for($index=0;$index-lt$parts.Count;$index++){
+        $name=$parts[$index];$key=ConvertTo-GateProtectedPathKey $name
+        # Enumerating the parent also detects dangling links and case/normalization aliases.
+        $items=@(Get-ChildItem -LiteralPath $current.FullName -Force -ErrorAction Stop|Where-Object{
+            (ConvertTo-GateProtectedPathKey $_.Name)-ceq$key
+        })
+        if($items.Count-eq0){return $null}
+        if($items.Count-ne1-or$items[0].Name-cne$name){Throw-GateResult FAILED "Noncanonical protected path: $Path"}
+        $current=$items[0]
+        if(($current.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0-or$null-ne$current.LinkType-or
+            ($index-lt$parts.Count-1-and-not$current.PSIsContainer)-or($index-eq$parts.Count-1-and$current.PSIsContainer)){
+            Throw-GateResult FAILED "Protected path has an invalid type: $Path"
+        }
+    }
+    $current
+}
+
+function Get-GateProtectedSnapshot([string]$Root,[string]$Revision) {
+    if($Revision-cnotmatch'\A[0-9a-f]{40}\z'){Throw-GateResult INVALID 'Protected snapshot revision is invalid.'}
+    $paths=@('scripts/central_lock.py','.github/workflows/central-lock.yml','config/central-lock-binding.json',
+        'scripts/Invoke-PinnedAuthority.ps1','config/authority-pin.json','.github/workflows/consumer-gate.yml','config/consumer-gate.json')
+    [byte[]]$bytes=Invoke-GateGitBytes $Root @('ls-tree','-r','-z','--full-tree',$Revision)
+    try{$text=[Text.UTF8Encoding]::new($false,$true).GetString($bytes)}catch{Throw-GateResult FAILED 'Protected tree is not valid UTF-8.'}
+    if($bytes.Length-gt0-and$bytes[-1]-ne0){Throw-GateResult FAILED 'Protected tree query is incomplete.'}
+    $entries=@{}
+    $workflows=[Collections.Generic.List[string]]::new()
+    foreach($record in @($text.Split([char]0)|Where-Object{$_-cne''})){
+        if($record-cnotmatch'\A(?<mode>[0-9]{6}) (?<type>[^ ]+) (?<oid>[0-9a-f]{40})\t(?<path>.+)\z'){
+            Throw-GateResult FAILED 'Protected tree contains an invalid record.'
+        }
+        $path=[string]$Matches.path;$mode=[string]$Matches.mode;$type=[string]$Matches.type;$oid=[string]$Matches.oid
+        $key=ConvertTo-GateProtectedPathKey $path
+        if($key.StartsWith('.github/workflows/',[StringComparison]::Ordinal)){
+            if(-not$path.StartsWith('.github/workflows/',[StringComparison]::Ordinal)){Throw-GateResult FAILED 'Noncanonical workflow directory.'}
+            $workflows.Add($path)
+        }
+        foreach($protected in $paths){
+            $protectedKey=ConvertTo-GateProtectedPathKey $protected
+            if($key-ceq$protectedKey-or$key.StartsWith($protectedKey+'/',[StringComparison]::Ordinal)-or
+                $key.StartsWith($protectedKey+':',[StringComparison]::Ordinal)){
+                if($path-cne$protected-or$type-cne'blob'-or$mode-cnotin@('100644','100755')-or$entries.ContainsKey($protected)){
+                    Throw-GateResult FAILED "Noncanonical protected tree path: $protected"
+                }
+                $entries[$protected]=$oid
+            }
+        }
+    }
+    foreach($path in $paths){
+        $file=Get-GateProtectedPhysicalFile $Root $path
+        if(-not$entries.ContainsKey($path)){
+            if($null-ne$file){Throw-GateResult FAILED "Protected checkout differs from tree: $path"}
+            $entries[$path]=$null
+            continue
+        }
+        if($null-eq$file){Throw-GateResult FAILED "Protected checkout is missing: $path"}
+        [byte[]]$blob=Invoke-GateGitBytes $Root @('cat-file','blob',[string]$entries[$path])
+        try{
+            $encoding=[Text.UTF8Encoding]::new($false,$true)
+            $expected=$encoding.GetString($blob);$actual=$encoding.GetString([IO.File]::ReadAllBytes($file.FullName))
+        }catch{Throw-GateResult FAILED "Protected file is not valid UTF-8: $path"}
+        if($expected-match'\r(?!\n)'-or$actual-match'\r(?!\n)'-or$expected.Replace("`r`n","`n")-cne$actual.Replace("`r`n","`n")){
+            Throw-GateResult FAILED "Protected checkout differs from tree: $path"
+        }
+    }
+    $entries['workflows']=$workflows.ToArray()
+    $entries
+}
+
+function Assert-GateProtectedWorkflowInventory([string]$Root,$Snapshot,[string[]]$Allowed) {
+    foreach($path in @($Snapshot.workflows)){
+        if($path-cnotin$Allowed){Throw-GateResult FAILED "Unexpected protected workflow: $path"}
+    }
+    $directory=Join-Path $Root '.github/workflows'
+    if(-not(Test-Path -LiteralPath $directory -PathType Container)){Throw-GateResult FAILED 'Protected workflow directory is missing.'}
+    foreach($item in @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop)){
+        $path='.github/workflows/'+$item.Name
+        if($path-cnotin$Allowed-or$item.PSIsContainer-or($item.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0-or$null-ne$item.LinkType-or
+            $null-eq$Snapshot[$path]){Throw-GateResult FAILED "Unexpected or nonregular workflow: $path"}
+    }
+}
+
 function Assert-GateProtectedFiles([string]$AuthorityRoot,[string]$BaseRoot,[string]$CandidateRoot,$ManifestEntry,
-    [string]$BaseRevision,[string]$CandidateRevision,[bool]$Transition) {
+    [string]$BaseRevision,[string]$CandidateRevision,[bool]$Transition,[bool]$LegacyCompatibility=$false,
+    [string]$EventRepository='',[string]$TriggerEvent='') {
     if ($Transition) { Throw-GateResult BLOCKED 'Historical conversion requires the archived authority commit.' }
+    $baseSnapshot=Get-GateProtectedSnapshot $BaseRoot $BaseRevision
+    $candidateSnapshot=Get-GateProtectedSnapshot $CandidateRoot $CandidateRevision
+    $lockPaths=@('scripts/central_lock.py','.github/workflows/central-lock.yml','config/central-lock-binding.json')
+    foreach($snapshot in @($baseSnapshot,$candidateSnapshot)){
+        $present=@($lockPaths|Where-Object{$null-ne$snapshot[$_]}).Count
+        if(($LegacyCompatibility-and$present-ne0)-or(-not$LegacyCompatibility-and$present-ne3)){
+            Throw-GateResult FAILED 'Protected snapshots must both use the entrypoint generation.'
+        }
+        if(-not$LegacyCompatibility-and($null-ne$snapshot['config/authority-pin.json']-or$null-ne$snapshot['scripts/Invoke-PinnedAuthority.ps1'])){
+            Throw-GateResult FAILED 'Completed Lock adoption must remove the historical pin and bootstrap.'
+        }
+    }
+    if($LegacyCompatibility){
+        $repository='https://github.com/SyuanTsai/Skill-Darktide-Translate.git'
+        if($TriggerEvent-cnotin@('pull_request_target','push')-or$EventRepository-cne$repository-or
+            [string]$ManifestEntry.id-cne'skill-darktide-translate'-or[string]$ManifestEntry.repository-cne$repository-or
+            [string]$ManifestEntry.status-cne'ready'){
+            Throw-GateResult INVALID 'Protected legacy compatibility identity or event is invalid.'
+        }
+        foreach($root in @($BaseRoot,$CandidateRoot)){
+            $validated=Assert-GateConfig $AuthorityRoot $root $EventRepository
+            if([string]$validated.ManifestEntry.id-cne'skill-darktide-translate'){Throw-GateResult INVALID 'Protected legacy config is not eligible.'}
+            $pin=Read-GateJson (Join-Path $root 'config/authority-pin.json') 'protected authority pin'
+            Assert-GateExactProperties $pin @('schemaVersion','repository','commit') 'protected authority pin'
+            if(($pin.schemaVersion-isnot[int]-and$pin.schemaVersion-isnot[long])-or$pin.schemaVersion-ne1-or
+                [string]$pin.repository-cne'https://github.com/SyuanTsai/SyuanTsai-AI-Instructions.git'-or
+                $pin.commit-isnot[string]-or$pin.commit-cnotmatch'\A[0-9a-f]{40}\z'){
+                Throw-GateResult INVALID 'Protected authority pin identity is invalid.'
+            }
+        }
+        foreach($snapshot in @($baseSnapshot,$candidateSnapshot)){
+            if($snapshot['scripts/Invoke-PinnedAuthority.ps1']-cne'e80870b957630da49be493b5f3f3fe71e76cb40a'-or
+                $snapshot['.github/workflows/consumer-gate.yml']-cne'bc1afe594b56f3b5596f506ac8837210f6e7d4c8'-or
+                $null-eq$snapshot['config/authority-pin.json']){
+                Throw-GateResult FAILED 'Protected legacy bootstrap, workflow or pin is not the reviewed configuration.'
+            }
+        }
+        Assert-GateProtectedWorkflowInventory $BaseRoot $baseSnapshot @('.github/workflows/consumer-gate.yml')
+        Assert-GateProtectedWorkflowInventory $CandidateRoot $candidateSnapshot @('.github/workflows/consumer-gate.yml')
+    }else{
+        Assert-GateProtectedWorkflowInventory $BaseRoot $baseSnapshot @('.github/workflows/central-lock.yml','.github/workflows/consumer-gate.yml')
+        Assert-GateProtectedWorkflowInventory $CandidateRoot $candidateSnapshot @('.github/workflows/central-lock.yml','.github/workflows/consumer-gate.yml')
     $templates = [ordered]@{
         'scripts/central_lock.py' = 'consumer/bootstrap/central_lock.py'
         '.github/workflows/central-lock.yml' = 'consumer/workflows/central-lock.yml'
@@ -1022,6 +1158,7 @@ function Assert-GateProtectedFiles([string]$AuthorityRoot,[string]$BaseRoot,[str
         if ($item.Name -ceq 'consumer-gate.yml' -and
             (Test-GateTrackedBlobsEqual $CandidateRoot $CandidateRevision $path $BaseRoot $BaseRevision $path)) { continue }
         Throw-GateResult FAILED "Unexpected or modified workflow: $($item.Name)"
+    }
     }
     foreach ($record in @($ManifestEntry.files)) {
         $path=[string]$record.path
@@ -1233,9 +1370,11 @@ function Test-GateExceptionPathInScope([string]$Path) {
         $comparisonKey.StartsWith($scope.BaselinePrefix,[StringComparison]::Ordinal)
 }
 function Assert-GateProtectedFilesWithExceptionShrinkOnly([string]$AuthorityRoot,[string]$BaseRoot,[string]$CandidateRoot,$ManifestEntry,
-    [string]$BaseRevision,[string]$CandidateRevision,[bool]$Transition) {
+    [string]$BaseRevision,[string]$CandidateRevision,[bool]$Transition,[bool]$LegacyCompatibility=$false,
+    [string]$EventRepository='',[string]$TriggerEvent='') {
     Assert-GateExceptionSetShrinkOnly $CandidateRoot $BaseRevision $CandidateRevision $AuthorityRoot
-    Assert-GateProtectedFiles $AuthorityRoot $BaseRoot $CandidateRoot $ManifestEntry $BaseRevision $CandidateRevision $Transition
+    Assert-GateProtectedFiles $AuthorityRoot $BaseRoot $CandidateRoot $ManifestEntry $BaseRevision $CandidateRevision $Transition `
+        $LegacyCompatibility $EventRepository $TriggerEvent
 }
 function ConvertTo-GateExceptionPathComparisonKey([string]$Path) {
     $Path.Normalize([Text.NormalizationForm]::FormKC).ToLowerInvariant()

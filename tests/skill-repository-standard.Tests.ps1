@@ -6833,6 +6833,16 @@ Describe 'SYP481 exact-fingerprint exception authority' {
 }
 
 Describe 'Consumer central Lock Standard contract' {
+    # Scenario: A protected base still uses the reviewed historical pin interface.
+    # Purpose: Authorize only bounded compatibility while retaining strict Lock admission and tool trust.
+    It 'UnitT979_defines_bounded_legacy_compatibility_without_Lock_fallback' {
+        # Given
+        $standard=Get-Content -Raw -Encoding UTF8 (Join-Path (Split-Path -Parent $PSScriptRoot) 'docs/standards/skill-repository-standard.md')
+        # When / Then
+        foreach($required in @('受保護舊版相容入口','兩端 Git tree','混合或無法證明的狀態','不得由 candidate 設定或環境旗標啟用','共同正式 resolver 與核准的 Pester payload','不處理首次 adoption')){
+            $standard.Contains($required)|Should -Be $true
+        }
+    }
     # Scenario: Standard selects an immutable tool using the protected central Lock and verified base identity.
     # Purpose: Bind conformance to commit/tree/inventory while requiring archive hash only when archive transport is used.
     It 'UnitT980_requires_verified_transport_and_central_lock_selection' {

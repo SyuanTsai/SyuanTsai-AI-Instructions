@@ -310,6 +310,290 @@ Describe 'Authority-owned consumer source gate' {
         }
     }
 
+    Context 'Bound legacy and Lock protected snapshots' {
+        BeforeAll {
+            function New-CompatibilitySnapshotFixture([string]$Name,[string]$Generation='legacy',
+                [string]$RepositoryId='skill-darktide-translate',[switch]$InvalidBaseConfig,[switch]$ProtectedBaseVariant,[switch]$PartialBaseLock,
+                [string]$BaseControllerDrift='') {
+                $parent=Join-Path $TestDrive $Name
+                $candidate=Join-Path $parent 'candidate'
+                $base=Join-Path $parent 'base'
+                $entry=Get-GateManifestEntry $script:RepositoryRoot $RepositoryId
+                $config=New-MinimalConsumerFixture $candidate $entry 'fixture-compatibility'
+                [void][IO.Directory]::CreateDirectory((Join-Path $candidate '.github/workflows'))
+                if($Generation-ceq'legacy'){
+                    # Published immutable bytes are test data, never an attestation or an executed bootstrap.
+                    $bootstrap=Invoke-SourceFixtureGitBytes $script:RepositoryRoot @('cat-file','blob','e80870b957630da49be493b5f3f3fe71e76cb40a')
+                    [IO.File]::WriteAllBytes((Join-Path $candidate 'scripts/Invoke-PinnedAuthority.ps1'),$bootstrap)
+                    $workflow=Invoke-SourceFixtureGitBytes $script:RepositoryRoot @('cat-file','blob','bc1afe594b56f3b5596f506ac8837210f6e7d4c8')
+                    [IO.File]::WriteAllBytes((Join-Path $candidate '.github/workflows/consumer-gate.yml'),$workflow)
+                    Write-FixtureJson (Join-Path $candidate 'config/authority-pin.json') ([ordered]@{schemaVersion=1;repository='https://github.com/SyuanTsai/SyuanTsai-AI-Instructions.git';commit=('a'*40)})
+                }elseif($Generation-ceq'lock'){
+                    Copy-Item (Join-Path $script:RepositoryRoot 'consumer/bootstrap/central_lock.py') (Join-Path $candidate 'scripts/central_lock.py')
+                    Copy-Item (Join-Path $script:RepositoryRoot 'consumer/workflows/central-lock.yml') (Join-Path $candidate '.github/workflows/central-lock.yml')
+                    # Synthetic binding bytes only: this fixture does not assert reader admission, C04 or App approval.
+                    Write-FixtureJson (Join-Path $candidate 'config/central-lock-binding.json') ([ordered]@{fixture='non-production'})
+                    if($ProtectedBaseVariant){[IO.File]::AppendAllText((Join-Path $candidate 'scripts/central_lock.py'),"`n# non-production protected-base fixture`n")}
+                    if($PartialBaseLock){Remove-Item -LiteralPath (Join-Path $candidate 'scripts/central_lock.py')}
+                }
+                if($InvalidBaseConfig){
+                    $invalid=Copy-FixtureValue $config;$invalid.sourceRepository='https://example.test/other.git'
+                    Write-FixtureJson (Join-Path $candidate 'config/consumer-gate.json') $invalid
+                }
+                if($BaseControllerDrift){
+                    $controllerPath=if($BaseControllerDrift-ceq'bootstrap'){'scripts/Invoke-PinnedAuthority.ps1'}else{'.github/workflows/consumer-gate.yml'}
+                    $controllerBytes=[IO.File]::ReadAllBytes((Join-Path $candidate $controllerPath))
+                    [IO.File]::AppendAllText((Join-Path $candidate $controllerPath),"`n# changed base fixture`n")
+                }
+                $revision=Save-ExceptionFixtureCandidate $candidate 'establish non-production snapshot'
+                Copy-Item -LiteralPath $candidate -Destination $base -Recurse
+                $candidateRevision=$revision
+                if($InvalidBaseConfig-or$PartialBaseLock-or$BaseControllerDrift){
+                    if($InvalidBaseConfig){Write-FixtureJson (Join-Path $candidate 'config/consumer-gate.json') $config}
+                    if($PartialBaseLock){Copy-Item (Join-Path $script:RepositoryRoot 'consumer/bootstrap/central_lock.py') (Join-Path $candidate 'scripts/central_lock.py')}
+                    if($BaseControllerDrift){[IO.File]::WriteAllBytes((Join-Path $candidate $controllerPath),$controllerBytes)}
+                    $candidateRevision=Save-ExceptionFixtureCandidate $candidate 'valid candidate from a changed base fixture'
+                }
+                [pscustomobject]@{Base=$base;Candidate=$candidate;BaseRevision=$revision;CandidateRevision=$candidateRevision;Entry=$entry;Repository=[string]$entry.repository}
+            }
+            function Invoke-CompatibilitySnapshotCheck($Fixture,[bool]$Legacy=$true,[string]$Event='pull_request_target') {
+                Assert-GateProtectedFilesWithExceptionShrinkOnly $script:RepositoryRoot $Fixture.Base $Fixture.Candidate $Fixture.Entry `
+                    $Fixture.BaseRevision $Fixture.CandidateRevision $false $Legacy $Fixture.Repository $Event
+            }
+            function Save-CompatibilitySnapshot($Fixture) {
+                $Fixture.CandidateRevision=Save-ExceptionFixtureCandidate $Fixture.Candidate 'change one fixture condition'
+            }
+        }
+
+        # Scenario: Both bound snapshots preserve the reviewed legacy controller and a normal candidate repin.
+        # Purpose: The historical entry supports PR and protected push without demanding Lock adoption.
+        It 'InterT10_accepts_bound_legacy_repin_for_<event>' -TestCases @(@{event='pull_request_target'},@{event='push'}) {
+            param($event)
+            # Given
+            $fixture=New-CompatibilitySnapshotFixture ('legacy-repin-'+$event)
+            $pin=Get-Content -Raw (Join-Path $fixture.Candidate 'config/authority-pin.json')|ConvertFrom-Json
+            $pin.commit='b'*40
+            Write-FixtureJson (Join-Path $fixture.Candidate 'config/authority-pin.json') $pin
+            Save-CompatibilitySnapshot $fixture
+            # When / Then
+            {Invoke-CompatibilitySnapshotCheck $fixture $true $event}|Should Not Throw
+        }
+
+        # Scenario: A complete synthetic Lock snapshot uses the central template or identical protected-base bytes.
+        # Purpose: Retain both existing Lock matching rules without creating formal admission evidence.
+        It 'InterT20_accepts_complete_Lock_<mode>' -TestCases @(@{mode='template'},@{mode='protected-base'}) {
+            param($mode)
+            # Given
+            $fixture=New-CompatibilitySnapshotFixture ('lock-'+$mode) 'lock' -ProtectedBaseVariant:($mode-ceq'protected-base')
+            # When / Then
+            {Invoke-CompatibilitySnapshotCheck $fixture $false}|Should Not Throw
+        }
+
+        # Scenario: One legacy prerequisite or trusted event is changed at a time.
+        # Purpose: Candidate configuration alone cannot grant compatibility and no rejected snapshot reaches tools.
+        It 'InterT30_rejects_legacy_<condition>' -TestCases @(
+            @{condition='entry-is-Lock'},@{condition='event'},@{condition='event-repository'},
+            @{condition='bootstrap'},@{condition='workflow'},@{condition='deleted-workflow'},
+            @{condition='extra-workflow'},@{condition='missing-pin'},@{condition='config'},
+            @{condition='base-config'},@{condition='partial-Lock'},@{condition='snapshot-drift'},@{condition='invalid-revision'},@{condition='other-manifest-repository'},
+            @{condition='base-bootstrap'},@{condition='base-workflow'},@{condition='tracked-checkout-drift'}
+        ) {
+            param($condition)
+            # Given
+            $repositoryId=if($condition-ceq'other-manifest-repository'){'skill-general'}else{'skill-darktide-translate'}
+            $baseDrift=if($condition-ceq'base-bootstrap'){'bootstrap'}elseif($condition-ceq'base-workflow'){'workflow'}else{''}
+            $fixture=New-CompatibilitySnapshotFixture ('legacy-reject-'+$condition) 'legacy' $repositoryId -InvalidBaseConfig:($condition-ceq'base-config') -BaseControllerDrift $baseDrift
+            $legacy=$true;$event='pull_request_target';$commit=$true
+            switch($condition){
+                'entry-is-Lock' {$legacy=$false;$commit=$false}
+                'event' {$event='workflow_dispatch';$commit=$false}
+                'event-repository' {$fixture.Repository='https://example.test/other.git';$commit=$false}
+                'bootstrap' {[IO.File]::AppendAllText((Join-Path $fixture.Candidate 'scripts/Invoke-PinnedAuthority.ps1'),"`n# changed`n")}
+                'workflow' {[IO.File]::AppendAllText((Join-Path $fixture.Candidate '.github/workflows/consumer-gate.yml'),"`n# changed`n")}
+                'deleted-workflow' {Remove-Item -LiteralPath (Join-Path $fixture.Candidate '.github/workflows/consumer-gate.yml')}
+                'extra-workflow' {[IO.File]::WriteAllText((Join-Path $fixture.Candidate '.github/workflows/extra.yml'),'fixture')}
+                'missing-pin' {Remove-Item -LiteralPath (Join-Path $fixture.Candidate 'config/authority-pin.json')}
+                'config' {$config=Get-Content -Raw (Join-Path $fixture.Candidate 'config/consumer-gate.json')|ConvertFrom-Json;$config.repositoryChecks=@();Write-FixtureJson (Join-Path $fixture.Candidate 'config/consumer-gate.json') $config}
+                'base-config' {$commit=$false}
+                'other-manifest-repository' {$commit=$false}
+                'base-bootstrap' {$commit=$false}
+                'base-workflow' {$commit=$false}
+                'tracked-checkout-drift' {$pin=Get-Content -Raw (Join-Path $fixture.Candidate 'config/authority-pin.json')|ConvertFrom-Json;$pin.commit='b'*40;Write-FixtureJson (Join-Path $fixture.Candidate 'config/authority-pin.json') $pin;$commit=$false}
+                'partial-Lock' {[IO.File]::WriteAllText((Join-Path $fixture.Candidate 'scripts/central_lock.py'),'# fixture')}
+                'snapshot-drift' {[IO.File]::WriteAllText((Join-Path $fixture.Candidate 'scripts/central_lock.py'),'# untracked fixture');$commit=$false}
+                'invalid-revision' {$fixture.CandidateRevision='not-a-revision';$commit=$false}
+            }
+            if($commit){Save-CompatibilitySnapshot $fixture}
+            # When / Then
+            {Invoke-CompatibilitySnapshotCheck $fixture $legacy $event}|Should Throw
+        }
+
+        # Scenario: The actual historical Prepare CLI selects a complete bound legacy snapshot.
+        # Purpose: Its lazy preparation seam reaches the existing resolver only after all snapshot/closure checks.
+        It 'InterT32_routes_actual_Prepare_to_the_lazy_resolver_for_<event>' -TestCases @(@{event='pull_request_target'},@{event='push'}) {
+            param($event)
+            # Given: This child observes dispatch only; its synthetic resolver receipt is not a formal tool receipt.
+            $fixture=New-CompatibilitySnapshotFixture ('prepare-routing-'+$event)
+            $parent=Split-Path -Parent $fixture.Candidate
+            $bindingPath=Join-Path $parent 'binding.json'
+            Write-FixtureJson $bindingPath ([ordered]@{runId=[guid]::NewGuid().ToString('N');commit=('c'*40);aiiMainTip=('d'*40);baseRevision=$fixture.BaseRevision;candidateRevision=$fixture.CandidateRevision;headRevision=$fixture.CandidateRevision;triggerEvent=$event})
+            $child=Join-Path $parent 'invoke-prepare-fixture.ps1'
+            # A labelled synthetic 6.3.0 variant retains the existing fixture's own payload digest.
+            $resolver=Join-Path $parent 'synthetic-630-resolver.ps1'
+            $resolverText=Get-Content -Raw (Join-Path $script:RepositoryRoot 'tests/fixtures/consumer-gate-resolver-fixture.ps1')
+            [IO.File]::WriteAllText($resolver,$resolverText.Replace("{'6.2.0'}","{'6.3.0'}"),[Text.UTF8Encoding]::new($false))
+            [IO.File]::WriteAllText($child,@'
+param($Entry,$Module,$Base,$Candidate,$Work,$Binding,$Resolver,$HostExecutable,$Platform)
+$ErrorActionPreference='Stop'
+Import-Module $Module -Force
+$global:FixtureModule=$Module
+$global:FixtureResolver=$Resolver
+$global:FixtureHost=$HostExecutable
+# Preserve the already imported module so the child can observe the exported preparation boundary.
+# All other imports and all protected-file / closure functions remain production implementations.
+function global:Import-Module {
+    [CmdletBinding()]
+    param([Parameter(Position=0)]$Name,[switch]$Force,[switch]$PassThru,[string]$Scope,[switch]$Global,[switch]$DisableNameChecking)
+    if([string]$Name-ceq$global:FixtureModule){return}
+    $forward=@{}+$PSBoundParameters
+    [void]$forward.Remove('Scope');$forward['Global']=$true
+    Microsoft.PowerShell.Core\Import-Module @forward
+}
+function global:Invoke-GateCredentialScopedPreparation($AuthorityRoot,$CandidateRoot,$WorkRoot,$Platform,$Binding,$EventRepository,$Token) {
+    $env:CONSUMER_GATE_RESOLVER_SCRIPT_PATH=$global:FixtureResolver
+    [void][IO.Directory]::CreateDirectory((Join-Path $WorkRoot 'fixture-tools'))
+    $receipt=Invoke-GateResolver $global:FixtureHost $AuthorityRoot (Join-Path $WorkRoot 'fixture-tools') 'pester' $Binding.runId (Join-Path $WorkRoot 'fixture-resolver-observation.json') '' ''
+    if($receipt.resolvedVersion-cne'6.3.0'-or$receipt.executableSha256-cne(Get-FileHash -LiteralPath $receipt.executablePath -Algorithm SHA256).Hash.ToLowerInvariant()){
+        throw 'The labelled synthetic resolver fixture identity changed.'
+    }
+}
+& $Entry -Interface consumer-gate-v1 -Phase prepare -AuthorityBindingPath $Binding -BaseRoot $Base -CandidateRoot $Candidate -WorkRoot $Work -Platform $Platform
+exit $LASTEXITCODE
+'@
+            ,[Text.UTF8Encoding]::new($false))
+            $work=Join-Path $parent 'work'
+            [void][IO.Directory]::CreateDirectory($work)
+            $old=$env:CONSUMER_GATE_EVENT_REPOSITORY
+            $hostExecutable=Join-Path $PSHOME $(if($IsWindows){'pwsh.exe'}else{'pwsh'})
+            $platform=if($IsWindows){'windows'}elseif($IsLinux){'linux'}else{'macos'}
+            try{
+                $env:CONSUMER_GATE_EVENT_REPOSITORY=$fixture.Repository
+                # When
+                $output=@(& $hostExecutable -NoProfile -NonInteractive -File $child `
+                    -Entry (Join-Path $script:RepositoryRoot 'scripts/consumer/Invoke-ConsumerSourceGate.ps1') -Module $script:GateModule `
+                    -Base $fixture.Base -Candidate $fixture.Candidate -Work $work -Binding $bindingPath `
+                    -Resolver $resolver -HostExecutable $hostExecutable -Platform $platform 2>&1)
+                $exitCode=$LASTEXITCODE
+            }finally{$env:CONSUMER_GATE_EVENT_REPOSITORY=$old}
+            # Then
+            if($exitCode-ne0){throw "Actual Prepare exit=$exitCode : $($output-join' ')"}
+            Test-Path -LiteralPath (Join-Path $work 'fixture-resolver-observation.json')|Should Be $true
+            Test-Path -LiteralPath (Join-Path $work 'consumer-leg-receipt.json')|Should Be $false
+        }
+
+        # Scenario: Git tree and checkout disagree, or one protected path has noncanonical spelling/type.
+        # Purpose: Absence is established by successful Git queries and physical inspection of both endpoints.
+        It 'InterT35_rejects_noncanonical_<condition>' -TestCases @(
+            @{condition='case'},@{condition='directory'},@{condition='tree-only'},
+            @{condition='worktree-only'},@{condition='base-case'},@{condition='base-directory'}
+        ) {
+            param($condition)
+            # Given
+            $fixture=New-CompatibilitySnapshotFixture ('noncanonical-'+$condition)
+            $root=if($condition.StartsWith('base-')){$fixture.Base}else{$fixture.Candidate}
+            $path=Join-Path $root 'scripts/central_lock.py'
+            if($condition.EndsWith('case')){[IO.File]::WriteAllText((Join-Path $root 'scripts/Central_Lock.py'),'# fixture')}
+            elseif($condition.EndsWith('directory')){[void][IO.Directory]::CreateDirectory($path);[IO.File]::WriteAllText((Join-Path $path 'fixture.txt'),'fixture')}
+            else{[IO.File]::WriteAllText($path,'# fixture')}
+            if($condition-cne'worktree-only'){
+                if($root-cne$fixture.Base){Save-CompatibilitySnapshot $fixture}
+            }
+            if($condition-ceq'tree-only'){Remove-Item -LiteralPath $path}
+            # When / Then
+            {Invoke-CompatibilitySnapshotCheck $fixture}|Should Throw
+        }
+
+        # Scenario: A canonical missing Lock path is replaced by a live or dangling directory link.
+        # Purpose: Physical absence cannot be inferred from Test-Path when either endpoint contains a link.
+        It 'InterT36_rejects_<state>_links_in_<endpoint>' -TestCases @(
+            @{state='live';endpoint='candidate'},@{state='dangling';endpoint='candidate'},
+            @{state='live';endpoint='base'},@{state='dangling';endpoint='base'}
+        ) {
+            param($state,$endpoint)
+            # Given: Every link and target is inside this test's owned TestDrive fixture.
+            $fixture=New-CompatibilitySnapshotFixture ("link-$state-$endpoint")
+            $root=if($endpoint-ceq'base'){$fixture.Base}else{$fixture.Candidate}
+            $target=Join-Path (Split-Path -Parent $fixture.Candidate) 'empty-link-target'
+            [void][IO.Directory]::CreateDirectory($target)
+            $link=Join-Path $root 'scripts/central_lock.py'
+            $type=if($IsWindows){'Junction'}else{'SymbolicLink'}
+            [void](New-Item -ItemType $type -Path $link -Target $target -ErrorAction Stop)
+            if($state-ceq'dangling'){[IO.Directory]::Delete($target,$false)}
+            # When / Then
+            {Invoke-CompatibilitySnapshotCheck $fixture}|Should Throw 'invalid type'
+        }
+
+        # Scenario: Historical conversion or a failed authoritative Git read cannot select compatibility.
+        # Purpose: Failure remains closed before preparation rather than becoming an absence signal.
+        It 'UnitT37_rejects_transition_and_failed_Git_reads' {
+            # Given
+            $fixture=New-CompatibilitySnapshotFixture 'transition-and-git-failure'
+            # When / Then
+            {Assert-GateProtectedFilesWithExceptionShrinkOnly $script:RepositoryRoot $fixture.Base $fixture.Candidate $fixture.Entry $fixture.BaseRevision $fixture.CandidateRevision $true $true $fixture.Repository 'push'}|Should Throw 'Historical conversion'
+            Mock Invoke-GateGitBytes {throw 'INVALID|fixture Git query failed'} -ModuleName ConsumerGate
+            {Invoke-CompatibilitySnapshotCheck $fixture}|Should Throw 'fixture Git query failed'
+        }
+
+        # Scenario: One bound endpoint has completed adoption while the other still has its complete legacy set.
+        # Purpose: Neither entrypoint may infer fallback from the other generation, in either direction.
+        It 'InterT38_rejects_mixed_<baseGeneration>_base_on_<legacyEntry>_entry' -TestCases @(
+            @{baseGeneration='legacy';legacyEntry=$true},@{baseGeneration='legacy';legacyEntry=$false},
+            @{baseGeneration='lock';legacyEntry=$true},@{baseGeneration='lock';legacyEntry=$false}
+        ) {
+            param($baseGeneration,$legacyEntry)
+            # Given
+            $fixture=New-CompatibilitySnapshotFixture ("mixed-$baseGeneration-$legacyEntry") $baseGeneration
+            $other=New-CompatibilitySnapshotFixture ("mixed-donor-$baseGeneration-$legacyEntry") $(if($baseGeneration-ceq'lock'){'legacy'}else{'lock'})
+            foreach($path in @('scripts/central_lock.py','.github/workflows/central-lock.yml','config/central-lock-binding.json',
+                    'scripts/Invoke-PinnedAuthority.ps1','config/authority-pin.json','.github/workflows/consumer-gate.yml')){
+                $target=Join-Path $fixture.Candidate $path
+                if(Test-Path -LiteralPath $target){Remove-Item -LiteralPath $target}
+                $source=Join-Path $other.Candidate $path
+                if(Test-Path -LiteralPath $source){Copy-Item -LiteralPath $source -Destination $target}
+            }
+            Save-CompatibilitySnapshot $fixture
+            # When / Then
+            {Invoke-CompatibilitySnapshotCheck $fixture $legacyEntry}|Should Throw 'entrypoint generation'
+        }
+
+        # Scenario: A Lock endpoint sees an incomplete, mixed or changed snapshot.
+        # Purpose: No fallback is possible for Lock callers and completed adoption removes old controller files.
+        It 'InterT40_rejects_Lock_<condition>' -TestCases @(
+            @{condition='reader-missing'},@{condition='workflow-missing'},@{condition='binding-missing'},
+            @{condition='binding-changed'},@{condition='reader-changed'},@{condition='workflow-changed'},
+            @{condition='old-pin'},@{condition='old-bootstrap'},@{condition='base-partial'},@{condition='both-absent'}
+        ) {
+            param($condition)
+            # Given
+            $fixture=New-CompatibilitySnapshotFixture ('lock-reject-'+$condition) 'lock' -PartialBaseLock:($condition-ceq'base-partial')
+            switch($condition){
+                'reader-missing' {Remove-Item -LiteralPath (Join-Path $fixture.Candidate 'scripts/central_lock.py')}
+                'workflow-missing' {Remove-Item -LiteralPath (Join-Path $fixture.Candidate '.github/workflows/central-lock.yml')}
+                'binding-missing' {Remove-Item -LiteralPath (Join-Path $fixture.Candidate 'config/central-lock-binding.json')}
+                'binding-changed' {[IO.File]::AppendAllText((Join-Path $fixture.Candidate 'config/central-lock-binding.json'),' ')}
+                'reader-changed' {[IO.File]::AppendAllText((Join-Path $fixture.Candidate 'scripts/central_lock.py'),"`n# changed`n")}
+                'workflow-changed' {[IO.File]::AppendAllText((Join-Path $fixture.Candidate '.github/workflows/central-lock.yml'),"`n# changed`n")}
+                'old-pin' {[IO.File]::WriteAllText((Join-Path $fixture.Candidate 'config/authority-pin.json'),'{}')}
+                'old-bootstrap' {[IO.File]::WriteAllText((Join-Path $fixture.Candidate 'scripts/Invoke-PinnedAuthority.ps1'),'# fixture')}
+                'base-partial' {}
+                'both-absent' {foreach($path in @('scripts/central_lock.py','.github/workflows/central-lock.yml','config/central-lock-binding.json')){Remove-Item -LiteralPath (Join-Path $fixture.Candidate $path)};Save-CompatibilitySnapshot $fixture;$fixture.Base=$fixture.Candidate;$fixture.BaseRevision=$fixture.CandidateRevision}
+            }
+            if($condition-cin@('base-partial','both-absent')){$fixture.CandidateRevision=Get-SourceFixtureGitScalar $fixture.Candidate @('rev-parse','HEAD')}else{Save-CompatibilitySnapshot $fixture}
+            # When / Then
+            {Invoke-CompatibilitySnapshotCheck $fixture $false}|Should Throw
+        }
+    }
+
     BeforeEach {
         Restore-GateFixtureModule
     }

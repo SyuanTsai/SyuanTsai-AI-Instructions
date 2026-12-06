@@ -57,7 +57,7 @@ if(-not[string]::IsNullOrWhiteSpace($phaseEnvironmentDumpPath)){
         $validated=Assert-GateConfig $authorityRoot $CandidateRoot $eventRepository
         Assert-GateTransitionInventory $BaseRoot $validated.ManifestEntry ([string]$binding.baseRevision) ([bool]$TransitionFromLegacy)
         Assert-GateProtectedFilesWithExceptionShrinkOnly $authorityRoot $BaseRoot $CandidateRoot $validated.ManifestEntry `
-            ([string]$binding.baseRevision) ([string]$binding.candidateRevision) ([bool]$TransitionFromLegacy)
+            ([string]$binding.baseRevision) ([string]$binding.candidateRevision) ([bool]$TransitionFromLegacy) $true $eventRepository ([string]$binding.triggerEvent)
         Invoke-GateManifestClosureCheck $authorityRoot $BaseRoot $CandidateRoot $validated.ManifestEntry `
             ([string]$binding.baseRevision) ([string]$binding.candidateRevision) $WorkRoot `
             ([bool]$TransitionFromLegacy)

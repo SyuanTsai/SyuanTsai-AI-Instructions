@@ -2094,6 +2094,65 @@ Describe 'Pester resolver payload trust boundary' {
         }
     }
 
+    # Scenario: Both protected entrypoints select their generation before entering the existing preparation chain.
+    # Purpose: Compatibility shares the canonical resolver and cannot create a second tool acquisition policy.
+    It 'UnitT65_keeps_both_consumer_entries_on_the_same_canonical_preparation_chain' {
+        # Given
+        $root=Split-Path -Parent $PSScriptRoot
+        $module=Get-Content -Raw (Join-Path $root 'scripts/consumer/ConsumerGate.psm1')
+        # When / Then
+        foreach($entry in @('Invoke-ConsumerSourceGate.ps1','Invoke-CentralLockCheck.ps1')){
+            $text=Get-Content -Raw (Join-Path $root ('scripts/consumer/'+$entry))
+            $text|Should Match 'Invoke-GateCredentialScopedPreparation'
+            $text|Should Not Match 'Save-Module|Find-Module|Resolve-Pester'
+        }
+        $module|Should Match 'LegacyCompatibility'
+        $module|Should Match "foreach\(\`$tool in @\('pester','skill-validator','skill-tools','skillspector'\)\)"
+    }
+
+    # Scenario: A labelled synthetic 6.3.0 payload is resolved through the existing canonical resolver.
+    # Purpose: Its own digest is accepted; wrong version, digest and manifest hooks fail without executing fixture code.
+    It 'UnitT67_checks_synthetic_630_payload_<condition>' -TestCases @(
+        @{condition='valid'},@{condition='wrong-version'},@{condition='wrong-digest'},@{condition='manifest-hooks'}
+    ) {
+        param($condition)
+        # Given: Synthetic bytes and approval live only under TestDrive, outside the production approval table.
+        $fixture=Join-Path $TestDrive ('synthetic-630-'+$condition)
+        $module=Join-Path $fixture 'payload/Pester/6.3.0'
+        [void][IO.Directory]::CreateDirectory($module)
+        $manifest="@{ ModuleVersion='6.3.0'; RootModule='Pester.psm1'; FunctionsToExport=@('Invoke-Pester')"
+        if($condition-ceq'manifest-hooks'){$manifest+="; ScriptsToProcess=@('fixture-only.ps1')"}
+        $manifest+=' }'
+        [IO.File]::WriteAllText((Join-Path $module 'Pester.psd1'),$manifest,[Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $module 'Pester.psm1'),'function Invoke-Pester {}',[Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $module 'PSGetModuleInfo.xml'),'<non-production-fixture />',[Text.UTF8Encoding]::new($false))
+        $approval=@{version='6.3.0';sha256=Get-ApprovedPesterPayloadSha256 (Get-DirectoryClosureIdentity (Join-Path $fixture 'payload')) '6.3.0'}
+        if($condition-ceq'wrong-digest'){$approval.sha256='f'*64}
+        $resolvedVersion=if($condition-ceq'wrong-version'){'6.3.1'}else{'6.3.0'}
+        function Get-PSRepository {[CmdletBinding()]param($Name) [pscustomobject]@{SourceLocation='https://www.powershellgallery.com/api/v2'}}
+        function Find-Module {[CmdletBinding()]param($Name,$Repository) [pscustomobject]@{Version=$resolvedVersion}}
+        function Save-Module {
+            [CmdletBinding()]param($Name,$Repository,$RequiredVersion,$Path,[switch]$Force)
+            Copy-Item -LiteralPath (Join-Path $fixture 'payload/Pester') -Destination $Path -Recurse
+        }
+        $oldRunnerTemp=$env:RUNNER_TEMP
+        $env:RUNNER_TEMP=Join-Path $fixture 'runtime'
+        [void][IO.Directory]::CreateDirectory($env:RUNNER_TEMP)
+        try{
+            # When / Then
+            $action={Resolve-Pester $true 'https://www.powershellgallery.com/api/v2' $approval (Join-Path $fixture 'install')}
+            if($condition-ceq'valid'){
+                $receipt=& $action
+                $receipt.resolvedVersion|Should Be '6.3.0'
+                $receipt.approvedPayloadSha256|Should Be $approval.sha256
+                $receipt.installedClosureSha256|Should Be $receipt.dependencyClosureSha256
+            }else{
+                $expected=if($condition-ceq'wrong-version'){'no approved immutable payload identity'}elseif($condition-ceq'wrong-digest'){'Unapproved Pester payload'}else{'without initialization hooks'}
+                Assert-PesterBoundaryError $action $expected 'Synthetic 6.3.0 payload must fail at its intended boundary.'
+            }
+        }finally{$env:RUNNER_TEMP=$oldRunnerTemp}
+    }
+
     # Scenario: A gallery payload contains module initialization code that reads a fake token and a fake same-user file.
     # Purpose: Prove an unapproved payload cannot execute in the credential-bearing resolver process.
     It 'UnitT70_rejects_unapproved_Pester_payload_without_running_module_initialization' {
