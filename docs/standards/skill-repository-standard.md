@@ -56,6 +56,12 @@ Conformance evidence **MUST** 記錄 `standardVersion`、authority repository、
 
 Reader、工具與准入 entrypoint **MUST** 遵循 [中央 Lock consumer 介面](../../consumer/README.md)。Authority **MUST** 支援受管 consumer base 仍在使用的介面，並保留介面退役與替代版本的證據。尚未切換的 repository 適用其受保護舊版本。歷史 `consumer-gate-v1` 的 `retiredInterfaces` 契約由原介面保留。
 
+#### 受保護舊版相容入口
+
+`Invoke-ConsumerSourceGate.ps1` 的 `consumer-gate-v1` Prepare **MAY** 支援尚未採用 Lock 的受保護 base，但 **MUST** 由中央 legacy manifest 的唯一 ready repository identity、protected workflow 提供的 event repository、原 adapter 驗證並綁定的 revisions 及兩端 Git tree 共同決定；不得由 candidate 設定或環境旗標啟用。此相容範圍只涵蓋 `skill-darktide-translate`（`https://github.com/SyuanTsai/Skill-Darktide-Translate.git`）的既有 `pull_request_target` 與 protected-main `push`。兩端 **MUST** 具備有效 config、原 pin 與 bootstrap；workflow blob **MUST** 為 `bc1afe594b56f3b5596f506ac8837210f6e7d4c8`，bootstrap blob **MUST** 為 `e80870b957630da49be493b5f3f3fe71e76cb40a`，且兩端各自與其受綁定 snapshot 一致。兩端 workflow 目錄 **MUST** 僅含 canonical `consumer-gate.yml`。原 adapter 的 pin schema、官方來源及 main 可達性驗證維持，正常 repin 不要求兩端 pin commit 相同。
+
+兩端 Lock reader、workflow、binding 三檔 **MUST** 同時真正缺席，才可進入舊版路徑；Lock 入口則 **MUST** 同時具備三檔，並維持 reader、admission、C04、Repo ID、App、事件及發布前重核。混合或無法證明的狀態 **MUST** 在工具準備前阻擋，包括部分存在、兩端不同世代、Lock 入口雙缺、舊版入口出現 Lock 資料、完成 Lock 切換卻殘留舊 pin／bootstrap、非 canonical 名稱或型態、連結、Git 查詢失敗，以及 tree／工作樹不一致。歷史 `TransitionFromLegacy` 不得啟用此相容路徑；本範圍不處理首次 adoption。
+
 ### 3.3 Effective scope
 
 本 normative authority 的 conformance regression **MUST** 與 Standard v1 的 normative change 在同一 PR 建立或更新；Standard 本身不得依賴未來 migration task 才獲得最基本的 regression protection。
@@ -68,7 +74,9 @@ Source repositories 在宣稱 Standard v1 conformant 前 **MUST** 實作本標�
 
 跨 repository 共用的平台抽象——路徑安全、程序隔離、鎖、PowerShell runtime 取得與 Pester 準備——**MUST** 由本 Repository（AI-Instructions）提供，並透過第 3.2 節選定的中央工具提交與完整 inventory/hash 分發。各 repository **MUST** 使用該共用模組與契約，**MUST NOT** 各自發展不相容的版本；host adapter 只綁定平台能力與參數。
 
-Consumer source CI 的工具準備、PowerShell 與 Pester runtime、完整性檢查、case identity、證據及 aggregate 驗證 **MUST** 由中央 Lock 選定提交的 `consumer/central-lock-check.py` 與既有中央驗證器提供；source repository **MUST NOT** 保有這些流程的本地副本。Repository-specific 檢查只能由 `config/consumer-gate.json` 的 `repositoryChecks` 宣告，並 **MUST** 涵蓋 `consumer/legacy-migration.json` 對該 repository 列出的全部 `requiredRepositoryChecks`。
+已採用 Lock 的 Consumer source CI 的工具準備、PowerShell 與 Pester runtime、完整性檢查、case identity、證據及 aggregate 驗證 **MUST** 由中央 Lock 選定提交的 `consumer/central-lock-check.py` 與既有中央驗證器提供；舊版受保護相容入口依 §3.2 沿用 protected adapter 驗證、官方 main 可達的 pin 與其中央工具；兩入口的 source repository **MUST NOT** 保有這些流程的本地副本。Repository-specific 檢查只能由 `config/consumer-gate.json` 的 `repositoryChecks` 宣告，並 **MUST** 涵蓋 `consumer/legacy-migration.json` 對該 repository 列出的全部 `requiredRepositoryChecks`。
+
+第 3.2 節的受保護舊版入口與已採用 Lock 的入口 **MUST** 使用共同正式 resolver 與核准的 Pester payload，保留完整 closure、靜態 manifest、frozen tool/runtime receipt、精確 manifest 匯入、清理及既有報告／三平台 aggregate 綁定。相容分流只決定受保護檔案世代，**MUST NOT** 放寬工具信任、例外 shrink-only、manifest closure、repository checks、憑證時點或 required contexts。
 
 ### 3.5 Upstream interoperability boundary
 
@@ -339,11 +347,11 @@ Consumer source setup launched through the runner **MUST** pass a GitHub API tok
 
 Source receipts 是既有 resolver 的 unsigned acquisition output；來源信任沿用受保護 reader 驗證過的 authority 與 consumer gate 的明確 setup，而非任意 caller receipt／wrapper 的自宣告 hash。Runner **MUST** 驗必要 resolver identity、executable、launcher／payload／runtime 與 closure 綁定；historical advanced lifecycle 的 signed supervisor attestation **MUST NOT** 成為 source CI 前提。工具完成後若 repository check 失敗，失敗報告 **MUST** 保留已完成工具證據；只有完整 `PASS` 才要求有效完整 Pester inventory。
 
-每個 PR 的 canonical 驗證 **MUST** 以 `ubuntu-latest`、`windows-latest`、`macos-latest` matrix 並行執行，三個 leg 皆為必要，並設定 `fail-fast: false`。三個 required contexts `repository-contract`、`skill-validator`、`skill-tools` 的名稱 **MUST** 維持不變；它們 **MUST** 共用同一 event/candidate 的完整 matrix 結果，且僅在全部 leg 都完成並通過 canonical source 驗證時成功。任一 leg 失敗、取消、缺席、未執行或 evidence 無效，context **MUST** 失敗；不得只採用其中一個平台的 PASS。每個 leg **MUST** 分別綁定 exact candidate／base／authority、自己的 frozen run/toolset、原始輸出與完整 inventory；aggregate **MUST** 核對相同 event/candidate、Lock 快照、工具與完整平台集合。Protected PR **MUST** 從受保護 base 載入已核准的 reader、binding 與 workflow，依 §3.2 在同一次 attempt 固定中央 Lock 快照和工具；candidate 只提供待驗 revision 與內容。PR **MUST NOT** 改變套用在自身的 reader、binding、workflow、事件或中央來源。變更受保護模板時，**MUST** 透過治理途徑獨立核准精確候選內容。舊 Core driver 的綠燈不能代表新 source gate。Source evidence **MUST** 保持 `releaseEligible=false`，明列 source checks 的範圍；既有 historical v1 `BLOCKED` 與 explicit Semantic／lifecycle evidence **MUST NOT** 被改寫成完整 PASS。
+每個 PR 的 canonical 驗證 **MUST** 以 `ubuntu-latest`、`windows-latest`、`macos-latest` matrix 並行執行，三個 leg 皆為必要，並設定 `fail-fast: false`。三個 required contexts `repository-contract`、`skill-validator`、`skill-tools` 的名稱 **MUST** 維持不變；它們 **MUST** 共用同一 event/candidate 的完整 matrix 結果，且僅在全部 leg 都完成並通過 canonical source 驗證時成功。任一 leg 失敗、取消、缺席、未執行或 evidence 無效，context **MUST** 失敗；不得只採用其中一個平台的 PASS。每個 leg **MUST** 分別綁定 exact candidate／base／authority、自己的 frozen run/toolset、原始輸出與完整 inventory；aggregate **MUST** 核對相同 event/candidate、工具與完整平台集合；已採用 Lock 時另須核對同一 Lock 快照。Protected PR **MUST** 從受保護 base 載入已核准的 reader、binding 與 workflow，依 §3.2 在同一次 attempt 固定中央工具；已採用 Lock 時固定中央 Lock 快照，舊版入口固定 protected adapter 已驗證的官方 main 可達 pin；candidate 只提供待驗 revision 與內容。PR **MUST NOT** 改變套用在自身的 reader、binding、workflow、事件或中央來源。變更受保護模板時，**MUST** 透過治理途徑獨立核准精確候選內容。舊 Core driver 的綠燈不能代表新 source gate。Source evidence **MUST** 保持 `releaseEligible=false`，明列 source checks 的範圍；既有 historical v1 `BLOCKED` 與 explicit Semantic／lifecycle evidence **MUST NOT** 被改寫成完整 PASS。
 
-Source CI **MUST** 使用 authority 發布的 `consumer/workflows/central-lock.yml`。`pull_request_target` 由受保護 base 提供 workflow，canonical event 為 `pull_request`，收據同時記錄原始事件。使用 `workflow_run` 需有獨立核准並重新驗證 controller 與 producer 血統。三個 required contexts **MUST** 由獨立 report job 透過專用 GitHub App 回報到 PR head；該 job 只可讀取受保護 base 與同一 attempt 的已驗證收據。發布成功前 **MUST** 重驗 Repo identity、PR tuple、controller 血統、當期 Lock 列與資格、安全及暫停狀態。准入失敗或證據不明時 **MUST NOT** 發布成功。Remote ruleset **MUST** 將三者來源限制為該 App，並設定 `strict_required_status_checks_policy=true`。
+Source CI 對已採用 Lock 的 repository **MUST** 使用 authority 發布的 `consumer/workflows/central-lock.yml`；舊版受保護相容入口依 §3.2 使用既有受保護的 `consumer-gate.yml`。`pull_request_target` 由受保護 base 提供 workflow，canonical event 為 `pull_request`，收據同時記錄原始事件。使用 `workflow_run` 需有獨立核准並重新驗證 controller 與 producer 血統。三個 required contexts **MUST** 由獨立 report job 透過專用 GitHub App 回報到 PR head；該 job 只可讀取受保護 base 與同一 attempt 的已驗證收據。發布成功前 **MUST** 重驗 Repo identity、PR tuple、controller 血統；已採用 Lock 時另須重驗當期 Lock 列與資格、安全及暫停狀態。准入失敗或證據不明時 **MUST NOT** 發布成功。Remote ruleset **MUST** 將三者來源限制為該 App，並設定 `strict_required_status_checks_policy=true`。
 
-Default branch **MUST** 只能經 PR 更新，remote ruleset 的 `pull_request` 與 `non_fast_forward` 規則必須啟用且 `bypass_actors` 為空。合併時 **MUST** 在受保護交易序列內重驗同一當期准入直到 ref 更新，含在途撤回與既有 PASS。Remote ruleset 與合併入口完成驗證前 **MUST NOT** 宣稱 consumer merge enforcement 已生效。Push gate **MUST** 綁定 `event.before`、新提交與經驗證的中央 Lock，並將 App 發布限制在受保護 PR report。
+Default branch **MUST** 只能經 PR 更新，remote ruleset 的 `pull_request` 與 `non_fast_forward` 規則必須啟用且 `bypass_actors` 為空。已採用 Lock 時，合併時 **MUST** 在受保護交易序列內重驗同一當期准入直到 ref 更新，含在途撤回與既有 PASS。Remote ruleset 與合併入口完成驗證前 **MUST NOT** 宣稱 consumer merge enforcement 已生效。Push gate **MUST** 綁定 `event.before` 與新提交；已採用 Lock 時另須綁定經驗證的中央 Lock。兩入口均將 App 發布限制在受保護 PR report。
 
 Reader **MUST** 在載入工具前驗證官方中央身份、保護分支、Git blob 與工具樹／依賴。Git acquisition **MUST** 隔離 hooks、Git 設定與候選憑證，限定來源與等待上限。正式工具 **MUST** 沿用 §8.4 的程序執行、期限、輸出與清理契約。候選測試只可在無機密、無發布權且寫入受限制的環境執行。
 

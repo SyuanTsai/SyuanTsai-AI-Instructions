@@ -2094,6 +2094,109 @@ Describe 'Pester resolver payload trust boundary' {
         }
     }
 
+    # Scenario: Both protected entrypoints select their generation before entering the existing preparation chain.
+    # Purpose: Compatibility shares the canonical resolver and cannot create a second tool acquisition policy.
+    It 'UnitT65_keeps_both_consumer_entries_on_the_same_canonical_preparation_chain' {
+        # Given
+        $root=Split-Path -Parent $PSScriptRoot
+        $module=Get-Content -Raw (Join-Path $root 'scripts/consumer/ConsumerGate.psm1')
+        # When / Then
+        foreach($entry in @('Invoke-ConsumerSourceGate.ps1','Invoke-CentralLockCheck.ps1')){
+            $text=Get-Content -Raw (Join-Path $root ('scripts/consumer/'+$entry))
+            $text|Should Match 'Invoke-GateCredentialScopedPreparation'
+            $text|Should Not Match 'Save-Module|Find-Module|Resolve-Pester'
+        }
+        $module|Should Match 'LegacyCompatibility'
+        $module|Should Match "foreach\(\`$tool in @\('pester','skill-validator','skill-tools','skillspector'\)\)"
+    }
+
+    # Scenario: A labelled synthetic 6.3.0 payload is resolved through the existing canonical resolver.
+    # Purpose: Its own digest is accepted; wrong version, digest and manifest hooks fail without executing fixture code.
+    It 'UnitT67_checks_synthetic_630_payload_<condition>' -TestCases @(
+        @{condition='valid'},@{condition='wrong-version'},@{condition='wrong-digest'},@{condition='manifest-hooks'},@{condition='rollback-620'},@{condition='legacy-valid'}
+    ) {
+        param($condition)
+        # Given: Synthetic bytes and approval live only under TestDrive, outside the production approval table.
+        $fixtureVersion=if($condition-eq'legacy-valid'){'6.2.0'}else{'6.3.0'}
+        $fixture=Join-Path $TestDrive ('synthetic-630-'+$condition)
+        $module=Join-Path $fixture ('payload/Pester/'+$fixtureVersion)
+        [void][IO.Directory]::CreateDirectory($module)
+        $manifest="@{ ModuleVersion='$fixtureVersion'; RootModule='Pester.psm1'; FunctionsToExport=@('Invoke-Pester')"
+        if($condition-ceq'manifest-hooks'){$manifest+="; ScriptsToProcess=@('fixture-only.ps1')"}
+        $manifest+=' }'
+        [IO.File]::WriteAllText((Join-Path $module 'Pester.psd1'),$manifest,[Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $module 'Pester.psm1'),'function Invoke-Pester {}',[Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $module 'PSGetModuleInfo.xml'),'<non-production-fixture />',[Text.UTF8Encoding]::new($false))
+        $approval=@{version=$fixtureVersion;sha256=Get-ApprovedPesterPayloadSha256 (Get-DirectoryClosureIdentity (Join-Path $fixture 'payload')) $fixtureVersion}
+        if($condition-ceq'wrong-digest'){$approval.sha256='f'*64}
+        $resolvedVersion=if($condition-ceq'wrong-version'){'6.3.1'}elseif($condition-ceq'rollback-620'){'6.2.0'}else{$fixtureVersion}
+        function Get-PSRepository {[CmdletBinding()]param($Name) [pscustomobject]@{SourceLocation='https://www.powershellgallery.com/api/v2'}}
+        function Find-Module {[CmdletBinding()]param($Name,$Repository) [pscustomobject]@{Version=$resolvedVersion}}
+        function Save-Module {
+            [CmdletBinding()]param($Name,$Repository,$RequiredVersion,$Path,[switch]$Force)
+            Copy-Item -LiteralPath (Join-Path $fixture 'payload/Pester') -Destination $Path -Recurse
+        }
+        $oldRunnerTemp=$env:RUNNER_TEMP
+        $env:RUNNER_TEMP=Join-Path $fixture 'runtime'
+        [void][IO.Directory]::CreateDirectory($env:RUNNER_TEMP)
+        try{
+            # When / Then
+            $action={Resolve-Pester $true 'https://www.powershellgallery.com/api/v2' $approval (Join-Path $fixture 'install')}
+            if($condition-cin@('valid','legacy-valid')){
+                $receipt=& $action
+                $receipt.resolvedVersion|Should Be $fixtureVersion
+                $receipt.approvedPayloadSha256|Should Be $approval.sha256
+                $receipt.installedClosureSha256|Should Be $receipt.dependencyClosureSha256
+            }else{
+                $expected=if($condition-cin@('wrong-version','rollback-620')){'no approved immutable payload identity'}elseif($condition-ceq'wrong-digest'){'Unapproved Pester payload'}else{'without initialization hooks'}
+                Assert-PesterBoundaryError $action $expected 'Synthetic 6.3.0 payload must fail at its intended boundary.'
+            }
+        }finally{$env:RUNNER_TEMP=$oldRunnerTemp}
+    }
+
+    # Scenario: One frozen receipt binds one requested version, bytes, install root and complete closure.
+    # Purpose: Characterize existing validators without loading either third-party Pester package.
+    It 'UnitT68_validates_frozen_receipt_<condition>' -TestCases @(
+        @{condition='valid-620'},@{condition='valid-630'},@{condition='cross-version'},
+        @{condition='wrong-receipt'},@{condition='wrong-manifest'},@{condition='wrong-closure'},@{condition='outside-root'}
+    ) {
+        param($condition)
+        # Given: Import only function definitions from the real check; never its executable entrypoint.
+        $root=Split-Path -Parent $PSScriptRoot
+        $tokens=$null;$errors=$null
+        $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'scripts/consumer/Invoke-ConsumerRepositoryCheck.ps1'),[ref]$tokens,[ref]$errors)
+        if($errors.Count){throw 'Repository check does not parse.'}
+        $definitions=@($ast.EndBlock.Statements|Where-Object{$_-is[Management.Automation.Language.FunctionDefinitionAst]})
+        . ([scriptblock]::Create(($definitions.Extent.Text-join"`n")))
+        $work=Join-Path $TestDrive ('receipt-'+$condition)
+        $install=Join-Path $work 'runtime/installed/pester';[void][IO.Directory]::CreateDirectory($install)
+        [void][IO.Directory]::CreateDirectory((Join-Path $work 'source-tools'))
+        $version=if($condition-eq'valid-620'){'6.2.0'}else{'6.3.0'}
+        $manifest=Join-Path $install 'Pester.psd1'
+        [IO.File]::WriteAllText($manifest,"@{ModuleVersion='$version';RootModule='Pester.psm1';FunctionsToExport=@('Invoke-Pester')}",[Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $install 'Pester.psm1'),'# synthetic data only; never imported',[Text.UTF8Encoding]::new($false))
+        $closure=@(Get-ChildItem $install -File|Sort-Object Name -CaseSensitive|ForEach-Object{[pscustomobject]@{path=$_.Name;sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}})
+        $canonical=($closure|ForEach-Object{"$($_.path)`t$($_.sha256)`n"})-join''
+        $closureHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($canonical))).ToLowerInvariant()
+        $manifestHash=(Get-FileHash $manifest -Algorithm SHA256).Hash.ToLowerInvariant()
+        $receipt=[ordered]@{toolName='pester';resolvedVersion=$version;identityKind='approved-payload-and-installed-closure';frozenForRun=$true;installRoot=$install;modulePath=$manifest;executableSha256=$manifestHash;dependencyClosure=$closure;dependencyClosureSha256=$closureHash;installedClosureSha256=$closureHash}
+        if($condition-eq'outside-root'){$receipt.installRoot=Join-Path $TestDrive 'outside-the-run'}
+        $receiptPath=Join-Path $work 'source-tools/receipt-pester.json'
+        [IO.File]::WriteAllText($receiptPath,($receipt|ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
+        $receiptHash=(Get-FileHash $receiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if($condition-eq'wrong-receipt'){$receiptHash='0'*64}
+        if($condition-eq'wrong-manifest'){$manifestHash='0'*64}
+        if($condition-eq'wrong-closure'){[IO.File]::AppendAllText((Join-Path $install 'Pester.psm1'),' changed')}
+        if($condition-eq'cross-version'){$version='6.2.0'}
+        # When / Then: explicit original rejection categories, not broad exceptions.
+        $action={Assert-PesterClosure $work $receiptHash $manifestHash $version}
+        if($condition-like'valid-*'){(& $action)|Should BeExactly $manifest}
+        else{
+            $expected=switch($condition){'cross-version'{'receipt identity is invalid'};'wrong-receipt'{'receipt changed'};'wrong-manifest'{'manifest identity differs'};'wrong-closure'{'closure bytes changed'};'outside-root'{'outside the run-owned runtime'}}
+            $action|Should Throw $expected
+        }
+    }
+
     # Scenario: A gallery payload contains module initialization code that reads a fake token and a fake same-user file.
     # Purpose: Prove an unapproved payload cannot execute in the credential-bearing resolver process.
     It 'UnitT70_rejects_unapproved_Pester_payload_without_running_module_initialization' {
