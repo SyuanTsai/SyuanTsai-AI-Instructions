@@ -1071,9 +1071,9 @@ Describe 'Authority-owned consumer source gate' {
                 }
                 [pscustomobject]@{Base=$base;Candidate=$candidate;BaseRevision=$revision;CandidateRevision=$candidateRevision;Entry=$entry;Repository=[string]$entry.repository}
             }
-            function Invoke-CompatibilitySnapshotCheck($Fixture,[bool]$Legacy=$true,[string]$Event='pull_request_target') {
+            function Invoke-CompatibilitySnapshotCheck($Fixture,[bool]$Legacy=$true,[string]$TriggerEvent='pull_request_target') {
                 Assert-GateProtectedFilesWithExceptionShrinkOnly $script:RepositoryRoot $Fixture.Base $Fixture.Candidate $Fixture.Entry `
-                    $Fixture.BaseRevision $Fixture.CandidateRevision $false $Legacy $Fixture.Repository $Event
+                    $Fixture.BaseRevision $Fixture.CandidateRevision $false $Legacy $Fixture.Repository $TriggerEvent
             }
             $script:F2Authority=$null;$script:F2HostShim=$null
             function Get-F2Authority {
@@ -1235,10 +1235,10 @@ class F2OwnedHost {
 )-join"`n"),[Text.UTF8Encoding]::new($false))
                 $revision=Get-SourceFixtureGitScalar $authority @('rev-parse','HEAD')
                 $binding=[ordered]@{runId=[guid]::NewGuid().ToString('N');commit=$revision;aiiMainTip=$revision;baseRevision=$f.BaseRevision;candidateRevision=$boundCandidate;headRevision=$boundCandidate;triggerEvent='push';canonicalEvent='push'}
-                $input=if($Entry-eq'legacy'){$binding}else{[ordered]@{consumerRepositoryId=1;centralRepositoryId=100;consumerRepository='SyuanTsai/Skill-Darktide-Translate';centralOrigin='https://example.test/synthetic-authority.git';publisherAppId=300;event='push';canonicalEvent='push';attempt='1';centralCommit=$revision;selectedCentralCommit=$revision;lockSourceCommit=$revision;toolInterface='consumer-central-lock-v1';platform=$(if($IsWindows){'windows'}elseif($IsLinux){'ubuntu'}else{'macos'});baseCommit=$f.BaseRevision;candidateCommit=$boundCandidate;headCommit=$boundCandidate;toolTree=Get-SourceFixtureGitScalar $authority @('rev-parse','HEAD^{tree}');toolPaths=@('scripts','docs/standards','consumer/central-lock-check.py');toolSha256=(Get-FileHash (Join-Path $authority 'consumer/central-lock-check.py') -Algorithm SHA256).Hash.ToLowerInvariant();toolArchiveSha256=('a'*64);lockRevision=('b'*64);lockSchemaVersion=4;activationEpoch=1;admissionSha256=('c'*64);admissionReaderSha256=('d'*64);controls=@{synthetic='not-production-admission'}}}
-                $inputPath=Join-Path $parent 'input.json';Write-FixtureJson $inputPath $input
+                $entryInput=if($Entry-eq'legacy'){$binding}else{[ordered]@{consumerRepositoryId=1;centralRepositoryId=100;consumerRepository='SyuanTsai/Skill-Darktide-Translate';centralOrigin='https://example.test/synthetic-authority.git';publisherAppId=300;event='push';canonicalEvent='push';attempt='1';centralCommit=$revision;selectedCentralCommit=$revision;lockSourceCommit=$revision;toolInterface='consumer-central-lock-v1';platform=$(if($IsWindows){'windows'}elseif($IsLinux){'ubuntu'}else{'macos'});baseCommit=$f.BaseRevision;candidateCommit=$boundCandidate;headCommit=$boundCandidate;toolTree=Get-SourceFixtureGitScalar $authority @('rev-parse','HEAD^{tree}');toolPaths=@('scripts','docs/standards','consumer/central-lock-check.py');toolSha256=(Get-FileHash (Join-Path $authority 'consumer/central-lock-check.py') -Algorithm SHA256).Hash.ToLowerInvariant();toolArchiveSha256=('a'*64);lockRevision=('b'*64);lockSchemaVersion=4;activationEpoch=1;admissionSha256=('c'*64);admissionReaderSha256=('d'*64);controls=@{synthetic='not-production-admission'}}}
+                $inputPath=Join-Path $parent 'input.json';Write-FixtureJson $inputPath $entryInput
                 $out=New-F3ObservationRoot ('entry-'+$Entry+'-'+$Condition+$NameSuffix)
-                [ordered]@{at=[DateTimeOffset]::UtcNow.ToString('o');synthetic=$true;entry=$Entry;condition=$Condition;authorityRevision=$revision;baseRevision=$f.BaseRevision;actualCandidate=$f.CandidateRevision;boundCandidate=$boundCandidate;input=$input;authorityEntrySha256=(Get-FileHash (Join-Path $authority ('scripts/consumer/'+$(if($Entry-eq'legacy'){'Invoke-ConsumerSourceGate.ps1'}else{'Invoke-CentralLockCheck.ps1'}))) -Algorithm SHA256).Hash;moduleSha256=(Get-FileHash (Join-Path $authority 'scripts/consumer/ConsumerGate.psm1') -Algorithm SHA256).Hash;realPackageExecuted=$false;scope='real entry/config/snapshot/preparation/setup/resolver with owned acquisition/runtime and lazy package; validation/leg stopped'}|ConvertTo-Json -Depth 9|Set-Content (Join-Path $out 'fixture-before-entry.json')
+                [ordered]@{at=[DateTimeOffset]::UtcNow.ToString('o');synthetic=$true;entry=$Entry;condition=$Condition;authorityRevision=$revision;baseRevision=$f.BaseRevision;actualCandidate=$f.CandidateRevision;boundCandidate=$boundCandidate;input=$entryInput;authorityEntrySha256=(Get-FileHash (Join-Path $authority ('scripts/consumer/'+$(if($Entry-eq'legacy'){'Invoke-ConsumerSourceGate.ps1'}else{'Invoke-CentralLockCheck.ps1'}))) -Algorithm SHA256).Hash;moduleSha256=(Get-FileHash (Join-Path $authority 'scripts/consumer/ConsumerGate.psm1') -Algorithm SHA256).Hash;realPackageExecuted=$false;scope='real entry/config/snapshot/preparation/setup/resolver with owned acquisition/runtime and lazy package; validation/leg stopped'}|ConvertTo-Json -Depth 9|Set-Content (Join-Path $out 'fixture-before-entry.json')
                 [pscustomobject]@{entry=$Entry;condition=$Condition;fixture=$f;authority=$authority;work=$work;inputPath=$inputPath;child=$child;resolver=$resolver;shim=$shim;binding=$binding;out=$out;expectedError=$expected}
             }
             function Invoke-F2EntryProbe($Probe){
@@ -1252,8 +1252,8 @@ class F2OwnedHost {
                     finally{$p.Dispose()}
                 }
                 $entryPath=Join-Path $Probe.authority ('scripts/consumer/'+$(if($Probe.entry-eq'legacy'){'Invoke-ConsumerSourceGate.ps1'}else{'Invoke-CentralLockCheck.ps1'}))
-                $args=@('-NoProfile','-NonInteractive','-File',$Probe.child,'-Entry',$entryPath,'-Module',(Join-Path $Probe.authority 'scripts/consumer/ConsumerGate.psm1'),'-Authority',$Probe.authority,'-Base',$Probe.fixture.Base,'-Candidate',$Probe.fixture.Candidate,'-Work',$Probe.work,'-InputPath',$Probe.inputPath,'-Resolver',$Probe.resolver,'-Shim',$Probe.shim,'-EntryKind',$Probe.entry,'-Repository',$Probe.fixture.Repository)
-                $entry=Invoke-F2Process (Get-Process -Id $PID).Path $args (Split-Path -Parent $Probe.work) @{}
+                $entryArguments=@('-NoProfile','-NonInteractive','-File',$Probe.child,'-Entry',$entryPath,'-Module',(Join-Path $Probe.authority 'scripts/consumer/ConsumerGate.psm1'),'-Authority',$Probe.authority,'-Base',$Probe.fixture.Base,'-Candidate',$Probe.fixture.Candidate,'-Work',$Probe.work,'-InputPath',$Probe.inputPath,'-Resolver',$Probe.resolver,'-Shim',$Probe.shim,'-EntryKind',$Probe.entry,'-Repository',$Probe.fixture.Repository)
+                $entry=Invoke-F2Process (Get-Process -Id $PID).Path $entryArguments (Split-Path -Parent $Probe.work) @{}
                 $entry|ConvertTo-Json -Depth 6|Set-Content (Join-Path $Probe.out 'entry-result.json')
                 [IO.File]::WriteAllText((Join-Path $Probe.out 'entry.stdout.raw'),$entry.stdout,[Text.UTF8Encoding]::new($false));[IO.File]::WriteAllText((Join-Path $Probe.out 'entry.stderr.raw'),$entry.stderr,[Text.UTF8Encoding]::new($false))
                 $prepared=Test-Path (Join-Path $Probe.work 'source-tools.json') -PathType Leaf
@@ -1398,16 +1398,16 @@ Write-SourceGateFixtureJson $OutputPath $report
 
         # Scenario: Both bound snapshots preserve the reviewed legacy controller and a normal candidate repin.
         # Purpose: The historical entry supports PR and protected push without demanding Lock adoption.
-        It 'InterT10_accepts_bound_legacy_repin_for_<event>' -TestCases @(@{event='pull_request_target'},@{event='push'}) {
-            param($event)
+        It 'InterT10_accepts_bound_legacy_repin_for_<triggerEvent>' -TestCases @(@{triggerEvent='pull_request_target'},@{triggerEvent='push'}) {
+            param($triggerEvent)
             # Given
-            $fixture=New-CompatibilitySnapshotFixture ('legacy-repin-'+$event)
+            $fixture=New-CompatibilitySnapshotFixture ('legacy-repin-'+$triggerEvent)
             $pin=Get-Content -Raw (Join-Path $fixture.Candidate 'config/authority-pin.json')|ConvertFrom-Json
             $pin.commit='b'*40
             Write-FixtureJson (Join-Path $fixture.Candidate 'config/authority-pin.json') $pin
             Save-CompatibilitySnapshot $fixture
             # When / Then
-            {Invoke-CompatibilitySnapshotCheck $fixture $true $event}|Should Not Throw
+            {Invoke-CompatibilitySnapshotCheck $fixture $true $triggerEvent}|Should Not Throw
         }
 
         # Scenario: A complete synthetic Lock snapshot uses the central template or identical protected-base bytes.
@@ -1491,10 +1491,10 @@ try {
             $repositoryId=if($condition-ceq'other-manifest-repository'){'skill-general'}else{'skill-darktide-translate'}
             $baseDrift=if($condition-ceq'base-bootstrap'){'bootstrap'}elseif($condition-ceq'base-workflow'){'workflow'}else{''}
             $fixture=New-CompatibilitySnapshotFixture ('legacy-reject-'+$condition) 'legacy' $repositoryId -InvalidBaseConfig:($condition-ceq'base-config') -BaseControllerDrift $baseDrift
-            $legacy=$true;$event='pull_request_target';$commit=$true
+            $legacy=$true;$triggerEvent='pull_request_target';$commit=$true
             switch($condition){
                 'entry-is-Lock' {$legacy=$false;$commit=$false}
-                'event' {$event='workflow_dispatch';$commit=$false}
+                'event' {$triggerEvent='workflow_dispatch';$commit=$false}
                 'event-repository' {$fixture.Repository='https://example.test/other.git';$commit=$false}
                 'bootstrap' {[IO.File]::AppendAllText((Join-Path $fixture.Candidate 'scripts/Invoke-PinnedAuthority.ps1'),"`n# changed`n")}
                 'workflow' {[IO.File]::AppendAllText((Join-Path $fixture.Candidate '.github/workflows/consumer-gate.yml'),"`n# changed`n")}
@@ -1513,18 +1513,18 @@ try {
             }
             if($commit){Save-CompatibilitySnapshot $fixture}
             # When / Then
-            {Invoke-CompatibilitySnapshotCheck $fixture $legacy $event}|Should Throw
+            {Invoke-CompatibilitySnapshotCheck $fixture $legacy $triggerEvent}|Should Throw
         }
 
         # Scenario: The actual historical Prepare CLI selects a complete bound legacy snapshot.
         # Purpose: Its lazy preparation seam reaches the existing resolver only after all snapshot/closure checks.
-        It 'InterT32_routes_actual_Prepare_to_the_lazy_resolver_for_<event>' -TestCases @(@{event='pull_request_target'},@{event='push'}) {
-            param($event)
+        It 'InterT32_routes_actual_Prepare_to_the_lazy_resolver_for_<triggerEvent>' -TestCases @(@{triggerEvent='pull_request_target'},@{triggerEvent='push'}) {
+            param($triggerEvent)
             # Given: This child observes dispatch only; its synthetic resolver receipt is not a formal tool receipt.
-            $fixture=New-CompatibilitySnapshotFixture ('prepare-routing-'+$event)
+            $fixture=New-CompatibilitySnapshotFixture ('prepare-routing-'+$triggerEvent)
             $parent=Split-Path -Parent $fixture.Candidate
             $bindingPath=Join-Path $parent 'binding.json'
-            Write-FixtureJson $bindingPath ([ordered]@{runId=[guid]::NewGuid().ToString('N');commit=('c'*40);aiiMainTip=('d'*40);baseRevision=$fixture.BaseRevision;candidateRevision=$fixture.CandidateRevision;headRevision=$fixture.CandidateRevision;triggerEvent=$event})
+            Write-FixtureJson $bindingPath ([ordered]@{runId=[guid]::NewGuid().ToString('N');commit=('c'*40);aiiMainTip=('d'*40);baseRevision=$fixture.BaseRevision;candidateRevision=$fixture.CandidateRevision;headRevision=$fixture.CandidateRevision;triggerEvent=$triggerEvent})
             $child=Join-Path $parent 'invoke-prepare-fixture.ps1'
             # A labelled synthetic 6.3.0 variant retains the existing fixture's own payload digest.
             $resolver=Join-Path $parent 'synthetic-630-resolver.ps1'
@@ -4065,7 +4065,7 @@ Describe 'Authority-owned consumer source gate' -Tag 'SYP827-parameterized-pair'
         $inputA=Get-Content -Raw (Join-Path $a 'result.json')|ConvertFrom-Json;$inputB=Get-Content -Raw (Join-Path $b 'result.json')|ConvertFrom-Json
         # Then: no normalization of case data or classifications; run/module/closure metadata is retained separately.
         $inputA.sourceSha256|Should BeExactly $inputB.sourceSha256
-        foreach($input in @($inputA,$inputB)){$input.checkSha256|Should BeExactly $input.productionCheckSha256}
+        foreach($fixtureResult in @($inputA,$inputB)){$fixtureResult.checkSha256|Should BeExactly $fixtureResult.productionCheckSha256}
         $fields=@('discoveryCases','executionCases','testFileInventory','containerFileInventory','discoveredCaseFileInventory','caseDiscoveryCount','caseExecutionCount','containerCount','failedBlockCount','failedContainerCount','terminalStatus','reportedCounts','shardCaseIdentities','shardUnion','complete','errors','candidateSnapshotSha256')
         foreach($field in $fields){(ConvertTo-Json -InputObject $left.$field -Depth 20 -Compress)|Should BeExactly (ConvertTo-Json -InputObject $right.$field -Depth 20 -Compress)}
         $ordered=ConvertTo-Json -InputObject $left.executionCases -Depth 20 -Compress
