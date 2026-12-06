@@ -314,7 +314,7 @@ Describe 'Authority-owned consumer source gate' {
         BeforeAll {
             function New-CompatibilitySnapshotFixture([string]$Name,[string]$Generation='legacy',
                 [string]$RepositoryId='skill-darktide-translate',[switch]$InvalidBaseConfig,[switch]$ProtectedBaseVariant,[switch]$PartialBaseLock,
-                [string]$BaseControllerDrift='') {
+                [string]$BaseControllerDrift='',[switch]$BaseMaintenanceWorkflow) {
                 $parent=Join-Path $TestDrive $Name
                 $candidate=Join-Path $parent 'candidate'
                 $base=Join-Path $parent 'base'
@@ -336,6 +336,14 @@ Describe 'Authority-owned consumer source gate' {
                     if($ProtectedBaseVariant){[IO.File]::AppendAllText((Join-Path $candidate 'scripts/central_lock.py'),"`n# non-production protected-base fixture`n")}
                     if($PartialBaseLock){Remove-Item -LiteralPath (Join-Path $candidate 'scripts/central_lock.py')}
                 }
+                if($BaseMaintenanceWorkflow){
+                    # Immutable object bytes; data only, no workflow or reader execution.
+                    foreach($pair in @(@('scripts/central_lock.py','consumer/bootstrap/central_lock.py'),@('.github/workflows/central-lock.yml','consumer/workflows/central-lock.yml'))){
+                        [IO.File]::WriteAllBytes((Join-Path $candidate $pair[0]),(Invoke-SourceFixtureGitBytes $script:RepositoryRoot @('cat-file','blob',('48d4bb0cfee507d3fbe8213c950b1247a14838e1:'+$pair[1]))))
+                    }
+                    [IO.File]::WriteAllText((Join-Path $candidate '.github/workflows/maintenance.yml'),"name: synthetic-maintenance`non: workflow_dispatch`njobs:`n  local:`n    runs-on: ubuntu-latest`n    steps:`n      - run: echo synthetic`n",[Text.UTF8Encoding]::new($false))
+                }
+
                 if($InvalidBaseConfig){
                     $invalid=Copy-FixtureValue $config;$invalid.sourceRepository='https://example.test/other.git'
                     Write-FixtureJson (Join-Path $candidate 'config/consumer-gate.json') $invalid
@@ -359,6 +367,234 @@ Describe 'Authority-owned consumer source gate' {
             function Invoke-CompatibilitySnapshotCheck($Fixture,[bool]$Legacy=$true,[string]$Event='pull_request_target') {
                 Assert-GateProtectedFilesWithExceptionShrinkOnly $script:RepositoryRoot $Fixture.Base $Fixture.Candidate $Fixture.Entry `
                     $Fixture.BaseRevision $Fixture.CandidateRevision $false $Legacy $Fixture.Repository $Event
+            }
+            $script:F2Authority=$null;$script:F2HostShim=$null
+            function Get-F2Authority {
+                if($script:F2Authority){return $script:F2Authority}
+                $authority=Join-Path $TestDrive 'f2-authority-synthetic'
+                [void][IO.Directory]::CreateDirectory($authority)
+                Copy-Item (Join-Path $script:RepositoryRoot 'scripts') $authority -Recurse
+                Copy-Item (Join-Path $script:RepositoryRoot 'consumer') $authority -Recurse
+                [void][IO.Directory]::CreateDirectory((Join-Path $authority 'docs'))
+                Copy-Item (Join-Path $script:RepositoryRoot 'docs/standards') (Join-Path $authority 'docs') -Recurse
+                [void](Invoke-SourceFixtureGit $authority @('init','-q','-b','main','--template='))
+                [void](Invoke-SourceFixtureGit $authority @('config','user.name','Synthetic fixture'))
+                [void](Invoke-SourceFixtureGit $authority @('config','user.email','fixture@example.test'))
+                [void](Invoke-SourceFixtureGit $authority @('add','.'))
+                [void](Invoke-SourceFixtureGit $authority @('commit','-q','-m','synthetic authority source snapshot'))
+                $script:F2Authority=$authority
+                return $authority
+            }
+            function Get-F2HostShim {
+                if($script:F2HostShim){return $script:F2HostShim}
+                $bin=Join-Path $TestDrive 'f2-owned-host';[void][IO.Directory]::CreateDirectory($bin)
+                $hostPath=(Get-Process -Id $PID).Path
+                if($IsWindows){
+                    $code=@'
+using System; using System.Diagnostics; using System.Text;
+class F2OwnedHost {
+ static string Quote(string s) { var b=new StringBuilder("\"");int n=0;foreach(char c in s){if(c=='\\'){n++;continue;}if(c=='"'){b.Append('\\',n*2+1);b.Append(c);n=0;continue;}b.Append('\\',n);n=0;b.Append(c);}b.Append('\\',n*2);b.Append('"');return b.ToString(); }
+ static int Main(string[] args) {
+  if(System.IO.Path.GetFileNameWithoutExtension(Process.GetCurrentProcess().MainModule.FileName).Equals("go",StringComparison.OrdinalIgnoreCase)){Console.WriteLine("go version go1.26.0 windows/amd64");return 0;}
+  var s=new ProcessStartInfo(@"__HOST__");s.UseShellExecute=false;s.CreateNoWindow=true;s.RedirectStandardOutput=true;s.RedirectStandardError=true;var b=new StringBuilder();foreach(string a in args){if(b.Length>0)b.Append(' ');b.Append(Quote(a));}s.Arguments=b.ToString();using(var p=Process.Start(s)){var o=p.StandardOutput.ReadToEndAsync();var e=p.StandardError.ReadToEndAsync();p.WaitForExit();Console.Out.Write(o.Result);Console.Error.Write(e.Result);return p.ExitCode;}
+ }
+}
+'@
+                    $code=$code.Replace('__HOST__',$hostPath.Replace('"','""'))
+                    $cs=Join-Path $bin 'host.cs';[IO.File]::WriteAllText($cs,$code,[Text.UTF8Encoding]::new($false))
+                    $shim=Join-Path $bin 'pwsh.exe'
+                    & (Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe') /nologo /target:exe ('/out:'+$shim) $cs
+                    if($LASTEXITCODE-ne0){throw 'Owned host shim compilation failed.'}
+                    Copy-Item $shim (Join-Path $bin 'go.exe')
+                }else{
+                    $shim=Join-Path $bin 'pwsh';[IO.File]::WriteAllText($shim,"#!/bin/sh`nexec '"+$hostPath.Replace("'","'\''")+"' `"`$@`"`n",[Text.UTF8Encoding]::new($false))
+                    [IO.File]::WriteAllText((Join-Path $bin 'go'),"#!/bin/sh`necho 'go version go1.26.0 linux/amd64'`n",[Text.UTF8Encoding]::new($false))
+                    foreach($p in @($shim,(Join-Path $bin 'go'))){[IO.File]::SetUnixFileMode($p,[IO.UnixFileMode]'UserRead,UserWrite,UserExecute')}
+                }
+                $script:F2HostShim=$shim;return $shim
+            }
+            function New-F2EntryProbe([string]$Entry,[string]$Condition,[string]$NameSuffix=""){
+                $authority=Get-F2Authority;$shim=Get-F2HostShim
+                $kind=if($Entry-eq'legacy'){'legacy'}else{'lock'}
+                $f=New-CompatibilitySnapshotFixture ('f2-'+$Entry+'-'+$Condition+$NameSuffix) $kind -ProtectedBaseVariant:($Condition-eq'valid-base') -BaseMaintenanceWorkflow:($Condition-eq'cleanup')
+                [void][IO.Directory]::CreateDirectory((Join-Path $f.Candidate 'tests'))
+                [IO.File]::WriteAllText((Join-Path $f.Candidate 'tests/Fixture.Tests.ps1'),'# synthetic lazy inventory data only',[Text.UTF8Encoding]::new($false))
+                Save-CompatibilitySnapshot $f
+                $prior=$f.CandidateRevision;$expected=''
+                switch($Condition){
+                    'cleanup' {Remove-Item (Join-Path $f.Candidate '.github/workflows/maintenance.yml')}
+                    'bootstrap' {[IO.File]::AppendAllText((Join-Path $f.Candidate 'scripts/Invoke-PinnedAuthority.ps1'),"`n# normal controller change`n");$expected='not the reviewed configuration'}
+                    'workflow' { $p=if($Entry-eq'legacy'){'.github/workflows/consumer-gate.yml'}else{'.github/workflows/central-lock.yml'};[IO.File]::AppendAllText((Join-Path $f.Candidate $p),"`n# normal workflow change`n");$expected=if($Entry-eq'legacy'){'not the reviewed configuration'}else{'Protected Lock file differs'}}
+                    'mixed' {[IO.File]::WriteAllText((Join-Path $f.Candidate 'scripts/central_lock.py'),'# synthetic partial adoption');$expected='entrypoint generation'}
+                    'config' {$c=Get-Content -Raw (Join-Path $f.Candidate 'config/consumer-gate.json')|ConvertFrom-Json;$c.repositoryChecks=@();Write-FixtureJson (Join-Path $f.Candidate 'config/consumer-gate.json') $c;$expected='(?i)(consumer.*config|schema|Required repository check)'}
+                    'dispatch' {$c=Get-Content -Raw (Join-Path $f.Candidate 'config/consumer-gate.json')|ConvertFrom-Json;$c.repositoryChecks+=@([pscustomobject]@{id='fixture-extra';kind='general';path='scripts/extra-check.ps1'});[IO.File]::WriteAllText((Join-Path $f.Candidate 'scripts/extra-check.ps1'),'exit 0',[Text.UTF8Encoding]::new($false));Write-FixtureJson (Join-Path $f.Candidate 'config/consumer-gate.json') $c;$expected='Repository check dispatch differs from the protected base'}
+                    'reader' {Remove-Item (Join-Path $f.Candidate 'scripts/central_lock.py');$expected='entrypoint generation'}
+                    'binding' {[IO.File]::AppendAllText((Join-Path $f.Candidate 'config/central-lock-binding.json'),' ');$expected='changed the protected central Lock binding'}
+                    'extra-workflow' {[IO.File]::WriteAllText((Join-Path $f.Candidate '.github/workflows/ordinary-extra.yml'),'name: synthetic-extra',[Text.UTF8Encoding]::new($false));$expected='Unexpected protected workflow'}
+                    'candidate-binding' {$c=Get-Content -Raw (Join-Path $f.Candidate 'config/consumer-gate.json')|ConvertFrom-Json;$c.activeSkills+=@('another-owned-skill');[void][IO.Directory]::CreateDirectory((Join-Path $f.Candidate 'skills/another-owned-skill'));[IO.File]::WriteAllText((Join-Path $f.Candidate 'skills/another-owned-skill/SKILL.md'),'synthetic',[Text.UTF8Encoding]::new($false));Write-FixtureJson (Join-Path $f.Candidate 'config/consumer-gate.json') $c;$expected='Protected checkout differs from tree: config/consumer-gate.json'}
+                }
+                if($Condition-notin@('valid','valid-template','valid-base','receipt','closure','other-run')){Save-CompatibilitySnapshot $f}
+                $boundCandidate=if($Condition-eq'candidate-binding'){$prior}else{$f.CandidateRevision}
+                $parent=Split-Path -Parent $f.Candidate;$work=Join-Path $parent 'work';[void][IO.Directory]::CreateDirectory($work)
+                $resolver=Join-Path $parent 'resolver.ps1';[IO.File]::WriteAllText($resolver,(@(
+'param($PolicyPath,$ToolName,[switch]$Install,$InstallRoot,$ExpectedGoRuntimeVersion,$RunId,$OutputPath,$AcquisitionTimeoutSeconds)'
+'$ErrorActionPreference=''Stop'''
+'$authority=[IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $PolicyPath) ''../..''))'
+'$policy=Get-Content -Raw $PolicyPath|ConvertFrom-Json'
+'if($ToolName-eq''pester''){'
+'    # A self-authored lazy module is test data, never the approved downloaded package.'
+'    $version=[string]$policy.tools.pester.approvedPayload.version'
+'    if($version-cne''6.3.0''){throw ''This current-policy fixture requires exact 6.3.0.''}'
+'    $payload=Join-Path $PSScriptRoot (''payload/Pester/''+$version)'
+'    [void][IO.Directory]::CreateDirectory($payload)'
+'    [IO.File]::WriteAllText((Join-Path $payload ''Pester.psd1''),"@{ModuleVersion=''$version'';RootModule=''Pester.psm1'';FunctionsToExport=@(''New-PesterConfiguration'',''Invoke-Pester'')}",[Text.UTF8Encoding]::new($false))'
+'    $module=@'''
+'function New-PesterConfiguration {'
+' [pscustomobject]@{Run=[pscustomobject]@{Path=$null;PassThru=$false;RepoRoot=$null;SkipRun=$false};Output=[pscustomobject]@{Verbosity=$null};TestRegistry=[pscustomobject]@{Enabled=$true}}'
+'}'
+'function Invoke-Pester($Configuration){'
+' $path=[WildcardPattern]::Unescape([string]$Configuration.Run.Path)'
+' $files=if(Test-Path $path -PathType Container){@(Get-ChildItem $path -File -Recurse -Filter ''*.Tests.ps1'')}else{@(Get-Item $path)}'
+' $discovery=[bool]$Configuration.Run.SkipRun'
+' $tests=@(foreach($file in $files){[pscustomobject]@{ScriptBlock=(Get-Command $file.FullName -CommandType ExternalScript).ScriptBlock;ExpandedPath=''fixture.case'';Result=$(if($discovery){''NotRun''}else{''Passed''});Executed=(-not$discovery)}})'
+' [pscustomobject]@{Result=$(if($discovery){''NotRun''}else{''Passed''});Tests=$tests;Containers=@($files|ForEach-Object{[pscustomobject]@{Name=$_.FullName}});TotalCount=$tests.Count;PassedCount=$(if($discovery){0}else{$tests.Count});FailedCount=0;SkippedCount=0;InconclusiveCount=0;NotRunCount=$(if($discovery){$tests.Count}else{0});FailedBlocksCount=0;FailedContainersCount=0}'
+'}'
+'''@'
+'    [IO.File]::WriteAllText((Join-Path $payload ''Pester.psm1''),$module,[Text.UTF8Encoding]::new($false))'
+'    [IO.File]::WriteAllText((Join-Path $payload ''PSGetModuleInfo.xml''),''<synthetic-fixture />'',[Text.UTF8Encoding]::new($false))'
+'    $f2Inputs=@{ToolName=$ToolName;InstallRoot=$InstallRoot;RunId=$RunId;OutputPath=$OutputPath;PolicyPath=$PolicyPath}'
+'    . (Join-Path $authority ''scripts/Resolve-StandardValidationTool.ps1'') -PolicyPath $PolicyPath -ValidatePolicyOnly|Out-Null'
+'    foreach($pair in $f2Inputs.GetEnumerator()){Set-Variable -Name $pair.Key -Value $pair.Value}'
+'    $version=''6.3.0'''
+'    $fixtureApproval=@{version=$version;sha256=Get-ApprovedPesterPayloadSha256 (Get-DirectoryClosureIdentity (Join-Path $PSScriptRoot ''payload'')) $version}'
+'    function Get-PSRepository {[CmdletBinding()]param($Name)[pscustomobject]@{SourceLocation=''https://www.powershellgallery.com/api/v2''}}'
+'    function Find-Module {[CmdletBinding()]param($Name,$Repository)[pscustomobject]@{Version=$version}}'
+'    function Save-Module {[CmdletBinding()]param($Name,$Repository,$RequiredVersion,$Path,[switch]$Force)Copy-Item (Join-Path $PSScriptRoot ''payload/Pester'') $Path -Recurse}'
+'    $receipt=Resolve-Pester $true ''https://www.powershellgallery.com/api/v2'' $fixtureApproval $InstallRoot'
+'    $receipt[''toolName'']=''pester'';$receipt[''frozenForRun'']=$true;$receipt[''resolutionRunId'']=$RunId'
+'    $receipt|ConvertTo-Json -Depth 14|Set-Content $OutputPath'
+'    @{synthetic=$true;runId=$RunId;policyPath=$PolicyPath;policySha256=(Get-FileHash $PolicyPath -Algorithm SHA256).Hash.ToLowerInvariant();officialApproval=$policy.tools.pester.approvedPayload;fixtureApproval=$fixtureApproval;receiptSha256=(Get-FileHash $OutputPath -Algorithm SHA256).Hash.ToLowerInvariant();realPackageExecuted=$false}|ConvertTo-Json -Depth 7|Set-Content (Join-Path (Split-Path -Parent $OutputPath) ''fixture-resolver-observation.json'')'
+'}else{'
+'    [void][IO.Directory]::CreateDirectory($InstallRoot)'
+'    $file=Join-Path $InstallRoot ($ToolName+''.fixture-data'')'
+'    [IO.File]::WriteAllText($file,''synthetic, never executed'',[Text.UTF8Encoding]::new($false))'
+'    $hash=(Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()'
+'    @{toolName=$ToolName;resolvedVersion=''1.0.0'';executablePath=$file;executableSha256=$hash;modulePath=$file;nodePath=$file;nodeSha256=$hash;entryPointPath=$file;entryPointSha256=$hash}|ConvertTo-Json|Set-Content $OutputPath'
+'}'
+)-join"`n"),[Text.UTF8Encoding]::new($false))
+                $child=Join-Path $parent 'entry-child.ps1';[IO.File]::WriteAllText($child,(@(
+'param($Entry,$Module,$Authority,$Base,$Candidate,$Work,$InputPath,$Resolver,$Shim,$EntryKind,$Repository)'
+'$ErrorActionPreference=''Stop'''
+'Import-Module $Module -Force'
+'$global:F2Module=$Module;$global:F2Shim=$Shim'
+'$env:CONSUMER_GATE_RESOLVER_SCRIPT_PATH=$Resolver'
+'$env:CONSUMER_GATE_EVENT_REPOSITORY=$Repository'
+'$env:PATH=(Split-Path -Parent $Shim)+[IO.Path]::PathSeparator+$env:PATH'
+'$loaded=Get-Module ConsumerGate'
+'& $loaded {'
+' function script:Install-GatePowerShell($AuthorityRoot,$WorkRoot,$Platform,$Token){'
+'  $directory=Join-Path $WorkRoot ''runtime/fixture-host'';[void][IO.Directory]::CreateDirectory($directory)'
+'  $path=Join-Path $directory $(if($IsWindows){''pwsh.exe''}else{''pwsh''})'
+'  [IO.File]::Copy($global:F2Shim,$path,$false)'
+'  if(-not$IsWindows){[IO.File]::SetUnixFileMode($path,[IO.UnixFileMode]''UserRead,UserWrite,UserExecute'')}'
+'  [pscustomobject]@{executablePath=$path;executableSha256=(Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant();version=$PSVersionTable.PSVersion.ToString();archiveSha256=(''0''*64)}'
+' }'
+' function script:Invoke-GateValidation($AuthorityRoot,$CandidateRoot,$WorkRoot,$Binding,$Config,$PowerShell){'
+'  $Binding|ConvertTo-Json -Depth 6|Set-Content (Join-Path $WorkRoot ''fixture-entry-binding.json'')'
+'  throw ''SYNTHETIC_PREPARATION_OBSERVED'''
+' }'
+'}'
+'function global:Import-Module {'
+' [CmdletBinding()]param([Parameter(Position=0)]$Name,[switch]$Force,[switch]$PassThru,[string]$Scope,[switch]$Global,[switch]$DisableNameChecking)'
+' if([IO.Path]::GetFileName([string]$Name)-ieq''ConsumerGate.psm1''){return}'
+' $forward=@{}+$PSBoundParameters;[void]$forward.Remove(''Scope'');$forward[''Global'']=$true'
+' Microsoft.PowerShell.Core\Import-Module @forward'
+'}'
+'function global:Invoke-GateValidation($AuthorityRoot,$CandidateRoot,$WorkRoot,$Binding,$Config,$PowerShell){'
+' $Binding|ConvertTo-Json -Depth 6|Set-Content (Join-Path $WorkRoot ''fixture-entry-binding.json'')'
+' throw ''SYNTHETIC_PREPARATION_OBSERVED'''
+'}'
+'try{'
+' if($EntryKind-eq''legacy''){'
+'  & $Entry -Interface consumer-gate-v1 -Phase prepare -AuthorityBindingPath $InputPath -BaseRoot $Base -CandidateRoot $Candidate -WorkRoot $Work -Platform $(if($IsWindows){''windows''}elseif($IsLinux){''linux''}else{''macos''})'
+'  exit $LASTEXITCODE'
+' }else{'
+'  & $Entry -AttemptPath $InputPath -BaseRoot $Base -CandidateRoot $Candidate -WorkRoot $Work'
+' }'
+'}catch{'
+' if($_.Exception.Message-ceq''SYNTHETIC_PREPARATION_OBSERVED''){[Console]::Out.WriteLine(''Synthetic stop after real preparation; no validation or success leg.'');exit 0}'
+' [Console]::Error.WriteLine($_.Exception.Message);exit 1'
+'}'
+)-join"`n"),[Text.UTF8Encoding]::new($false))
+                $revision=Get-SourceFixtureGitScalar $authority @('rev-parse','HEAD')
+                $binding=[ordered]@{runId=[guid]::NewGuid().ToString('N');commit=$revision;aiiMainTip=$revision;baseRevision=$f.BaseRevision;candidateRevision=$boundCandidate;headRevision=$boundCandidate;triggerEvent='push';canonicalEvent='push'}
+                $input=if($Entry-eq'legacy'){$binding}else{[ordered]@{consumerRepositoryId=1;centralRepositoryId=100;consumerRepository='SyuanTsai/Skill-Darktide-Translate';centralOrigin='https://example.test/synthetic-authority.git';publisherAppId=300;event='push';canonicalEvent='push';attempt='1';centralCommit=$revision;selectedCentralCommit=$revision;lockSourceCommit=$revision;toolInterface='consumer-central-lock-v1';platform=$(if($IsWindows){'windows'}elseif($IsLinux){'ubuntu'}else{'macos'});baseCommit=$f.BaseRevision;candidateCommit=$boundCandidate;headCommit=$boundCandidate;toolTree=Get-SourceFixtureGitScalar $authority @('rev-parse','HEAD^{tree}');toolPaths=@('scripts','docs/standards','consumer/central-lock-check.py');toolSha256=(Get-FileHash (Join-Path $authority 'consumer/central-lock-check.py') -Algorithm SHA256).Hash.ToLowerInvariant();toolArchiveSha256=('a'*64);lockRevision=('b'*64);lockSchemaVersion=4;activationEpoch=1;admissionSha256=('c'*64);admissionReaderSha256=('d'*64);controls=@{synthetic='not-production-admission'}}}
+                $inputPath=Join-Path $parent 'input.json';Write-FixtureJson $inputPath $input
+                $observationRoot=if($env:SYP827_FIX2_EVIDENCE_ROOT){$env:SYP827_FIX2_EVIDENCE_ROOT}else{Join-Path $TestDrive 'f2-observations'}
+                $out=Join-Path $observationRoot ($Entry+'-'+$Condition+$NameSuffix);[void][IO.Directory]::CreateDirectory($out)
+                [ordered]@{at=[DateTimeOffset]::UtcNow.ToString('o');synthetic=$true;entry=$Entry;condition=$Condition;authorityRevision=$revision;baseRevision=$f.BaseRevision;actualCandidate=$f.CandidateRevision;boundCandidate=$boundCandidate;input=$input;authorityEntrySha256=(Get-FileHash (Join-Path $authority ('scripts/consumer/'+$(if($Entry-eq'legacy'){'Invoke-ConsumerSourceGate.ps1'}else{'Invoke-CentralLockCheck.ps1'}))) -Algorithm SHA256).Hash;moduleSha256=(Get-FileHash (Join-Path $authority 'scripts/consumer/ConsumerGate.psm1') -Algorithm SHA256).Hash;realPackageExecuted=$false;scope='real entry/config/snapshot/preparation/setup/resolver with owned acquisition/runtime and lazy package; validation/leg stopped'}|ConvertTo-Json -Depth 9|Set-Content (Join-Path $out 'fixture-before-entry.json')
+                [pscustomobject]@{entry=$Entry;condition=$Condition;fixture=$f;authority=$authority;work=$work;inputPath=$inputPath;child=$child;resolver=$resolver;shim=$shim;binding=$binding;out=$out;expectedError=$expected}
+            }
+            function Invoke-F2EntryProbe($Probe){
+                function Invoke-F2Process($Executable,[string[]]$Arguments,$Directory,$Environment){
+                    $start=[Diagnostics.ProcessStartInfo]::new();$start.FileName=$Executable;$start.WorkingDirectory=$Directory
+                    $start.UseShellExecute=$false;$start.CreateNoWindow=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+                    foreach($arg in $Arguments){[void]$start.ArgumentList.Add($arg)}
+                    foreach($key in $Environment.Keys){$start.Environment[$key]=[string]$Environment[$key]}
+                    $p=[Diagnostics.Process]::new();$p.StartInfo=$start
+                    try{[void]$p.Start();$stdout=$p.StandardOutput.ReadToEndAsync();$stderr=$p.StandardError.ReadToEndAsync();$p.WaitForExit();[pscustomobject]@{exit=$p.ExitCode;stdout=$stdout.Result;stderr=$stderr.Result;command=@($Executable)+$Arguments}}
+                    finally{$p.Dispose()}
+                }
+                $entryPath=Join-Path $Probe.authority ('scripts/consumer/'+$(if($Probe.entry-eq'legacy'){'Invoke-ConsumerSourceGate.ps1'}else{'Invoke-CentralLockCheck.ps1'}))
+                $args=@('-NoProfile','-NonInteractive','-File',$Probe.child,'-Entry',$entryPath,'-Module',(Join-Path $Probe.authority 'scripts/consumer/ConsumerGate.psm1'),'-Authority',$Probe.authority,'-Base',$Probe.fixture.Base,'-Candidate',$Probe.fixture.Candidate,'-Work',$Probe.work,'-InputPath',$Probe.inputPath,'-Resolver',$Probe.resolver,'-Shim',$Probe.shim,'-EntryKind',$Probe.entry,'-Repository',$Probe.fixture.Repository)
+                $entry=Invoke-F2Process (Get-Process -Id $PID).Path $args (Split-Path -Parent $Probe.work) @{}
+                $entry|ConvertTo-Json -Depth 6|Set-Content (Join-Path $Probe.out 'entry-result.json')
+                [IO.File]::WriteAllText((Join-Path $Probe.out 'entry.stdout.raw'),$entry.stdout,[Text.UTF8Encoding]::new($false));[IO.File]::WriteAllText((Join-Path $Probe.out 'entry.stderr.raw'),$entry.stderr,[Text.UTF8Encoding]::new($false))
+                $prepared=Test-Path (Join-Path $Probe.work 'source-tools.json') -PathType Leaf
+                if($prepared){
+                    Copy-Item (Join-Path $Probe.work 'source-tools.json') (Join-Path $Probe.out 'prepared-source-tools.json')
+                    Copy-Item (Join-Path $Probe.work 'runtime/consumer-runtime-receipt.json') (Join-Path $Probe.out 'prepared-runtime-receipt.json')
+                    Copy-Item (Join-Path $Probe.work 'source-tools/fixture-resolver-observation.json') (Join-Path $Probe.out 'prepared-resolver-observation.json')
+                }
+                $check=[pscustomobject]@{exit=$null;stderr='not reached';stdout=''};$version=$null;$success=$false
+                if($entry.exit-eq0-and$prepared){
+                    $setup=Read-GateJson (Join-Path $Probe.work 'source-tools.json') 'synthetic setup';$version=$setup.pesterVersion
+                    $binding=if($Probe.entry-eq'lock'){Read-GateJson (Join-Path $Probe.work 'fixture-entry-binding.json') 'synthetic entry binding'}else{[pscustomobject]$Probe.binding}
+                    $runtime=Read-GateJson (Join-Path $Probe.work 'runtime/consumer-runtime-receipt.json') 'synthetic runtime'
+                    $adapterPath=Join-Path $Probe.work 'probe-adapter.json'
+                    $config=Get-Content -Raw (Join-Path $Probe.fixture.Candidate 'config/consumer-gate.json')|ConvertFrom-Json
+                    New-GateAdapter $adapterPath $config $setup $runtime.executablePath
+                    $adapter=Read-GateJson $adapterPath 'synthetic adapter'
+                    Assert-GateAdapterExecutableBindings @($adapter.checks) $setup $runtime.executablePath
+                    $runRoot=Join-Path $Probe.work $binding.runId;$candidate=Join-Path $runRoot 'candidate'
+                    [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $Probe.work 'source-tools/candidate.zip'),$candidate)
+                    $receiptPath=Join-Path $Probe.work 'source-tools/receipt-pester.json'
+                    $receipt=Read-GateJson $receiptPath 'synthetic Pester receipt'
+                    if($Probe.condition-eq'closure'){[IO.File]::AppendAllText((Join-Path $receipt.installRoot 'Pester/6.3.0/Pester.psm1'),' changed')}
+                    if($Probe.condition-eq'receipt'){[IO.File]::AppendAllText($receiptPath,' ')}
+                    if($Probe.condition-eq'other-run'){
+                        $otherProbe=New-F2EntryProbe $Probe.entry 'valid' '-other-run'
+                        $otherResult=Invoke-F2EntryProbe $otherProbe
+                        if($otherResult.entryExit-ne0-or-not$otherResult.prepared){throw 'Other normal run did not prepare.'}
+                        $otherReceipt=Join-Path $otherProbe.work 'source-tools/receipt-pester.json'
+                        Copy-Item $otherReceipt $receiptPath -Force
+                        [ordered]@{synthetic=$true;currentBinding=$binding;otherBinding=$otherProbe.binding;otherObservation=$otherProbe.out;transferredReceiptSha256=(Get-FileHash $otherReceipt -Algorithm SHA256).Hash}|ConvertTo-Json -Depth 8|Set-Content (Join-Path $Probe.out 'other-run-transfer.json')
+                    }
+                    $pesterCheck=@($adapter.checks|Where-Object id -eq 'repository-pester')[0]
+                    $check=Invoke-F2Process $pesterCheck.executable @($pesterCheck.arguments) $candidate @{STANDARD_VALIDATION_CORE_RUN_ID=$binding.runId;STANDARD_VALIDATION_CORE_CHECK_ID='repository-pester';STANDARD_VALIDATION_CORE_SKILLS=($config.activeSkills-join';')}
+                    $check|ConvertTo-Json -Depth 6|Set-Content (Join-Path $Probe.out 'check-result.json')
+                    $ledgerPath=Join-Path $runRoot 'repository-pester-case-inventory-v1.json'
+                    if(Test-Path $ledgerPath){$ledger=Read-GateJson $ledgerPath 'synthetic ledger';$success=$ledger.complete-eq$true-and$ledger.terminalStatus-eq'complete';Copy-Item $ledgerPath (Join-Path $Probe.out 'case-ledger.json')}
+                    Copy-Item (Join-Path $Probe.work 'source-tools.json') (Join-Path $Probe.out 'source-tools.json')
+                    Copy-Item $receiptPath (Join-Path $Probe.out 'receipt-pester.json')
+                    Copy-Item (Join-Path $Probe.work 'source-tools/fixture-resolver-observation.json') (Join-Path $Probe.out 'resolver-observation.json')
+                    $binding|ConvertTo-Json -Depth 6|Set-Content (Join-Path $Probe.out 'entry-binding.json')
+                }
+                $leg=@(Get-ChildItem (Join-Path $Probe.work 'receipts') -Filter 'leg-*.json' -ErrorAction SilentlyContinue).Count-gt0
+                $result=[pscustomobject]@{entryExit=$entry.exit;entryError=$entry.stderr;prepared=$prepared;resolvedVersion=$version;checkExit=$check.exit;checkError=$check.stderr;successLedger=$success;successLeg=$leg;synthetic=$true;realPackageExecuted=$false}
+                $result|ConvertTo-Json -Depth 6|Set-Content (Join-Path $Probe.out 'result.json')
+                [IO.File]::WriteAllText((Join-Path $Probe.out 'check.stdout.raw'),$check.stdout,[Text.UTF8Encoding]::new($false));[IO.File]::WriteAllText((Join-Path $Probe.out 'check.stderr.raw'),$check.stderr,[Text.UTF8Encoding]::new($false))
+                $result
             }
             function Save-CompatibilitySnapshot($Fixture) {
                 $Fixture.CandidateRevision=Save-ExceptionFixtureCandidate $Fixture.Candidate 'change one fixture condition'
@@ -387,6 +623,63 @@ Describe 'Authority-owned consumer source gate' {
             $fixture=New-CompatibilitySnapshotFixture ('lock-'+$mode) 'lock' -ProtectedBaseVariant:($mode-ceq'protected-base')
             # When / Then
             {Invoke-CompatibilitySnapshotCheck $fixture $false}|Should Not Throw
+        }
+
+        # Scenario: A protected Lock base contains an ordinary workflow which the candidate removes.
+        # Purpose: Characterize official candidate-only policy and preserve its accepted cleanup behavior.
+        It 'InterT21_preserves_official_Lock_workflow_cleanup_acceptance' {
+            # Given: All files and synthetic Git histories belong to this test; no workflow is executed.
+            $fixture=New-CompatibilitySnapshotFixture 'workflow-cleanup' 'lock' -BaseMaintenanceWorkflow
+            Remove-Item -LiteralPath (Join-Path $fixture.Candidate '.github/workflows/maintenance.yml')
+            Save-CompatibilitySnapshot $fixture
+            $baseConfig=Assert-GateConfig $script:RepositoryRoot $fixture.Base $fixture.Repository
+            $candidateConfig=Assert-GateConfig $script:RepositoryRoot $fixture.Candidate $fixture.Repository
+            ($baseConfig.Config.repositoryChecks|ConvertTo-Json -Compress)|Should BeExactly ($candidateConfig.Config.repositoryChecks|ConvertTo-Json -Compress)
+            foreach($endpoint in @(@{root=$fixture.Base;revision=$fixture.BaseRevision},@{root=$fixture.Candidate;revision=$fixture.CandidateRevision})){
+                $snapshot=Get-GateProtectedSnapshot $endpoint.root $endpoint.revision
+                foreach($path in @('scripts/central_lock.py','.github/workflows/central-lock.yml','config/central-lock-binding.json')){$snapshot[$path]|Should Not BeNullOrEmpty}
+                $snapshot['scripts/Invoke-PinnedAuthority.ps1']|Should BeNullOrEmpty
+                $snapshot['config/authority-pin.json']|Should BeNullOrEmpty
+            }
+            $root=if($env:SYP827_FIX1_EVIDENCE_ROOT){$env:SYP827_FIX1_EVIDENCE_ROOT}else{Join-Path $TestDrive 'fix1-observations'}
+            $out=Join-Path $root 'workflow-cleanup';[void][IO.Directory]::CreateDirectory($out)
+            $official=Join-Path $out 'OfficialConsumerGate.psm1'
+            $officialRef='ef0726612d9945405b35add192909d167e1d848c:scripts/consumer/ConsumerGate.psm1'
+            [IO.File]::WriteAllBytes($official,(Invoke-SourceFixtureGitBytes $script:RepositoryRoot @('cat-file','blob',$officialRef)))
+            $child=Join-Path $out 'check-protected-files.ps1'
+            [IO.File]::WriteAllText($child,@'
+param($Module,$Authority,$Base,$Candidate,$BaseRevision,$CandidateRevision,$Repository,$Hooks)
+$ErrorActionPreference='Stop'
+try {
+    Import-Module $Module -Force
+    [void][IO.Directory]::CreateDirectory($Hooks)
+    Initialize-GateGitHooks $Hooks -AuthorityRoot $Authority
+    $entry=Get-GateManifestEntry $Authority 'skill-darktide-translate'
+    Assert-GateProtectedFilesWithExceptionShrinkOnly $Authority $Base $Candidate $entry $BaseRevision $CandidateRevision $false
+    [Console]::Out.WriteLine('Accepted normal protected-base Lock cleanup.')
+    exit 0
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+'@,[Text.UTF8Encoding]::new($false))
+            Copy-Item -LiteralPath $fixture.Base -Destination (Join-Path $out 'base-snapshot') -Recurse
+            Copy-Item -LiteralPath $fixture.Candidate -Destination (Join-Path $out 'candidate-snapshot') -Recurse
+            [ordered]@{at=[DateTimeOffset]::UtcNow.ToString('o');synthetic=$true;scope='protected-file wrapper characterization, not admission or actual Lock entry';officialRef=$officialRef;baseRevision=$fixture.BaseRevision;candidateRevision=$fixture.CandidateRevision;repository=$fixture.Repository;configAndDispatchPreflight=$true;physicalSnapshots='copied before either protected-file execution';files=@(Get-ChildItem -LiteralPath $out -File -Recurse|ForEach-Object{@{path=[IO.Path]::GetRelativePath($out,$_.FullName);sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}})}|ConvertTo-Json -Depth 8|Set-Content (Join-Path $out 'fixture-before-execution.json')
+            $runs=@()
+            foreach($variant in @(@{name='official';module=$official},@{name='candidate';module=$script:GateModule})){
+                $start=[Diagnostics.ProcessStartInfo]::new();$start.FileName=(Get-Process -Id $PID).Path
+                $start.UseShellExecute=$false;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+                foreach($arg in @('-NoProfile','-NonInteractive','-File',$child,'-Module',$variant.module,'-Authority',$script:RepositoryRoot,'-Base',$fixture.Base,'-Candidate',$fixture.Candidate,'-BaseRevision',$fixture.BaseRevision,'-CandidateRevision',$fixture.CandidateRevision,'-Repository',$fixture.Repository,'-Hooks',(Join-Path $out ($variant.name+'-hooks')))){[void]$start.ArgumentList.Add($arg)}
+                $process=[Diagnostics.Process]::new();$process.StartInfo=$start
+                try{[void]$process.Start();$stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync();$process.WaitForExit();$result=[ordered]@{name=$variant.name;exit=$process.ExitCode;command=@($start.ArgumentList);stdout=$stdout.Result;stderr=$stderr.Result}}
+                finally{$process.Dispose()}
+                [IO.File]::WriteAllText((Join-Path $out ($variant.name+'.stdout.raw')),$result.stdout,[Text.UTF8Encoding]::new($false))
+                [IO.File]::WriteAllText((Join-Path $out ($variant.name+'.stderr.raw')),$result.stderr,[Text.UTF8Encoding]::new($false))
+                $runs+=$result
+            }
+            $runs|ConvertTo-Json -Depth 8|Set-Content (Join-Path $out 'runs.json')
+            # When / Then: official accepted policy remains the control; the fixed candidate must accept too.
+            if($runs[0].exit-ne0){throw "Official characterization failed: $($runs[0].stderr)"}
+            if($runs[1].exit-ne0){throw "Candidate rejected official normal cleanup: $($runs[1].stderr)"}
+            $runs[1].exit|Should Be 0
         }
 
         # Scenario: One legacy prerequisite or trusted event is changed at a time.
@@ -489,6 +782,41 @@ exit $LASTEXITCODE
             if($exitCode-ne0){throw "Actual Prepare exit=$exitCode : $($output-join' ')"}
             Test-Path -LiteralPath (Join-Path $work 'fixture-resolver-observation.json')|Should Be $true
             Test-Path -LiteralPath (Join-Path $work 'consumer-leg-receipt.json')|Should Be $false
+        }
+
+        # Scenario: Real legacy Prepare and Lock driver use valid synthetic snapshots or one normal rejected condition.
+        # Purpose: Retain actual preparation/setup/resolver and separately validate the bound receipt using the real check.
+        It 'InterT33_checks_actual_<entry>_entry_<condition>' -TestCases @(
+            @{entry='legacy';condition='valid'},@{entry='lock';condition='valid-template'},@{entry='lock';condition='valid-base'},@{entry='lock';condition='cleanup'},
+            @{entry='legacy';condition='bootstrap'},@{entry='legacy';condition='workflow'},@{entry='legacy';condition='mixed'},@{entry='legacy';condition='config'},
+            @{entry='lock';condition='dispatch'},@{entry='lock';condition='reader'},@{entry='lock';condition='binding'},@{entry='lock';condition='workflow'},@{entry='lock';condition='extra-workflow'},
+            @{entry='legacy';condition='candidate-binding'},@{entry='lock';condition='candidate-binding'},
+            @{entry='legacy';condition='receipt'},@{entry='lock';condition='receipt'},@{entry='legacy';condition='closure'},@{entry='lock';condition='closure'},@{entry='legacy';condition='other-run'},@{entry='lock';condition='other-run'}
+        ) {
+            param($entry,$condition)
+            # Given: acquisition and external execution are synthetic; identity/config/snapshot/setup/closure functions are real.
+            $probe=New-F2EntryProbe $entry $condition
+            $result=Invoke-F2EntryProbe $probe
+            # When / Then: no success leg is ever emitted by this preparation-only harness.
+            $result.successLeg|Should Be $false
+            $early=$condition-cin@('bootstrap','workflow','mixed','config','dispatch','reader','binding','extra-workflow','candidate-binding')
+            if($condition-eq'workflow'-and$entry-eq'lock'){$early=$true}
+            if($early){
+                $result.entryExit|Should Not Be 0
+                $result.prepared|Should Be $false
+                $result.entryError|Should Match $probe.expectedError
+            }else{
+                if($result.entryExit-ne0-or-not$result.prepared){throw "Actual $entry prepare failed: $($result.entryError)"}
+                $result.resolvedVersion|Should Be '6.3.0'
+                if($condition-cin@('receipt','closure','other-run')){
+                    $result.checkExit|Should Be 1
+                    $result.checkError|Should Match $(if($condition-eq'closure'){'Verified Pester closure bytes changed'}else{'Verified Pester receipt changed'})
+                    $result.successLedger|Should Be $false
+                }else{
+                    if($result.checkExit-ne0){throw "Bound repository check failed: $($result.checkError)"}
+                    $result.successLedger|Should Be $true
+                }
+            }
         }
 
         # Scenario: Git tree and checkout disagree, or one protected path has noncanonical spelling/type.
@@ -2204,6 +2532,191 @@ if($LASTEXITCODE-ne0){throw 'Fixture git commit failed.'}
         @($ast.ScriptRequirements.RequiredModules).Count|Should Be 0
     }
 
+    # Scenario: A normal general check binds the same optional Pester hashes with historical and policy-approved versions.
+    # Purpose: Diagnose the native version gate without importing or executing any Pester payload or altering validation.
+    It 'InterT45_allows_policy_version_<version>_through_native_binding' -TestCases @(@{version='6.2.0'},@{version='6.3.0'},@{version='6.3.1';expected=1},@{version='6.3';expected=1},@{version='v6.3.0';expected=1},@{version='empty';expected=1;emptyVersion=$true}) {
+        param($version,$expected=0,$emptyVersion=$false)
+        # Given: Mode=general officially accepts well-formed optional Pester bindings and never loads a module.
+        $candidate=Join-Path $TestDrive ('normal-binding-'+$version)
+        [void][IO.Directory]::CreateDirectory((Join-Path $candidate 'config'))
+        [void][IO.Directory]::CreateDirectory((Join-Path $candidate 'scripts'))
+        [IO.File]::WriteAllText((Join-Path $candidate 'scripts/check.ps1'),"exit 0`n",[Text.UTF8Encoding]::new($false))
+        Write-FixtureJson (Join-Path $candidate 'config/consumer-gate.json') ([ordered]@{schemaVersion=1;repositoryId='fixture';sourceRepository='https://example.test/fixture.git';activeSkills=@('fixture');repositoryChecks=@(@{id='general';kind='general';path='scripts/check.ps1'})})
+        $receiptHash=(Get-FileHash (Join-Path $candidate 'config/consumer-gate.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+        $manifestHash=(Get-FileHash (Join-Path $candidate 'scripts/check.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()
+        $root=if($env:SYP827_FIX1_EVIDENCE_ROOT){$env:SYP827_FIX1_EVIDENCE_ROOT}else{Join-Path $TestDrive 'fix1-observations'}
+        $out=Join-Path $root ('native-binding-'+$version);[void][IO.Directory]::CreateDirectory($out)
+        Copy-Item -LiteralPath $candidate -Destination (Join-Path $out 'candidate-before-execution') -Recurse
+        $start=[Diagnostics.ProcessStartInfo]::new();$start.FileName=(Get-Process -Id $PID).Path
+        $start.WorkingDirectory=$candidate;$start.UseShellExecute=$false;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+        foreach($arg in @('-NoProfile','-NonInteractive','-File',(Join-Path $script:RepositoryRoot 'scripts/consumer/Invoke-ConsumerRepositoryCheck.ps1'),'-Mode','general','-PesterReceiptSha256',$receiptHash,'-PesterManifestSha256',$manifestHash,'-PesterVersion',$(if($emptyVersion){''}else{$version}))){[void]$start.ArgumentList.Add($arg)}
+        $start.Environment['STANDARD_VALIDATION_CORE_RUN_ID']='fixture-run'
+        $start.Environment['STANDARD_VALIDATION_CORE_CHECK_ID']='repository-general'
+        $start.Environment['STANDARD_VALIDATION_CORE_SKILLS']='fixture'
+        [ordered]@{at=[DateTimeOffset]::UtcNow.ToString('o');synthetic=$true;version=$version;command=@($start.ArgumentList);scope='normal general/native binding; no receipt verification or Pester module execution';receiptHash=$receiptHash;manifestHash=$manifestHash}|ConvertTo-Json -Depth 5|Set-Content (Join-Path $out 'fixture-before-execution.json')
+        $process=[Diagnostics.Process]::new();$process.StartInfo=$start
+        try{[void]$process.Start();$stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync();$process.WaitForExit();$result=[ordered]@{exit=$process.ExitCode;stdout=$stdout.Result;stderr=$stderr.Result}}
+        finally{$process.Dispose()}
+        $result|ConvertTo-Json -Depth 4|Set-Content (Join-Path $out 'result.json')
+        [IO.File]::WriteAllText((Join-Path $out 'stdout.raw'),$result.stdout,[Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $out 'stderr.raw'),$result.stderr,[Text.UTF8Encoding]::new($false))
+        # When / Then: this is a version-gate diagnostic, not proof of either protected entry or closure validation.
+        if($expected-eq1){$result.exit|Should Be 1;$result.stderr|Should Match 'Repository check PesterVersion';return}
+        if($result.exit-ne0){throw "Normal native binding version $version expected exit 0, got $($result.exit): $($result.stderr)"}
+        $result.exit|Should Be 0
+    }
+
+    # Scenario: Exact 6.2/6.3 module interfaces expand the same ordinary, parent and child data names.
+    # Purpose: Preserve case identity and fail closed without running either real Pester package.
+    It 'UnitT47_expands_exact_discovery_<version>_<condition>' -TestCases @(
+        @{version='6.2.0';condition='plain'},@{version='6.3.0';condition='plain'},
+        @{version='6.2.0';condition='parent-child'},@{version='6.3.0';condition='parent-child'},
+        @{version='6.2.0';condition='same-name-distinct-offset'},@{version='6.3.0';condition='same-name-distinct-offset'},
+        @{version='6.2.0';condition='child-priority'},@{version='6.3.0';condition='child-priority'},
+        @{version='6.2.0';condition='child-parent'},@{version='6.3.0';condition='child-parent'},
+        @{version='6.2.0';condition='multi-row'},@{version='6.3.0';condition='multi-row'},
+        @{version='6.2.0';condition='missing-key'},@{version='6.3.0';condition='missing-key'},
+        @{version='6.2.0';condition='null-data'},@{version='6.3.0';condition='null-data'},
+        @{version='6.2.0';condition='module-mismatch'},@{version='6.3.0';condition='module-mismatch'},
+        @{version='6.2.0';condition='missing-api'},@{version='6.3.0';condition='missing-api'}
+    ) {
+        param($version,$condition)
+        # Given: This child owns the synthetic API model. It is not a downloaded Pester module.
+        $parent=Join-Path $TestDrive ('discovery-'+$version+'-'+$condition)
+        $module=Join-Path $parent 'Pester';[void][IO.Directory]::CreateDirectory($module)
+        $child=Join-Path $parent 'probe.ps1'
+        [IO.File]::WriteAllText($child,@'
+param($Check,$ModuleRoot,$Version,$Condition,$Output)
+$ErrorActionPreference='Stop'
+Add-Type @"
+namespace Pester {
+ public class Block { public bool IsRoot; public object Data; public string GroupId; public string Name; public string ExpandedPath; public Block Parent; public object ScriptBlock; }
+ public class Test { public string Result="NotRun"; public object Data; public string GroupId; public string Name; public string ExpandedPath; public Block Block; public object ScriptBlock; }
+}
+"@
+$tokens=$null;$errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile($Check,[ref]$tokens,[ref]$errors)
+$fn=@($ast.EndBlock.Statements|Where-Object{$_-is[Management.Automation.Language.FunctionDefinitionAst]-and$_.Name-cin@('Get-ConsumerPesterDiscoveryExpandedPath','Get-ConsumerPesterIdentity','New-ConsumerPesterCase')})
+. ([scriptblock]::Create(($fn.Extent.Text-join"`n")))
+$script:PesterVersion=$Version
+$moduleText=@"
+`$script:ScriptBlockSessionStateInternalProperty=[scriptblock].GetProperty('SessionStateInternal',[Reflection.BindingFlags]'Instance,NonPublic')
+function Add-DataToContext(`$Destination,`$Data){
+ if(-not`$Destination.ContainsKey('_')){`$Destination['_']=`$Data}
+ if(`$Data-is[Collections.IDictionary]){foreach(`$pair in `$Data.GetEnumerator()){if(-not`$Destination.ContainsKey(`$pair.Key)){`$Destination[`$pair.Key]=`$pair.Value}}}
+}
+function Format-NicelyForTemplate(`$Value){[string]`$Value}
+"@
+$api=if($Version-eq'6.2.0'){
+@"
+function Expand-NameForSkippedTest(`$Name,`$Data,`$FormatNicelyForTemplate){
+ if(`$Name-like'*<value>*'-and`$null-eq(Get-Variable value -ErrorAction SilentlyContinue)){return `$Name}; `$Name.Replace('<group>',[string]`$group).Replace('<value>',[string]`$value)
+}
+"@
+}else{
+@"
+function Expand-NameFromData(`$Name,`$Data,`$SessionStateInternal,`$FormatNicelyForTemplate){
+ if(`$null-eq`$SessionStateInternal){throw 'Synthetic API did not receive the original session state.'}
+ # Own fixed normal-name model: the 6.3 API runs expansion in the supplied test session state.
+ `$text=`$Name.Replace('<group>','`$group').Replace('<value>','`$value')
+ if(`$Name-like'*<absent>*'){return `$Name}
+ `$sb=[scriptblock]::Create('"'+`$text+'"')
+ `$script:ScriptBlockSessionStateInternalProperty.SetValue(`$sb,`$SessionStateInternal)
+ `$context=@{};Add-DataToContext `$context `$Data
+ `$vars=[Collections.Generic.List[Management.Automation.PSVariable]]::new()
+ foreach(`$pair in `$context.GetEnumerator()){`$vars.Add([Management.Automation.PSVariable]::new(`$pair.Key,`$pair.Value))}
+ [string]`$sb.InvokeWithContext(`$null,`$vars)[0]
+}
+"@
+}
+if($Condition-ne'missing-api'){$moduleText+=$api}
+[IO.File]::WriteAllText((Join-Path $ModuleRoot 'Pester.psm1'),$moduleText,[Text.UTF8Encoding]::new($false))
+$loadedVersion=if($Condition-eq'module-mismatch'){if($Version-eq'6.2.0'){'6.3.0'}else{'6.2.0'}}else{$Version}
+[IO.File]::WriteAllText((Join-Path $ModuleRoot 'Pester.psd1'),"@{ModuleVersion='$loadedVersion';RootModule='Pester.psm1';FunctionsToExport=@()}",[Text.UTF8Encoding]::new($false))
+$pester=Import-Module (Join-Path $ModuleRoot 'Pester.psd1') -Force -PassThru
+$block=[Pester.Block]::new();$block.IsRoot=$false;$block.Name='parent <group>';$block.ExpandedPath='parent <group>';$block.Data=@{group='G'};$block.ScriptBlock={param($group)}
+$test=[Pester.Test]::new();$test.Block=$block;$test.Name='child <value>';$test.ExpandedPath='parent <group>.child <value>';$test.Data=@{value='X'};$test.ScriptBlock={param($value)}
+if($Condition-eq'child-parent'){$test.Name='child <group> <value>';$test.ExpandedPath='parent <group>.child <group> <value>'}
+if($Condition-eq'child-priority'){$test.Name='child <group> <value>';$test.ExpandedPath='parent <group>.child <group> <value>';$test.Data.group='C'}
+if($Condition-eq'plain'){$test.ExpandedPath='parent G.child X'}
+if($Condition-eq'missing-key'){$test.Name='child <absent>';$test.ExpandedPath='parent <group>.child <absent>'}
+if($Condition-eq'null-data'){$test.Data=$null}
+[void][IO.Directory]::CreateDirectory((Join-Path $ModuleRoot 'tests'))
+$caseFile=Join-Path $ModuleRoot 'tests/Fixture.Tests.ps1'
+[IO.File]::WriteAllText($caseFile,"{ }`n{ }`n",[Text.UTF8Encoding]::new($false))
+$fixtureBlocks=@(& $caseFile);$test.ScriptBlock=$fixtureBlocks[0]
+$block.ScriptBlock=$test.ScriptBlock
+$rows=@();$executionRows=@();$errorText=$null
+try{
+ $rowIndex=0
+ foreach($value in $(if($Condition-eq'multi-row'){@('X','Y')}elseif($Condition-eq'same-name-distinct-offset'){@('X','X')}else{@('X')})){
+  if($Condition-eq'same-name-distinct-offset'){$test.ScriptBlock=$fixtureBlocks[$rowIndex]}
+  $rowIndex++
+  if($null-ne$test.Data){$test.Data.value=$value}
+  $expanded=Get-ConsumerPesterDiscoveryExpandedPath $test $pester
+  $discoveredCase=New-ConsumerPesterCase $test (Join-Path $ModuleRoot 'tests') @('Fixture.Tests.ps1') $expanded
+  $test.Result='Passed'
+  $executedCase=New-ConsumerPesterCase $test (Join-Path $ModuleRoot 'tests') @('Fixture.Tests.ps1') $expanded
+  $test.Result='NotRun'
+  foreach($field in @('identity','sourceFile','sourceStartOffset','sourceStartLine','expandedPath')){
+   if($discoveredCase.$field-cne$executedCase.$field){throw 'Discovery/execution model identity changed.'}
+  }
+  if($discoveredCase.result-cne'NotRun'-or$executedCase.result-cne'Passed'){throw 'Case classification changed.'}
+  $rows+=$discoveredCase;$executionRows+=$executedCase
+ }
+}catch{$errorText=$_.Exception.Message}
+@{version=$Version;loadedVersion=$loadedVersion;condition=$Condition;rows=$rows;executionRows=$executionRows;error=$errorText;synthetic=$true;realPackageExecuted=$false}|ConvertTo-Json -Depth 8|Set-Content $Output
+if($Condition-cin@('missing-key','null-data','module-mismatch','missing-api')){
+ if(-not$errorText){throw 'Expected precise discovery rejection, but no error was produced.'}
+ $category=if($Condition-eq'module-mismatch'){'(?i)(Pester.*version|module.*version)'}elseif($Condition-eq'missing-api'){'(?i)(discovery|expand|not recognized)'}else{'(?i)(unresolved|missing.*data)'}
+ if($errorText-notmatch$category){throw "Wrong discovery rejection: $errorText"}
+}else{
+ if($errorText){throw $errorText}
+ $expected=if($Condition-eq'multi-row'){@('parent G.child X','parent G.child Y')}elseif($Condition-eq'same-name-distinct-offset'){@('parent G.child X','parent G.child X')}else{@('parent G.child X')}
+ if($Condition-eq'child-priority'){$expected=@('parent G.child C X')}
+ if($Condition-eq'child-parent'){$expected=@('parent G.child G X')}
+ if($Condition-eq'same-name-distinct-offset'-and(@($rows.identity|Select-Object -Unique).Count-ne2)){throw 'Different source offsets must retain distinct identities.'}
+ foreach($row in $rows){
+  if($row.sourceFile-cne'Fixture.Tests.ps1'-or$row.result-cne'NotRun'){throw 'Case source/classification changed.'}
+  $tuple=ConvertTo-Json -InputObject ([object[]]@('FIXTURE.TESTS.PS1',[int]$row.sourceStartOffset,[string]$row.expandedPath)) -Compress
+  if($row.identity-cne[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($tuple))){throw 'Case identity formula changed.'}
+ }
+ if(($rows.expandedPath-join'|')-cne($expected-join'|')){throw "Expanded names differ: $($rows.expandedPath-join'|')"}
+}
+'@,[Text.UTF8Encoding]::new($false))
+        $out=if($env:SYP827_FIX2_EVIDENCE_ROOT){Join-Path $env:SYP827_FIX2_EVIDENCE_ROOT ('discovery-'+$version+'-'+$condition+'.json')}else{Join-Path $parent 'observation.json'}
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $out))
+        $output=@(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $child -Check (Join-Path $script:RepositoryRoot 'scripts/consumer/Invoke-ConsumerRepositoryCheck.ps1') -ModuleRoot $module -Version $version -Condition $condition -Output $out 2>&1)
+        # When / Then: case names and identity use the unchanged formula; synthetic output is not formal equivalence.
+        if($LASTEXITCODE-ne0){throw ($output-join"`n")}
+    }
+
+    # Scenario: A lazy module's manifest version disagrees with the exact setup-bound version.
+    # Purpose: Reject before configuration or invocation and name the actual bound version in diagnostics.
+    It 'UnitT48_rejects_loaded_module_mismatch_for_<version>' -TestCases @(@{version='6.2.0'},@{version='6.3.0'}) {
+        param($version)
+        $parent=Join-Path $TestDrive ('loaded-version-'+$version);$module=Join-Path $parent 'Pester'
+        [void][IO.Directory]::CreateDirectory($module)
+        $other=if($version-eq'6.2.0'){'6.3.0'}else{'6.2.0'}
+        [IO.File]::WriteAllText((Join-Path $module 'Pester.psd1'),"@{ModuleVersion='$other';RootModule='Pester.psm1';FunctionsToExport=@('New-PesterConfiguration','Invoke-Pester')}",[Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $module 'Pester.psm1'),"function New-PesterConfiguration {throw 'UNEXPECTED_CONFIGURATION'}; function Invoke-Pester {throw 'UNEXPECTED_INVOCATION'}",[Text.UTF8Encoding]::new($false))
+        $child=Join-Path $parent 'check.ps1'
+        [IO.File]::WriteAllText($child,@'
+param($Source,$Manifest,$Version)
+$ErrorActionPreference='Stop'
+$t=$null;$e=$null;$ast=[Management.Automation.Language.Parser]::ParseFile($Source,[ref]$t,[ref]$e)
+$fn=@($ast.EndBlock.Statements|Where-Object{$_-is[Management.Automation.Language.FunctionDefinitionAst]-and$_.Name-ceq'Invoke-VerifiedConsumerPester'})[0]
+. ([scriptblock]::Create($fn.Extent.Text))
+$script:PesterVersion=$Version
+try{Invoke-VerifiedConsumerPester 'unused' $Manifest;throw 'Expected version rejection'}catch{
+ [Console]::Out.WriteLine($_.Exception.Message)
+ if($_.Exception.Message-cne("Verified runtime did not load Pester $Version.")){exit 1}
+}
+'@,[Text.UTF8Encoding]::new($false))
+        $output=@(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $child -Source (Join-Path $script:RepositoryRoot 'scripts/consumer/Invoke-ConsumerRepositoryCheck.ps1') -Manifest (Join-Path $module 'Pester.psd1') -Version $version 2>&1)
+        if($LASTEXITCODE-ne0){throw ($output-join"`n")}
+    }
+
     # Scenario: Adapter validation sees the frozen pwsh runtime, trusted -File script, another script, and mismatched hashes.
     # Purpose: Close the consumer adapter to one exact pwsh -File repository-check command and its two frozen identities.
     It 'UnitT46_allows_only_the_setup_bound_trusted_pwsh_file_check' {
@@ -2666,6 +3179,7 @@ if($DefineFunctionsOnly){return}
     # Purpose: 驗證所有 worker 通過仍須比對基準，並在不完整或逾時後保留失敗清冊。
     It 'InterT56_executes_verified_pester_closure_and_complete_discovery_<scenario>' -TestCases @(
         @{ scenario = 'success-file' }
+        @{ scenario = 'success-630' }
         @{ scenario = 'success-runner' }
         @{ scenario = 'parallel' }
         @{ scenario = 'exclusive' }
@@ -2699,6 +3213,7 @@ if($DefineFunctionsOnly){return}
         $realPesterCases
     ) {
         param($scenario)
+        $fixturePesterVersion=if($scenario-eq'success-630'){'6.3.0'}else{'6.2.0'}
         $coreRunId = '1234567890abcdef1234567890abcdef'
         if ($scenario -in @('success-runner','cleanup-budget')) {
             Remove-Variable StandardValidationPlatformBinding -Scope Script -ErrorAction SilentlyContinue
@@ -2967,7 +3482,7 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
             [IO.File]::WriteAllText($modulePath,$module,[Text.UTF8Encoding]::new($false))
             [IO.File]::WriteAllText(
                 $manifestPath,
-                "@{ RootModule='Pester.psm1'; ModuleVersion='6.2.0'; FunctionsToExport=@('New-PesterConfiguration','Invoke-Pester') }",
+                "@{ RootModule='Pester.psm1'; ModuleVersion='$fixturePesterVersion'; FunctionsToExport=@('New-PesterConfiguration','Invoke-Pester') }",
                 [Text.UTF8Encoding]::new($false)
             )
             foreach ($relative in @('bin/runner.ps1','lib/helper.ps1','en-US/about.txt','Dependencies/dependency.ps1')) {
@@ -2991,7 +3506,7 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
         $receiptClosure=if($scenario-eq'duplicatepath'){@($closure)+@($closure[0])}else{@($closure)}
         Write-FixtureJson $receiptPath ([ordered]@{
                 toolName='pester'
-                 resolvedVersion='6.2.0'
+                 resolvedVersion=$fixturePesterVersion
                 identityKind='approved-payload-and-installed-closure'
                  frozenForRun=$true
                 installRoot=$installRoot
@@ -3032,7 +3547,7 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
             try {
                 $trustedCheck=Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1'
                 $checkTokens=@('-Mode','pester','-PesterReceiptSha256',$receiptSha,'-PesterManifestSha256',$manifestSha,
-                    '-PesterVersion','6.2.0')
+                    '-PesterVersion',$fixturePesterVersion)
                 if ($scenario -in @('success-runner','cleanup-budget')) {
                     $processTimeout = if ($scenario -eq 'cleanup-budget') { 10 } else { 60 }
                     $checkEnvironment = @{
@@ -3161,7 +3676,7 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
                     $mutantOutput=@(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File `
                             (Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1') -Mode pester `
                             -PesterReceiptSha256 $receiptSha -PesterManifestSha256 $manifestSha `
-                            -PesterVersion 6.2.0 2>&1)
+                            -PesterVersion $fixturePesterVersion 2>&1)
                     $mutantExitCode=$LASTEXITCODE
                 }finally{Pop-Location}
             }finally{

@@ -1135,7 +1135,6 @@ function Assert-GateProtectedFiles([string]$AuthorityRoot,[string]$BaseRoot,[str
         Assert-GateProtectedWorkflowInventory $BaseRoot $baseSnapshot @('.github/workflows/consumer-gate.yml')
         Assert-GateProtectedWorkflowInventory $CandidateRoot $candidateSnapshot @('.github/workflows/consumer-gate.yml')
     }else{
-        Assert-GateProtectedWorkflowInventory $BaseRoot $baseSnapshot @('.github/workflows/central-lock.yml','.github/workflows/consumer-gate.yml')
         Assert-GateProtectedWorkflowInventory $CandidateRoot $candidateSnapshot @('.github/workflows/central-lock.yml','.github/workflows/consumer-gate.yml')
     $templates = [ordered]@{
         'scripts/central_lock.py' = 'consumer/bootstrap/central_lock.py'

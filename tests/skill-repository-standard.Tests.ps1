@@ -6833,6 +6833,24 @@ Describe 'SYP481 exact-fingerprint exception authority' {
 }
 
 Describe 'Consumer central Lock Standard contract' {
+    # Scenario: The standard describes the tool source for already-adopted Lock and protected legacy consumers.
+    # Purpose: Make central-lock-check.py conditional without dropping the legacy adapter's verified pin.
+    It 'UnitT979a_scopes_tool_selection_to_the_consumer_generation' {
+        $text=Get-Content -Raw -Encoding UTF8 (Join-Path (Split-Path -Parent $PSScriptRoot) 'docs/standards/skill-repository-standard.md')
+        $paragraph=@(($text -split '\r?\n\r?\n')|Where-Object{$_-match'consumer/central-lock-check\.py'-and$_-match'Consumer source CI 的工具準備'})[0]
+        $paragraph|Should Match '已採用 Lock'
+        $paragraph|Should Match '舊版.*protected adapter.*main.*pin'
+    }
+    # Scenario: The workflow paragraph must distinguish central-lock.yml from the protected legacy consumer-gate.yml.
+    # Purpose: Keep both approved routes applicable while retaining shared platform and App requirements.
+    It 'UnitT981a_scopes_the_source_workflow_to_the_consumer_generation' {
+        $text=Get-Content -Raw -Encoding UTF8 (Join-Path (Split-Path -Parent $PSScriptRoot) 'docs/standards/skill-repository-standard.md')
+        $paragraph=@(($text -split '\r?\n\r?\n')|Where-Object{$_-match'Source CI.*consumer/workflows/central-lock\.yml'})[0]
+        $paragraph|Should Match '已採用 Lock'
+        $paragraph|Should Match '舊版.*consumer-gate\.yml'
+    }
+
+
     # Scenario: A protected base still uses the reviewed historical pin interface.
     # Purpose: Authorize only bounded compatibility while retaining strict Lock admission and tool trust.
     It 'UnitT979_defines_bounded_legacy_compatibility_without_Lock_fallback' {
