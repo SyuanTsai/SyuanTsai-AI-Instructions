@@ -596,6 +596,92 @@ class F2OwnedHost {
                 [IO.File]::WriteAllText((Join-Path $Probe.out 'check.stdout.raw'),$check.stdout,[Text.UTF8Encoding]::new($false));[IO.File]::WriteAllText((Join-Path $Probe.out 'check.stderr.raw'),$check.stderr,[Text.UTF8Encoding]::new($false))
                 $result
             }
+            function Invoke-F3UpperBindingProbe([string]$Entry,[string]$Field){
+                $probe=New-F2EntryProbe $Entry 'valid' ('-upper-'+$Field)
+                $out=Join-Path $env:SYP827_FIX2_EVIDENCE_ROOT ($Entry+'-upper-'+$Field);[void][IO.Directory]::CreateDirectory($out)
+                $runner=Join-Path (Split-Path -Parent $probe.work) 'upper-fixture-runner.ps1'
+                # Reuse the existing repository-owned local report fixture only at the external runner boundary.
+                # Never replace Validate, Finalize, the real report assertion or ledger assertion.
+                $runnerText=@'
+param($CandidateRoot,$AdapterPath,$ArtifactsRoot,$OutputPath,$SourceRepository,$SourceRevision,$BaseRevision,$EventName,$RunId,$AuthorityRevision,$TrustedToolRoot,[switch]$SourceValidation,$TimeoutSeconds)
+$ErrorActionPreference='Stop'
+$TestDrive=Split-Path -Parent $ArtifactsRoot
+$fixturePath=Join-Path $env:F3_REPOSITORY_ROOT 'tests/Initialize-SourceGateFixture.ps1'
+$fixture=[IO.File]::ReadAllText($fixturePath)
+$fixture=$fixture.Replace('$script:SourceGateTestRoot = $PSScriptRoot',('$script:SourceGateTestRoot = '+"'"+(Join-Path $env:F3_REPOSITORY_ROOT 'tests').Replace("'","''")+"'"))
+$fixture=$fixture.Replace('$root = Join-Path $script:SourceGateFixtureRoot ([guid]::NewGuid().ToString(''N'').Substring(0, 8))','$root = $ArtifactsRoot')
+$fixture=$fixture.Replace("Join-Path `$root 'result.json'",'$OutputPath')
+$fixture=$fixture.Replace("'a' * 40",'$SourceRevision').Replace("'b' * 40",'$BaseRevision').Replace("'e' * 40",'$AuthorityRevision')
+# A normal other-run fixture retains its own run throughout all internal receipts and ledger.
+# Candidate/authority negatives choose an existing immutable revision; all output remains local and fails the real entry guard.
+$fixture=$fixture.Replace("eventName='pull_request'",'eventName=$EventName')
+if($env:F3_FIELD-ne'run'){$fixture=$fixture.Replace("'c' * 32",'$RunId')}
+if($env:F3_FIELD-eq'candidate'){$SourceRevision=$env:F3_OTHER_REVISION}
+if($env:F3_FIELD-eq'authority'){$AuthorityRevision=$env:F3_OTHER_REVISION}
+$saved=@{};foreach($name in @('ArtifactsRoot','OutputPath','SourceRevision','BaseRevision','AuthorityRevision','RunId','EventName')){$saved[$name]=Get-Variable $name -ValueOnly}
+. ([scriptblock]::Create($fixture))
+foreach($pair in $saved.GetEnumerator()){Set-Variable $pair.Key $pair.Value}
+$report=New-SourceGateFixture
+Write-SourceGateFixtureJson $OutputPath $report
+@{synthetic=$true;condition=$env:F3_FIELD;realPackageExecuted=$false;runId=$RunId;candidateRevision=$env:F3_BOUND_CANDIDATE;authorityRevision=$env:F3_BOUND_AUTHORITY;reportRunId=$report.runId;reportCandidate=$report.candidate.sourceRevision;reportAuthority=$report.authority.revision;scope='existing local fixture output only; no leg or aggregate generated'}|ConvertTo-Json|Set-Content (Join-Path $ArtifactsRoot 'upper-fixture-observation.json')
+'@
+                [IO.File]::WriteAllText($runner,$runnerText,[Text.UTF8Encoding]::new($false))
+                $childText=[IO.File]::ReadAllText($probe.child)
+                $tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseInput($childText,[ref]$tokens,[ref]$errors)
+                $stubs=@($ast.FindAll({param($n)$n-is[Management.Automation.Language.FunctionDefinitionAst]-and$n.Name-in@('script:Invoke-GateValidation','global:Invoke-GateValidation')},$true))
+                if($stubs.Count-ne2){throw 'Expected exactly the two old preparation-only validation seams.'}
+                foreach($stub in @($stubs|Sort-Object {$_.Extent.StartOffset} -Descending)){$childText=$childText.Remove($stub.Extent.StartOffset,$stub.Extent.EndOffset-$stub.Extent.StartOffset)}
+                $boundary=@'
+& $loaded {
+ $script:F3OriginalRuntime=${function:Import-GatePlatformRuntime}
+ function script:Import-GatePlatformRuntime($AuthorityRoot){
+  $module=& $script:F3OriginalRuntime $AuthorityRoot
+  $commands=@{};foreach($pair in $module.ExportedCommands.GetEnumerator()){$commands[$pair.Key]=$pair.Value}
+  $original=$commands['Invoke-PlatformPreparationCommand']
+  $commands['Invoke-PlatformPreparationCommand']={
+   param($Command,$Arguments,$Environment,$WorkingDirectory,$TimeoutMilliseconds)
+   $forward=@{}+$PSBoundParameters
+   if(@($Arguments|Where-Object{[IO.Path]::GetFileName([string]$_)-ceq'Invoke-StandardValidation.ps1'}).Count){
+    $argsCopy=@($Arguments);$fileIndex=[array]::IndexOf($argsCopy,'-File')+1;$argsCopy[$fileIndex]=$env:F3_RUNNER
+    $forward.Arguments=$argsCopy
+    # Input observations come from the actual unchanged Invoke-GateValidation argv.
+    $env:F3_BOUND_CANDIDATE=$Arguments[[array]::IndexOf($Arguments,'-SourceRevision')+1]
+    $env:F3_BOUND_AUTHORITY=$Arguments[[array]::IndexOf($Arguments,'-AuthorityRevision')+1]
+    foreach($name in @('F3_REPOSITORY_ROOT','F3_FIELD','F3_OTHER_REVISION','F3_BOUND_CANDIDATE','F3_BOUND_AUTHORITY')){$Environment[$name]=[Environment]::GetEnvironmentVariable($name)}
+   }
+   & $original @forward
+  }.GetNewClosure()
+  [pscustomobject]@{ExportedCommands=$commands}
+ }
+}
+'@
+                $childText=$childText.Replace('function global:Import-Module {',$boundary+"`nfunction global:Import-Module {")
+                $childText=$childText.Replace('-Phase prepare -AuthorityBindingPath','-Phase $env:F3_PHASE -AuthorityBindingPath')
+                [IO.File]::WriteAllText($probe.child,$childText,[Text.UTF8Encoding]::new($false))
+                $entryPath=Join-Path $probe.authority ('scripts/consumer/'+$(if($Entry-eq'legacy'){'Invoke-ConsumerSourceGate.ps1'}else{'Invoke-CentralLockCheck.ps1'}))
+                $arguments=@('-NoProfile','-NonInteractive','-File',$probe.child,'-Entry',$entryPath,'-Module',(Join-Path $probe.authority 'scripts/consumer/ConsumerGate.psm1'),'-Authority',$probe.authority,'-Base',$probe.fixture.Base,'-Candidate',$probe.fixture.Candidate,'-Work',$probe.work,'-InputPath',$probe.inputPath,'-Resolver',$probe.resolver,'-Shim',$probe.shim,'-EntryKind',$Entry,'-Repository',$probe.fixture.Repository)
+                $results=@();$phases=if($Entry-eq'legacy'){@('prepare','validate','finalize')}else{@('driver')}
+                foreach($phase in $phases){
+                    $start=[Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path);$start.WorkingDirectory=Split-Path -Parent $probe.work
+                    $start.UseShellExecute=$false;$start.CreateNoWindow=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+                    foreach($arg in $arguments){[void]$start.ArgumentList.Add($arg)}
+                    $start.Environment['F3_RUNNER']=$runner;$start.Environment['F3_REPOSITORY_ROOT']=$script:RepositoryRoot;$start.Environment['F3_FIELD']=$Field;$start.Environment['F3_PHASE']=$phase
+                    $start.Environment['F3_OTHER_REVISION']=Get-SourceFixtureGitScalar $script:RepositoryRoot @('rev-parse','HEAD')
+                    $process=[Diagnostics.Process]::new();$process.StartInfo=$start
+                    try{[void]$process.Start();$stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync();$process.WaitForExit();$value=[ordered]@{phase=$phase;exit=$process.ExitCode;stdout=$stdout.Result;stderr=$stderr.Result;command=@($start.FileName)+$arguments}}
+                    finally{$process.Dispose()}
+                    [IO.File]::WriteAllText((Join-Path $out ($phase+'.stdout.raw')),$value.stdout,[Text.UTF8Encoding]::new($false));[IO.File]::WriteAllText((Join-Path $out ($phase+'.stderr.raw')),$value.stderr,[Text.UTF8Encoding]::new($false))
+                    $results+=,$value
+                    if($value.exit-ne0){break}
+                }
+                $observationPath=Join-Path $probe.work 'validation-artifacts/upper-fixture-observation.json'
+                $observation=if(Test-Path $observationPath){Read-GateJson $observationPath 'local upper binding observation'}else{$null}
+                $successLeg=@(Get-ChildItem (Join-Path $probe.work 'receipts') -Filter 'leg-*.json' -ErrorAction SilentlyContinue).Count-gt0
+                $aggregate=@(Get-ChildItem $probe.work -Recurse -File -Filter '*aggregate*.json' -ErrorAction SilentlyContinue).Count-gt0
+                $result=[ordered]@{entry=$Entry;field=$Field;phases=$results;observation=$observation;successLeg=$successLeg;aggregate=$aggregate;productionModuleSha256=(Get-FileHash (Join-Path $script:RepositoryRoot 'scripts/consumer/ConsumerGate.psm1') -Algorithm SHA256).Hash;fixtureModuleSha256=(Get-FileHash (Join-Path $probe.authority 'scripts/consumer/ConsumerGate.psm1') -Algorithm SHA256).Hash;scope='real entry/Validate/Finalize and report/ledger assertions; only external runner/acquisition/runtime seams; no transferable leg/aggregate saved'}
+                $result|ConvertTo-Json -Depth 15|Set-Content (Join-Path $out 'rejection.json')
+                [pscustomobject]$result
+            }
             function Save-CompatibilitySnapshot($Fixture) {
                 $Fixture.CandidateRevision=Save-ExceptionFixtureCandidate $Fixture.Candidate 'change one fixture condition'
             }
@@ -816,6 +902,34 @@ exit $LASTEXITCODE
                     if($result.checkExit-ne0){throw "Bound repository check failed: $($result.checkError)"}
                     $result.successLedger|Should Be $true
                 }
+            }
+        }
+
+        # Scenario: Each real entry rejects one local report binding mismatch at its original upper guard.
+        # Purpose: Preserve full Validate/Finalize assertions without a validation or report-assertion stub.
+        It 'InterT34_rejects_actual_<entry>_upper_<field>_binding' -TestCases @(
+            @{entry='legacy';field='run'},@{entry='legacy';field='candidate'},@{entry='legacy';field='authority'},
+            @{entry='lock';field='run'},@{entry='lock';field='candidate'},@{entry='lock';field='authority'}
+        ){
+            param($entry,$field)
+            # Given / When: normal existing local fixture data, never formal App or release evidence.
+            $result=Invoke-F3UpperBindingProbe $entry $field
+            # Then: real upper binding rejection and no successful downstream publication artifact.
+            $result.productionModuleSha256|Should BeExactly $result.fixtureModuleSha256
+            $result.successLeg|Should Be $false;$result.aggregate|Should Be $false
+            $result.phases[-1].exit|Should Not Be 0
+            if($entry-eq'legacy'){($result.phases.phase-join'|')|Should BeExactly 'prepare|validate|finalize';$result.phases[0].exit|Should Be 0;$result.phases[1].exit|Should Be 0}
+            $result.observation|Should Not BeNullOrEmpty
+            $o=$result.observation
+            if($field-eq'run'){
+                $o.reportRunId|Should Not Be $o.runId
+                $o.reportCandidate|Should BeExactly $o.candidateRevision;$o.reportAuthority|Should BeExactly $o.authorityRevision
+                $result.phases[-1].stderr|Should Match 'Source Pester case inventory ledger binding or counts are invalid'
+            }else{
+                $o.reportRunId|Should BeExactly $o.runId
+                if($field-eq'candidate'){$o.reportCandidate|Should Not Be $o.candidateRevision;$o.reportAuthority|Should BeExactly $o.authorityRevision}
+                else{$o.reportCandidate|Should BeExactly $o.candidateRevision;$o.reportAuthority|Should Not Be $o.authorityRevision}
+                $result.phases[-1].stderr|Should Match 'Source report lacks an exact passing Core binding'
             }
         }
 
@@ -3180,6 +3294,10 @@ if($DefineFunctionsOnly){return}
     It 'InterT56_executes_verified_pester_closure_and_complete_discovery_<scenario>' -TestCases @(
         @{ scenario = 'success-file' }
         @{ scenario = 'success-630' }
+        @{ scenario = 'parameterized-620' }
+        @{ scenario = 'parameterized-630' }
+        @{ scenario = 'parameterized-duplicate-620' }
+        @{ scenario = 'parameterized-duplicate-630' }
         @{ scenario = 'success-runner' }
         @{ scenario = 'parallel' }
         @{ scenario = 'exclusive' }
@@ -3213,7 +3331,7 @@ if($DefineFunctionsOnly){return}
         $realPesterCases
     ) {
         param($scenario)
-        $fixturePesterVersion=if($scenario-eq'success-630'){'6.3.0'}else{'6.2.0'}
+        $fixturePesterVersion=if($scenario-eq'success-630'-or$scenario-like'parameterized-*630'){'6.3.0'}else{'6.2.0'}
         $coreRunId = '1234567890abcdef1234567890abcdef'
         if ($scenario -in @('success-runner','cleanup-budget')) {
             Remove-Variable StandardValidationPlatformBinding -Scope Script -ErrorAction SilentlyContinue
@@ -3243,6 +3361,26 @@ if($DefineFunctionsOnly){return}
             "Describe 'fixture' { It 'passes' { 1 | Should -Be 1 } }`n",
             [Text.UTF8Encoding]::new($false)
         )
+        $parameterized=$scenario-like'parameterized-*'
+        if($parameterized){
+            # Given: identical UTF-8/LF source, independent row expectations and real source extents for both versions.
+            $parameterizedSource=@'
+Describe 'parent <group>' -ForEach @(@{group='G'}) {
+    It 'row <group> <value>' -ForEach @(@{value='X'},@{value='Y'}) { if($group-cne'G'-or$value-cnotin@('X','Y')){throw 'row data differs'} }
+    It 'inherits <group>' { if($group-cne'G'){throw 'parent data missing'} }
+    It 'same' { if($group-cne'G'){throw 'first offset data differs'} }
+    It 'same' { if($group-cne'G'){throw 'second offset data differs'} }
+}
+'@+"`n"
+            [IO.File]::WriteAllText((Join-Path $candidate 'tests/Fixture.Tests.ps1'),$parameterizedSource,[Text.UTF8Encoding]::new($false))
+            $tokens=$null;$errors=$null;$fixtureAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $candidate 'tests/Fixture.Tests.ps1'),[ref]$tokens,[ref]$errors)
+            $caseBlocks=@($fixtureAst.EndBlock.Statements[0].PipelineElements[0].CommandElements[-1].ScriptBlock.EndBlock.Statements|ForEach-Object{$_.PipelineElements[0].CommandElements[-1].ScriptBlock})
+            $parameterizedExpected=@(foreach($row in @(@{i=0;name='parent G.row G X'},@{i=0;name='parent G.row G Y'},@{i=1;name='parent G.inherits G'},@{i=2;name='parent G.same'},@{i=3;name='parent G.same'})){
+                $offset=$caseBlocks[$row.i].Extent.StartOffset
+                $tuple=ConvertTo-Json -InputObject ([object[]]@('FIXTURE.TESTS.PS1',$offset,$row.name)) -Compress -Depth 3
+                [ordered]@{identity=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($tuple));sourceFile='Fixture.Tests.ps1';sourceStartOffset=$offset;sourceStartLine=$caseBlocks[$row.i].Extent.StartLineNumber;expandedPath=$row.name;result='Passed';identityError=$null}
+            })
+        }
         if ($scenario -in @('partial','failed')) {
             [IO.File]::WriteAllText(
                 (Join-Path $candidate 'tests/Unreported.Tests.ps1'),
@@ -3469,6 +3607,75 @@ function Invoke-Pester {
 }
 Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
 '@
+        if($parameterized){
+            # Lazy Pester API model only. The coordinator and per-file worker source stay unmodified.
+            $module=@'
+Add-Type @"
+namespace Pester {
+ public class Block { public bool IsRoot; public object Data; public string Name; public string ExpandedPath; public Block Parent; public object ScriptBlock; }
+ public class Test { public string Name; public string ExpandedPath; public object Data; public Block Block; public object ScriptBlock; public string Result; public bool Executed; }
+}
+"@
+$script:ScriptBlockSessionStateInternalProperty=[scriptblock].GetProperty('SessionStateInternal',[Reflection.BindingFlags]'Instance,NonPublic')
+function Add-DataToContext($Destination,$Data){
+ if(-not$Destination.ContainsKey('_')){$Destination['_']=$Data}
+ if($Data-is[Collections.IDictionary]){foreach($pair in $Data.GetEnumerator()){if(-not$Destination.ContainsKey($pair.Key)){$Destination[$pair.Key]=$pair.Value}}}
+}
+function Format-NicelyForTemplate($Value){[string]$Value}
+function Write-FixtureApiObservation($Api){
+ $out=Join-Path $env:SYP827_FIX2_EVIDENCE_ROOT $env:STANDARD_VALIDATION_FIXTURE_PESTER_SCENARIO
+ [void][IO.Directory]::CreateDirectory($out)
+ @{pid=$PID;api=$Api;workerFile=$env:STANDARD_VALIDATION_PESTER_WORKER_FILE;synthetic=$true}|ConvertTo-Json -Compress|Add-Content (Join-Path $out ("api-$PID.jsonl"))
+}
+function Expand-NameForSkippedTest($Name,$Data,$FormatNicelyForTemplate){
+ Write-FixtureApiObservation 'Expand-NameForSkippedTest'
+ $Name.Replace('<group>',[string]$group).Replace('<value>',[string]$value)
+}
+function Expand-NameFromData($Name,$Data,$SessionStateInternal,$FormatNicelyForTemplate){
+ Write-FixtureApiObservation 'Expand-NameFromData'
+ if($null-eq$SessionStateInternal){throw 'Missing original fixture session state.'}
+ $sb=[scriptblock]::Create('"'+$Name.Replace('<group>','$group').Replace('<value>','$value')+'"')
+ $script:ScriptBlockSessionStateInternalProperty.SetValue($sb,$SessionStateInternal)
+ $context=@{};Add-DataToContext $context $Data;$vars=[Collections.Generic.List[Management.Automation.PSVariable]]::new()
+ foreach($pair in $context.GetEnumerator()){$vars.Add([Management.Automation.PSVariable]::new($pair.Key,$pair.Value))}
+ [string]$sb.InvokeWithContext($null,$vars)[0]
+}
+function New-PesterConfiguration {
+ [pscustomobject]@{Run=[pscustomobject]@{Path=$null;PassThru=$false;RepoRoot=$null;SkipRun=$false};Output=[pscustomobject]@{Verbosity=$null};TestRegistry=[pscustomobject]@{Enabled=$true}}
+}
+function Invoke-Pester($Configuration){
+ $path=[WildcardPattern]::Unescape($Configuration.Run.Path);$discovery=[bool]$Configuration.Run.SkipRun
+ $files=if($discovery){@(Get-ChildItem $path -File -Recurse -Filter '*.Tests.ps1')}else{@(Get-Item $path)}
+ $tests=@(foreach($file in $files){
+  $block=(Get-Command $file.FullName -CommandType ExternalScript).ScriptBlock
+  $script:ScriptBlockSessionStateInternalProperty.SetValue($block,$script:ScriptBlockSessionStateInternalProperty.GetValue(${function:Invoke-Pester},$null))
+  $describe=$block.Ast.EndBlock.Statements[0].PipelineElements[0]
+  $parent=[Pester.Block]::new();$parent.Name='parent <group>';$parent.ExpandedPath='parent <group>';$parent.Data=@{group='G'};$parent.ScriptBlock=$block
+  $commands=@($describe.CommandElements[-1].ScriptBlock.EndBlock.Statements|ForEach-Object{$_.PipelineElements[0]})
+  # Worker expected names are explicit fixture data, never obtained from coordinator expansion.
+  foreach($row in @(@{i=0;value='X';name='parent G.row G X'},@{i=0;value='Y';name='parent G.row G Y'},@{i=1;name='parent G.inherits G'},@{i=2;name='parent G.same'},@{i=3;name='parent G.same'})){
+   $test=[Pester.Test]::new();$test.Name=$commands[$row.i].CommandElements[1].Value;$test.Data=if($row.ContainsKey('value')){@{value=$row.value}}else{@{}}
+   $test.Block=$parent;$test.ScriptBlock=$commands[$row.i].CommandElements[-1].ScriptBlock.GetScriptBlock()
+   $script:ScriptBlockSessionStateInternalProperty.SetValue($test.ScriptBlock,$script:ScriptBlockSessionStateInternalProperty.GetValue($block,$null))
+   $test.ExpandedPath=if($discovery){'parent <group>.'+$test.Name}else{$row.name};$test.Result=if($discovery){'NotRun'}else{'Passed'};$test.Executed=-not$discovery
+   if(-not$discovery){
+    $context=@{};Add-DataToContext $context $test.Data;Add-DataToContext $context $parent.Data
+    $vars=[Collections.Generic.List[Management.Automation.PSVariable]]::new()
+    foreach($pair in $context.GetEnumerator()){$vars.Add([Management.Automation.PSVariable]::new($pair.Key,$pair.Value))}
+    [void]$test.ScriptBlock.InvokeWithContext($null,$vars)
+   }
+   $test
+   if($env:STANDARD_VALIDATION_FIXTURE_PESTER_SCENARIO-like'parameterized-duplicate-*'-and$row.i-eq0-and$row.value-eq'X'){$test}
+  }
+ })
+ $out=Join-Path $env:SYP827_FIX2_EVIDENCE_ROOT $env:STANDARD_VALIDATION_FIXTURE_PESTER_SCENARIO
+ [void][IO.Directory]::CreateDirectory($out)
+ @{pid=$PID;discovery=$discovery;workerFile=$env:STANDARD_VALIDATION_PESTER_WORKER_FILE;paths=@($files|ForEach-Object{[IO.Path]::GetRelativePath($Configuration.Run.RepoRoot,$_.FullName).Replace('\','/')});rawNames=@($tests.ExpandedPath);count=$tests.Count;executedBodies=$(if($discovery){0}else{$tests.Count})}|ConvertTo-Json -Compress|Add-Content (Join-Path $out ("invoke-$PID.jsonl"))
+ [pscustomobject]@{Result=if($discovery){'NotRun'}else{'Passed'};Tests=$tests;Containers=@($files|ForEach-Object{[pscustomobject]@{Name=$_.FullName}});TotalCount=$tests.Count;PassedCount=if($discovery){0}else{$tests.Count};FailedCount=0;SkippedCount=0;InconclusiveCount=0;NotRunCount=if($discovery){$tests.Count}else{0};FailedBlocksCount=0;FailedContainersCount=0}
+}
+Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
+'@
+        }
         $modulePath = Join-Path $installRoot 'Pester.psm1'
         $manifestPath = Join-Path $installRoot 'Pester.psd1'
         if ($scenario -like 'real-*') {
@@ -3579,7 +3786,26 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
             $env:STANDARD_VALIDATION_CORE_PESTER_DEADLINE_UTC = $oldDeadline
             foreach ($name in $fixtureCredentialNames) { [Environment]::SetEnvironmentVariable($name,$oldFixtureCredentials[$name]) }
         }
-        if ($scenario -eq 'parallel') {
+        if($parameterized){
+            $out=Join-Path $env:SYP827_FIX2_EVIDENCE_ROOT $scenario;[void][IO.Directory]::CreateDirectory($out)
+            [IO.File]::WriteAllText((Join-Path $out 'coordinator.output.raw'),($output-join[Environment]::NewLine),[Text.UTF8Encoding]::new($false))
+            [ordered]@{exit=$exitCode;version=$fixturePesterVersion;realPackageExecuted=$false;checkSha256=(Get-FileHash (Join-Path $runtime 'Invoke-ConsumerRepositoryCheck.ps1') -Algorithm SHA256).Hash;productionCheckSha256=(Get-FileHash (Join-Path $script:RepositoryRoot 'scripts/consumer/Invoke-ConsumerRepositoryCheck.ps1') -Algorithm SHA256).Hash;sourceSha256=(Get-FileHash (Join-Path $candidate 'tests/Fixture.Tests.ps1') -Algorithm SHA256).Hash;expected=$parameterizedExpected}|ConvertTo-Json -Depth 12|Set-Content (Join-Path $out 'result.json')
+            $casePath=Join-Path $workRoot "$coreRunId/repository-pester-case-inventory-v1.json"
+            if(Test-Path $casePath){Copy-Item $casePath (Join-Path $out 'ledger.json')}
+            if($scenario-like'parameterized-duplicate-*'){
+                $exitCode|Should Not Be 0
+                ($output-join"`n")|Should Match 'Duplicate case identity in full discovery'
+            }else{
+                if($exitCode-ne0){throw ($output-join"`n")}
+                $ledger=Get-Content -Raw $casePath|ConvertFrom-Json
+                $ledger.complete|Should Be $true;$ledger.caseDiscoveryCount|Should Be 5;$ledger.caseExecutionCount|Should Be 5
+                ($ledger.executionCases|ConvertTo-Json -Depth 12 -Compress)|Should BeExactly ($parameterizedExpected|ConvertTo-Json -Depth 12 -Compress)
+                $ledger.reportedCounts.Passed|Should Be 5
+                foreach($field in @('Failed','Skipped','Inconclusive','NotRun')){$ledger.reportedCounts.$field|Should Be 0}
+                foreach($field in @('testFileInventory','containerFileInventory','discoveredCaseFileInventory')){($ledger.$field-join'|')|Should BeExactly 'Fixture.Tests.ps1'}
+            }
+        }
+        elseif ($scenario -eq 'parallel') {
             if ($exitCode -ne 0) { throw ($output -join "`n") }
             $ledger = Get-Content -Raw (Join-Path $workRoot "$coreRunId/repository-pester-case-inventory-v1.json") | ConvertFrom-Json
             $files = @('.hidden/Example.Tests.ps1','B.Tests.ps1','D.Tests.ps1','Fixture.Tests.ps1','Foo.tests.ps1','e.Tests.ps1')
@@ -3776,6 +4002,36 @@ Export-ModuleMember -Function New-PesterConfiguration,Invoke-Pester
             if ($scenario -eq 'snapshot-changed') { $outputText | Should -Match 'candidate snapshot' }
             if ($scenario -eq 'closure-changed') { $outputText | Should -Match 'Verified Pester closure bytes changed' }
         }
+    }
+
+    # Scenario: Equal local parameterized inputs traverse each exact-version coordinator and worker.
+    # Purpose: Compare unmodified case fields, ordering, classifications, inventories and their ordered-data hash.
+    It 'InterT57_pairs_parameterized_coordinator_worker_inventories_across_versions' {
+        # Given / When: InterT56 produced independent real subprocess ledgers with lazy module boundaries.
+        $a=Join-Path $env:SYP827_FIX2_EVIDENCE_ROOT 'parameterized-620';$b=Join-Path $env:SYP827_FIX2_EVIDENCE_ROOT 'parameterized-630'
+        $left=Get-Content -Raw (Join-Path $a 'ledger.json')|ConvertFrom-Json;$right=Get-Content -Raw (Join-Path $b 'ledger.json')|ConvertFrom-Json
+        $inputA=Get-Content -Raw (Join-Path $a 'result.json')|ConvertFrom-Json;$inputB=Get-Content -Raw (Join-Path $b 'result.json')|ConvertFrom-Json
+        # Then: no normalization of case data or classifications; run/module/closure metadata is retained separately.
+        $inputA.sourceSha256|Should BeExactly $inputB.sourceSha256
+        foreach($input in @($inputA,$inputB)){$input.checkSha256|Should BeExactly $input.productionCheckSha256}
+        $fields=@('discoveryCases','executionCases','testFileInventory','containerFileInventory','discoveredCaseFileInventory','caseDiscoveryCount','caseExecutionCount','containerCount','failedBlockCount','failedContainerCount','terminalStatus','reportedCounts','shardCaseIdentities','shardUnion','complete','errors','candidateSnapshotSha256')
+        foreach($field in $fields){(ConvertTo-Json -InputObject $left.$field -Depth 20 -Compress)|Should BeExactly (ConvertTo-Json -InputObject $right.$field -Depth 20 -Compress)}
+        $ordered=ConvertTo-Json -InputObject $left.executionCases -Depth 20 -Compress
+        $caseHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($ordered))).ToLowerInvariant()
+        $observations=@()
+        foreach($version in @('620','630')){
+            $folder=Join-Path $env:SYP827_FIX2_EVIDENCE_ROOT ('parameterized-'+$version)
+            $apis=@(Get-ChildItem $folder -Filter 'api-*.jsonl'|Get-Content|ForEach-Object{$_|ConvertFrom-Json})
+            @($apis|Where-Object api -cne $(if($version-eq'620'){'Expand-NameForSkippedTest'}else{'Expand-NameFromData'})).Count|Should Be 0
+            @($apis).Count|Should BeGreaterThan 0
+            $calls=@(Get-ChildItem $folder -Filter 'invoke-*.jsonl'|Get-Content|ForEach-Object{$_|ConvertFrom-Json})
+            @($calls|Where-Object discovery).Count|Should Be 1
+            @($calls|Where-Object{-not$_.discovery-and($_.paths-join'|')-ceq'tests/Fixture.Tests.ps1'}).Count|Should Be 1
+            @($calls.pid|Select-Object -Unique).Count|Should Be 2
+            @($calls|Where-Object{-not$_.discovery})[0].executedBodies|Should Be 5
+            $observations+=@{version=$version;api=$apis;calls=$calls}
+        }
+        [ordered]@{synthetic=$true;formalEquivalence=$false;orderedExecutionCasesSha256=$caseHash;comparedFields=$fields;observations=$observations}|ConvertTo-Json -Depth 20|Set-Content (Join-Path $env:SYP827_FIX2_EVIDENCE_ROOT 'parameterized-pair.json')
     }
 
 }
