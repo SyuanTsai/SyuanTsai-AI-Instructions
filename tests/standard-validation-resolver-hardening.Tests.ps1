@@ -2118,7 +2118,7 @@ Describe 'Pester resolver payload trust boundary' {
         param($condition)
         # Given: Synthetic bytes and approval live only under TestDrive, outside the production approval table.
         $fixtureVersion=if($condition-eq'legacy-valid'){'6.2.0'}else{'6.3.0'}
-        $fixture=Join-Path $TestDrive ('synthetic-630-'+$condition)
+        $fixture=Join-Path $TestDrive ('synthetic-630-'+[guid]::NewGuid().ToString('N'))
         $module=Join-Path $fixture ('payload/Pester/'+$fixtureVersion)
         [void][IO.Directory]::CreateDirectory($module)
         $manifest="@{ ModuleVersion='$fixtureVersion'; RootModule='Pester.psm1'; FunctionsToExport=@('Invoke-Pester')"
@@ -2130,10 +2130,12 @@ Describe 'Pester resolver payload trust boundary' {
         $approval=@{version=$fixtureVersion;sha256=Get-ApprovedPesterPayloadSha256 (Get-DirectoryClosureIdentity (Join-Path $fixture 'payload')) $fixtureVersion}
         if($condition-ceq'wrong-digest'){$approval.sha256='f'*64}
         $resolvedVersion=if($condition-ceq'wrong-version'){'6.3.1'}elseif($condition-ceq'rollback-620'){'6.2.0'}else{$fixtureVersion}
+        $state = @{ lookups = 0; downloads = 0 }
         function Get-PSRepository {[CmdletBinding()]param($Name) [pscustomobject]@{SourceLocation='https://www.powershellgallery.com/api/v2'}}
-        function Find-Module {[CmdletBinding()]param($Name,$Repository) [pscustomobject]@{Version=$resolvedVersion}}
+        function Find-Module {[CmdletBinding()]param($Name,$Repository) $state.lookups++; [pscustomobject]@{Version=$resolvedVersion}}
         function Save-Module {
             [CmdletBinding()]param($Name,$Repository,$RequiredVersion,$Path,[switch]$Force)
+            $state.downloads++
             Copy-Item -LiteralPath (Join-Path $fixture 'payload/Pester') -Destination $Path -Recurse
             $installedModule = Join-Path $Path ('Pester/' + $fixtureVersion)
             $metadata = Join-Path $installedModule 'PSGetModuleInfo.xml'
@@ -2160,9 +2162,20 @@ Describe 'Pester resolver payload trust boundary' {
                     $installedMetadata = Get-ChildItem -LiteralPath $receipt.installRoot -Recurse -Force | Where-Object Name -eq 'PSGetModuleInfo.xml'
                     (Get-Content -LiteralPath $installedMetadata.FullName -Raw) | Should Be '<non-production-fixture />'
                     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { [bool]($installedMetadata.Attributes -band [IO.FileAttributes]::Hidden) | Should Be $true }
+                    (Get-DirectoryClosureIdentity -Path $receipt.installRoot).sha256 | Should Be $receipt.installedClosureSha256
+                    $warmReceipt = & $action
+                    $state.lookups | Should Be 2
+                    $state.downloads | Should Be 1
+                    $warmReceipt.installRoot | Should Not Be $receipt.installRoot
+                    $warmReceipt.approvedPayloadSha256 | Should Be $approval.sha256
+                    (Get-DirectoryClosureIdentity -Path $warmReceipt.installRoot).sha256 | Should Be $warmReceipt.installedClosureSha256
+                    $warmReceipt.dependencyClosureSha256 | Should Be $warmReceipt.installedClosureSha256
+                    $warmMetadata = Get-ChildItem -LiteralPath $warmReceipt.installRoot -Recurse -Force | Where-Object Name -eq 'PSGetModuleInfo.xml'
+                    (Get-Content -LiteralPath $warmMetadata.FullName -Raw) | Should Be '<non-production-fixture />'
+                    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { [bool]($warmMetadata.Attributes -band [IO.FileAttributes]::Hidden) | Should Be $true }
                 }
             }else{
-                $expected=if($condition-cin@('wrong-version','rollback-620')){'no approved immutable payload identity'}elseif($condition-cin@('wrong-digest','tampered-payload')){'Unapproved Pester payload'}elseif($condition-ceq'missing-metadata'){'^' + [regex]::Escape('Pester payload is missing its one generated PowerShellGet metadata file.') + '$'}elseif($condition-ceq'empty-metadata'){'metadata.*empty|empty.*metadata'}else{'without initialization hooks'}
+                $expected=if($condition-cin@('wrong-version','rollback-620')){'no approved immutable payload identity'}elseif($condition-ceq'tampered-payload'){'^' + [regex]::Escape("Unapproved Pester payload identity for latest-stable version '$fixtureVersion'.") + '$'}elseif($condition-ceq'wrong-digest'){'Unapproved Pester payload'}elseif($condition-ceq'missing-metadata'){'^' + [regex]::Escape('Pester payload is missing its one generated PowerShellGet metadata file.') + '$'}elseif($condition-ceq'empty-metadata'){'^' + [regex]::Escape('Pester payload has empty generated PowerShellGet metadata.') + '$'}else{'without initialization hooks'}
                 Assert-PesterBoundaryError $action $expected 'Synthetic 6.3.0 payload must fail at its intended boundary.'
                 if ($condition -cin @('missing-metadata', 'empty-metadata', 'tampered-payload')) {
                     @(Get-ChildItem -LiteralPath (Join-Path $fixture 'install') -Force -ErrorAction SilentlyContinue).Count | Should Be 0
