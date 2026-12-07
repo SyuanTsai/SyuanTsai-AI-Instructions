@@ -2162,7 +2162,7 @@ Describe 'Pester resolver payload trust boundary' {
                     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { [bool]($installedMetadata.Attributes -band [IO.FileAttributes]::Hidden) | Should Be $true }
                 }
             }else{
-                $expected=if($condition-cin@('wrong-version','rollback-620')){'no approved immutable payload identity'}elseif($condition-cin@('wrong-digest','tampered-payload')){'Unapproved Pester payload'}elseif($condition-ceq'missing-metadata'){'metadata'}elseif($condition-ceq'empty-metadata'){'metadata.*empty|empty.*metadata'}else{'without initialization hooks'}
+                $expected=if($condition-cin@('wrong-version','rollback-620')){'no approved immutable payload identity'}elseif($condition-cin@('wrong-digest','tampered-payload')){'Unapproved Pester payload'}elseif($condition-ceq'missing-metadata'){'^' + [regex]::Escape('Pester payload is missing its one generated PowerShellGet metadata file.') + '$'}elseif($condition-ceq'empty-metadata'){'metadata.*empty|empty.*metadata'}else{'without initialization hooks'}
                 Assert-PesterBoundaryError $action $expected 'Synthetic 6.3.0 payload must fail at its intended boundary.'
                 if ($condition -cin @('missing-metadata', 'empty-metadata', 'tampered-payload')) {
                     @(Get-ChildItem -LiteralPath (Join-Path $fixture 'install') -Force -ErrorAction SilentlyContinue).Count | Should Be 0
