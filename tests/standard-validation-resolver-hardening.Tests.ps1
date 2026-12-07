@@ -2111,9 +2111,9 @@ Describe 'Pester resolver payload trust boundary' {
     }
 
     # Scenario: A labelled synthetic 6.3.0 payload is resolved through the existing canonical resolver.
-    # Purpose: Its own digest is accepted; wrong version, digest and manifest hooks fail without executing fixture code.
+    # Purpose: Accept hidden metadata while rejecting missing or empty metadata, tampering, wrong identity and manifest hooks.
     It 'UnitT67_checks_synthetic_630_payload_<condition>' -TestCases @(
-        @{condition='valid'},@{condition='wrong-version'},@{condition='wrong-digest'},@{condition='manifest-hooks'},@{condition='rollback-620'},@{condition='legacy-valid'}
+        @{condition='hidden-metadata'},@{condition='missing-metadata'},@{condition='empty-metadata'},@{condition='tampered-payload'},@{condition='valid'},@{condition='wrong-version'},@{condition='wrong-digest'},@{condition='manifest-hooks'},@{condition='rollback-620'},@{condition='legacy-valid'}
     ) {
         param($condition)
         # Given: Synthetic bytes and approval live only under TestDrive, outside the production approval table.
@@ -2135,6 +2135,15 @@ Describe 'Pester resolver payload trust boundary' {
         function Save-Module {
             [CmdletBinding()]param($Name,$Repository,$RequiredVersion,$Path,[switch]$Force)
             Copy-Item -LiteralPath (Join-Path $fixture 'payload/Pester') -Destination $Path -Recurse
+            $installedModule = Join-Path $Path ('Pester/' + $fixtureVersion)
+            $metadata = Join-Path $installedModule 'PSGetModuleInfo.xml'
+            if ($condition -ceq 'missing-metadata') { Remove-Item -LiteralPath $metadata }
+            if ($condition -ceq 'empty-metadata') { [IO.File]::WriteAllText($metadata, '') }
+            if ($condition -ceq 'tampered-payload') { [IO.File]::AppendAllText((Join-Path $installedModule 'Pester.psm1'), ' changed') }
+            if ($condition -cin @('hidden-metadata', 'empty-metadata') -and [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+                (Get-Item -LiteralPath $metadata).Attributes = [IO.FileAttributes]::Hidden
+                if ($condition -ceq 'hidden-metadata' -and (Get-Item -LiteralPath $metadata -Force).Length -eq 0) { throw 'Fixture metadata is empty.' }
+            }
         }
         $oldRunnerTemp=$env:RUNNER_TEMP
         $env:RUNNER_TEMP=Join-Path $fixture 'runtime'
@@ -2142,14 +2151,22 @@ Describe 'Pester resolver payload trust boundary' {
         try{
             # When / Then
             $action={Resolve-Pester $true 'https://www.powershellgallery.com/api/v2' $approval (Join-Path $fixture 'install')}
-            if($condition-cin@('valid','legacy-valid')){
+            if($condition-cin@('valid','legacy-valid','hidden-metadata')){
                 $receipt=& $action
                 $receipt.resolvedVersion|Should Be $fixtureVersion
                 $receipt.approvedPayloadSha256|Should Be $approval.sha256
                 $receipt.installedClosureSha256|Should Be $receipt.dependencyClosureSha256
+                if ($condition -ceq 'hidden-metadata') {
+                    $installedMetadata = Get-ChildItem -LiteralPath $receipt.installRoot -Recurse -Force | Where-Object Name -eq 'PSGetModuleInfo.xml'
+                    (Get-Content -LiteralPath $installedMetadata.FullName -Raw) | Should Be '<non-production-fixture />'
+                    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { [bool]($installedMetadata.Attributes -band [IO.FileAttributes]::Hidden) | Should Be $true }
+                }
             }else{
-                $expected=if($condition-cin@('wrong-version','rollback-620')){'no approved immutable payload identity'}elseif($condition-ceq'wrong-digest'){'Unapproved Pester payload'}else{'without initialization hooks'}
+                $expected=if($condition-cin@('wrong-version','rollback-620')){'no approved immutable payload identity'}elseif($condition-cin@('wrong-digest','tampered-payload')){'Unapproved Pester payload'}elseif($condition-ceq'missing-metadata'){'metadata'}elseif($condition-ceq'empty-metadata'){'metadata.*empty|empty.*metadata'}else{'without initialization hooks'}
                 Assert-PesterBoundaryError $action $expected 'Synthetic 6.3.0 payload must fail at its intended boundary.'
+                if ($condition -cin @('missing-metadata', 'empty-metadata', 'tampered-payload')) {
+                    @(Get-ChildItem -LiteralPath (Join-Path $fixture 'install') -Force -ErrorAction SilentlyContinue).Count | Should Be 0
+                }
             }
         }finally{$env:RUNNER_TEMP=$oldRunnerTemp}
     }
