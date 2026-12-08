@@ -3505,7 +3505,7 @@ function Resolve-Pester {
             if ($cacheHit -and $moduleClosure.sha256 -cne $cachedSha256) {
                 throw 'Pester cache failed content verification, including generated PowerShellGet metadata.'
             }
-            if ((Get-Item -LiteralPath (Join-Path (Split-Path -Parent $modulePath) 'PSGetModuleInfo.xml')).Length -eq 0) {
+            if ((Get-Item -Force -LiteralPath (Join-Path (Split-Path -Parent $modulePath) 'PSGetModuleInfo.xml')).Length -eq 0) {
                 throw 'Pester payload has empty generated PowerShellGet metadata.'
             }
             Assert-ApprovedPesterManifest -Path $modulePath -Version $version

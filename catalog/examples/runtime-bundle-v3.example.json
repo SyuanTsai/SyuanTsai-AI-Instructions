@@ -4,12 +4,12 @@
   "commit": "89abcdef0123456789abcdef0123456789abcdef",
   "acquisition": "github-codeload",
   "archiveSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "inventorySha256": "c612c1866e386facbc13d6d34c56da7ed35d8fdc06a011824021e020f6338059",
+  "inventorySha256": "e8b615bd4bdeed2d9f30c9411506d406ba9fb22c5d47f49131c93024d72dd7a4",
   "inventory": [
-    { "path": "Resolve-StandardValidationTool.ps1", "sha256": "9982f4e6f5dc83801612c2e2a39777a9b4fd8858e5f983a7beec98ddb3930901" },
+    { "path": "Resolve-StandardValidationTool.ps1", "sha256": "0ae57dceb3fff7810013f1b20a4e5aa0f5b215b2d23a8a4c8401d816f9360cfd" },
     { "path": "catalog/skills-catalog.json", "sha256": "d6918013df134d7f7f869f4c18b54aa73f45643538f72acadfa052315b0a74dc" },
     { "path": "installer-safe-mutation.psm1", "sha256": "dc031edcc2f48968df83cd68ad52eacb7f7b05d3ca6a0cc622658cf6151c8293" },
-    { "path": "platform-runtime.psd1", "sha256": "d1a038b4696cf5160d3314dbccf73a14e40cef89a4f3f67a3063d0ae9ee055b1" },
+    { "path": "platform-runtime.psd1", "sha256": "84789082f91db784ffd217e3379efaa04c862a03e50c9aa2a757e8cb502a955f" },
     { "path": "platform-runtime.psm1", "sha256": "61085990f7394b168694c92c8501fe472ce509942251ecd609068bf68b22695b" },
     { "path": "WindowsDacl.psm1", "sha256": "ffa1f85d94bb6bce9bf8353f8c7733bdbe59880a3d0d075191938cc28aebb5f6" },
     { "path": "platform/Linux.psm1", "sha256": "bc0aa76c8ac95e3ccafd5198173c01add5e30dbe6e2500c245edc84d3198bb07" },
@@ -28,7 +28,7 @@
   "platform": { "os": "windows", "architecture": "x64" },
   "platformRuntime": {
     "apiVersion": "1.0",
-    "manifestSha256": "d1a038b4696cf5160d3314dbccf73a14e40cef89a4f3f67a3063d0ae9ee055b1",
+    "manifestSha256": "84789082f91db784ffd217e3379efaa04c862a03e50c9aa2a757e8cb502a955f",
     "sourceFingerprint": "0518dd043fc229c6872bf2cbab0f65158b2e4ddcf1b41b7199cea3b0e68e2c97"
   },
   "requiredCapabilities": ["directory-lease", "file-lease", "file-identity", "lock", "publication", "owned-file-removal", "permissions", "directory-publication"],
